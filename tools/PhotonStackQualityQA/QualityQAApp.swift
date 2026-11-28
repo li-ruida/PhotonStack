@@ -74,7 +74,10 @@ struct QualityQAApp: App {
                 .onAppear { NSApp.setActivationPolicy(.regular); NSApp.activate(ignoringOtherApps: true) }
                 .task { await automation.run() }
         }
-        .commands { PhotonStackProcessCommands(state: commands) }
+        .commands {
+            PhotonStackProcessCommands(state: commands)
+            PhotonStackWorkspaceCommands(language: commands.snapshot.language)
+        }
     }
 }
 

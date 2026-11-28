@@ -24,7 +24,7 @@ def require(condition, message):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path)
-    parser.add_argument("--phase", choices=["1", "2"], default="1")
+    parser.add_argument("--phase", choices=["1", "2", "3a", "3b", "3c"], default="1")
     args = parser.parse_args()
     root = args.root.resolve()
     groups = {group: inventory(root, group) for group in ["before", "after", "accessibility", "curves", "interaction"]}
@@ -72,7 +72,7 @@ def main():
             if scene in ["review", "tool"]:
                 require(data["screenshotSurface"] == "attached-sheet", f"{name}: expected native sheet")
                 sheet_size = ((1180, 820) if scene == "review" else (1100, 780))
-                if args.phase == "2" and group != "before":
+                if (args.phase == "2" and group != "before") or args.phase.startswith("3"):
                     sheet_size = (1180, 780)  # Both migrated tools use the review tier.
                 require(size(data["activeWindowPt"]) == sheet_size, f"{name}: wrong sheet dimensions")
             else:

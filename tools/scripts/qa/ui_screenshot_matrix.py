@@ -51,13 +51,17 @@ def main():
     parser.add_argument("--appearance", choices=["dark", "light"])
     parser.add_argument("--size", choices=["1120x720", "1440x900"])
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--workflow", choices=["deep-sky", "mosaic"], default="deep-sky")
     parser.add_argument("--updated-chrome", action="store_true", help="Match Phase 1 production unifiedCompact toolbar")
     parser.add_argument("--accessibility", choices=["increased-contrast", "reduced-transparency", "reduced-motion"], help="QA process-local framework simulation; never changes system settings")
     parser.add_argument("--verify-dismissal", action="store_true", help="Send Escape to a ready native tool/review sheet after capture")
     parser.add_argument("--native-diagnostics", action="store_true", help="Record QA native control layout and title color for rendering triage")
+    parser.add_argument("--verify-fits-curve", action="store_true", help="Verify native FITS curve display and reset in the curves scene")
     args = parser.parse_args()
     if args.verify_dismissal and args.scene not in ["tool", "review"]:
         parser.error("--verify-dismissal requires --scene tool or --scene review")
+    if args.verify_fits_curve and args.scene != "curves":
+        parser.error("--verify-fits-curve requires --scene curves")
     app = args.app.resolve()
     with (app / "Contents/Info.plist").open("rb") as file:
         info = plistlib.load(file)
@@ -89,6 +93,10 @@ def main():
         name = f"{language}-{appearance}-{size}-{scene}"
         if args.accessibility:
             name += "-" + args.accessibility
+        if args.verify_fits_curve:
+            name += "-fits-curve"
+        if args.workflow == "mosaic":
+            name += "-mosaic"
         report = output / f"{name}.json"
         screenshot = output / f"{name}.png"
         if not (args.resume and report.exists() and screenshot.exists()):
@@ -103,7 +111,9 @@ def main():
                                 "--qa-output", str(output)] + (["--qa-compact-toolbar"] if args.updated_chrome else [])
                                 + (["--qa-accessibility", args.accessibility] if args.accessibility else [])
                                 + (["--qa-verify-dismissal"] if args.verify_dismissal else [])
-                                + (["--qa-native-diagnostics"] if args.native_diagnostics else []), env=environment, stdout=log, stderr=log)
+                                + (["--qa-native-diagnostics"] if args.native_diagnostics else [])
+                                + (["--qa-verify-fits-curve"] if args.verify_fits_curve else [])
+                                + (["--qa-workflow", "mosaic"] if args.workflow == "mosaic" else []), env=environment, stdout=log, stderr=log)
                 try:
                     subprocess.run([str(helper), str(process.pid), scene, str(ready)] + (["--verify-dismissal"] if args.verify_dismissal else []), check=True, timeout=75, stdout=log, stderr=log)
                     if process.wait(timeout=90) != 0:

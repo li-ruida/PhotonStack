@@ -89,6 +89,9 @@ if scene == "sidebar-selection" {
     key(125) // Down Arrow, addressed only to this QA pid.
     Thread.sleep(forTimeInterval: 0.3)
 }
+if let primary = find(application, identifier: "journey.next", depth: 0) {
+    fputs("Primary action AX enabled=\(String(describing: attribute(primary, kAXEnabledAttribute)))\n", stderr)
+}
 try "ready\n".write(toFile: CommandLine.arguments[3], atomically: true, encoding: .utf8)
 if CommandLine.arguments.contains("--verify-dismissal") {
     let ready = URL(fileURLWithPath: CommandLine.arguments[3])

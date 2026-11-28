@@ -19,6 +19,9 @@ final class QAAutomation {
               let name = configuration.caseName else { return }
         started = true
         do {
+            if configuration.verifyFITSCurve && (scene != "curves" || configuration.workspaceInteractions) {
+                throw failure("FITS curve verification requires the curves scene without workspace interaction mode")
+            }
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
             let window = try await waitForWindow()
             if configuration.compactToolbar {
@@ -70,7 +73,15 @@ final class QAAutomation {
             // driver is running. Capture only a settled, active QA surface so
             // inactive control colors are never mistaken for disabled states.
             try await activateForCapture(active)
+            if configuration.workspaceInteractions {
+                try await runWorkspaceInteractions(window: window, output: output, name: name)
+                await PhotonStackApplicationActivity.waitForPendingSettingsPersistence()
+                exit(0)
+            }
             var report = geometry(window: window, active: active, name: name)
+            if configuration.verifyFITSCurve {
+                report["fitsCurveVerification"] = try await verifyFITSCurve(window: window, output: output, name: name)
+            }
             try writeJSON(report, to: output.appendingPathComponent(name + ".json"))
             try capture(active, to: output.appendingPathComponent(name + ".png"))
             try accessibilityReport().write(to: output.appendingPathComponent(name + ".ax.txt"), atomically: true, encoding: .utf8)
@@ -152,7 +163,7 @@ final class QAAutomation {
         throw failure("External QA accessibility driver did not finish")
     }
 
-    private func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+    func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
     func activateForCapture(_ window: NSWindow) async throws {
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
@@ -186,7 +197,9 @@ final class QAAutomation {
         let canvases = window.contentView.map { views($0).compactMap { view -> [String: Any]? in
             guard let scroll = view as? NSScrollView, String(describing: type(of: view)).contains("NativePreviewScrollView") else { return nil }
             return ["kind": "native-image-viewport", "rectPt": rectangle(scroll.contentView.convert(scroll.contentView.bounds, to: nil)),
-                    "scrollFramePt": rectangle(scroll.convert(scroll.bounds, to: nil)), "magnification": scroll.magnification]
+                    "scrollFramePt": rectangle(scroll.convert(scroll.bounds, to: nil)), "magnification": scroll.magnification,
+                    "clipBoundsPt": rectangle(scroll.contentView.bounds),
+                    "imageSizePt": rectangle(scroll.documentView?.bounds ?? .zero)]
         }} ?? []
         return ["case": name, "fixture": "deterministic synthetic display image; not scientific quality evidence",
                 "effectiveAppearance": window.effectiveAppearance.name.rawValue,

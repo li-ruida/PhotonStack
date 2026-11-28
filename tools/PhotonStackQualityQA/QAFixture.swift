@@ -6,6 +6,7 @@ enum QAFixture {
     static func project(configuration: QAConfiguration, directory: URL) throws -> PhotonStackProject {
         let title = configuration.language == .simplifiedChinese ? "暗房 QA · 合成星野" : "Darkroom QA · Synthetic star field"
         var project = PhotonStackProject(name: title)
+        if configuration.mosaicWorkflow { project.mosaicWorkflow = true }
         guard let scene = configuration.scenario, scene != "welcome" else { return project }
         let fixtures = directory.appendingPathComponent("fixtures", isDirectory: true)
         try FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: true)
@@ -13,13 +14,14 @@ enum QAFixture {
             project.assets = [PhotonStackAsset(originalURL: fixtures.appendingPathComponent("missing-light-frame-0042.fits"), kind: .fits)]
             return project
         }
-        let count = ["review", "imported", "sidebar-selection"].contains(scene) ? 7 : 1
+        let count = configuration.mosaicWorkflow ? 2 : (["review", "imported", "sidebar-selection"].contains(scene) ? 7 : 1)
+        let scientific = scene == "review" || configuration.verifyFITSCurve
         let data = try starField()
         for index in 1...count {
-            let suffix = scene == "review" ? "fits" : "png"
+            let suffix = scientific ? "fits" : "png"
             let url = fixtures.appendingPathComponent(String(format: "Synthetic-Nebula-Session-20261128-Light-%04d.", index) + suffix)
-            try (scene == "review" ? scientificFrame(png: data, frame: index) : data).write(to: url)
-            project.assets.append(PhotonStackAsset(originalURL: url, kind: scene == "review" ? .fits : .png))
+            try (scientific ? scientificFrame(png: data, frame: index) : data).write(to: url)
+            project.assets.append(PhotonStackAsset(originalURL: url, kind: scientific ? .fits : .png, role: configuration.mosaicWorkflow ? .mosaic : .light))
         }
         return project
     }

@@ -13,10 +13,13 @@ struct QAConfiguration {
     let compactToolbar: Bool
     let accessibility: String?
     let verifyDismissal: Bool
+    let workspaceInteractions: Bool
+    let verifyFITSCurve: Bool
+    let mosaicWorkflow: Bool
     var caseName: String? {
         guard let scenario else { return nil }
         let base = "\(language == .simplifiedChinese ? "zh" : "en")-\(appearance == .dark ? "dark" : "light")-\(Int(size.width))x\(Int(size.height))-\(scenario)"
-        return base + (accessibility.map { "-" + $0 } ?? "")
+        return base + (accessibility.map { "-" + $0 } ?? "") + (verifyFITSCurve ? "-fits-curve" : "") + (mosaicWorkflow ? "-mosaic" : "")
     }
 
     init(arguments: [String]) {
@@ -34,6 +37,9 @@ struct QAConfiguration {
         compactToolbar = arguments.contains("--qa-compact-toolbar")
         accessibility = value("--qa-accessibility")
         verifyDismissal = arguments.contains("--qa-verify-dismissal")
+        workspaceInteractions = arguments.contains("--qa-workspace-interactions")
+        verifyFITSCurve = arguments.contains("--qa-verify-fits-curve")
+        mosaicWorkflow = value("--qa-workflow") == "mosaic"
     }
 }
 

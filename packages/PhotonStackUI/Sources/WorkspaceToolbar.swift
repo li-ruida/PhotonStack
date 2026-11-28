@@ -1,9 +1,13 @@
+import AppKit
 import SwiftUI
 
 struct WorkspaceToolbar: ToolbarContent {
     @ObservedObject var model: PhotonStackWorkspaceModel
-    @State private var showSERImport=false
-    @State private var showXisfExchange=false
+    let finishingRequested: Bool
+    let focusMode: Bool
+    @State private var showSERImport = false
+    @State private var showXisfExchange = false
+    @State private var mosaicProducts = (preview: false, result: false)
     let onNewProject: () -> Void
     let onImportFiles: () -> Void
     let onImportFolder: () -> Void
@@ -11,81 +15,310 @@ struct WorkspaceToolbar: ToolbarContent {
     let onSaveProject: () -> Void
     let onOpenWorkflows: () -> Void
     let onOpenCalibrationLibrary: () -> Void
+    let onSelectWorkflow: (Bool) -> Void
+    let onSelectJourney: (WorkspaceJourneyStep) -> Void
+    let onMosaicImport: () -> Void
+    let onMosaicInspect: () -> Void
+    let onMosaicFinish: () -> Void
+    let onMosaicExport: () -> Void
+
+    private var chinese: Bool { model.language == .simplifiedChinese }
+    private var journey: WorkspaceJourneyPresentation {
+        WorkspaceJourneyPresentation(model: model, finishingRequested: finishingRequested)
+    }
+    private var mosaic: MosaicJourneyPresentation {
+        MosaicJourneyPresentation(model: model, finishingRequested: finishingRequested, products: mosaicProducts)
+    }
+    private var mosaicInputs: MosaicJourneyInputs? {
+        guard model.usesMosaicWorkflow else { return nil }
+        return MosaicJourneyInputs(projectID: model.project.id, panels: model.mosaicAssets,
+            settings: model.mosaicStitchParameters, previewWidth: model.parameters.mosaicPreviewWidth,
+            reportURL: model.mosaicQualityReportSourceURL, resultID: model.latestMosaicOperation?.id)
+    }
 
     var body: some ToolbarContent {
-        ToolbarItemGroup(placement: .automatic) {
+        ToolbarItem(placement: .navigation) {
+            projectMenu
+                .task(id: model.usesMosaicWorkflow) {
+                    if !model.usesMosaicWorkflow { await model.loadDeepSkySchema() }
+                }
+                // Preserve the existing input-triggered signature check. Progress
+                // and ordinary body evaluations never read mosaic product files.
+                .onChange(of: mosaicInputs, initial: true) { _, value in
+                    guard let value else { return }
+                    mosaicProducts = model.mosaicJourneyProducts(for: value.panels)
+                }
+        }
+        if !model.project.assets.isEmpty && !focusMode {
+            ToolbarItem(placement: .principal) {
+                HStack(spacing: 8) {
+                    workflowMenu
+                    if model.usesMosaicWorkflow {
+                        JourneyStepStrip(current: mosaic.step, chinese: chinese, identifier: "journey.mosaic-step",
+                            title: { $0.title(chinese: chinese) }, completed: mosaic.completed,
+                            unavailable: mosaic.unavailable, help: mosaic.help, onSelect: selectMosaicStep)
+                    } else {
+                        JourneyStepStrip(current: journey.state.step, chinese: chinese, identifier: "journey.step",
+                            title: { $0.title(chinese: chinese) }, completed: journey.state.completed,
+                            unavailable: journey.unavailable, help: journey.help, onSelect: onSelectJourney)
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+        ToolbarItemGroup(placement: .primaryAction) {
+            importMenu
+            if !model.project.assets.isEmpty {
+                primaryAction
+            }
+        }
+    }
+
+    private var projectMenu: some View {
+        Menu {
             Button(action: onNewProject) {
                 Label(model.localized(.newProject), systemImage: "doc.badge.plus")
-                    .labelStyle(.titleAndIcon)
             }
-            .help(model.localized(.newProject))
             .keyboardShortcut("n", modifiers: [.command])
             .accessibilityIdentifier("workspace.newProject")
             .disabled(model.hasActiveProcessing)
+            .help(taskHelp(model.localized(.newProject) + " (⌘N)"))
 
-            Menu {
-                Button(action: onImportFiles) {
-                    Label(model.localized(.importFilesAction), systemImage: "photo.on.rectangle.angled")
-                }
-                .keyboardShortcut("i", modifiers: [.command])
-
-                Button(action: onImportFolder) {
-                    Label(model.localized(.importFolderAction), systemImage: "folder.badge.plus")
-                }
-                .keyboardShortcut("i", modifiers: [.command, .shift])
-                Button(model.language == .simplifiedChinese ? "导入 SER 视频…":"Import SER video…") {showSERImport=true}
-                    .accessibilityIdentifier("workspace.import-ser")
-                Button(model.language == .simplifiedChinese ? "XISF 文件交换…":"XISF exchange…") {showXisfExchange=true}
-                    .accessibilityIdentifier("workspace.xisf")
-            } label: {
-                Label(model.localized(.importAction), systemImage: "plus")
+            Button(action: onOpenProject) {
+                Label(model.localized(.openAction), systemImage: "folder")
             }
-            .labelStyle(.titleAndIcon)
-            // Native popup labels round CJK fitting widths down; leave room
-            // for the title, symbol and disclosure without truncating a glyph.
-            .frame(minWidth: 84)
-            .fixedSize(horizontal: true, vertical: false)
-            .help(model.localized(.importAction))
-            .accessibilityIdentifier("workspace.import")
-            .sheet(isPresented:$showSERImport) {SerImportView(model:model)}
-            .sheet(isPresented:$showXisfExchange) {XisfExchangeView(model:model)}
+            .keyboardShortcut("o", modifiers: [.command])
             .disabled(model.hasActiveProcessing)
+            .help(taskHelp(model.localized(.openAction) + " (⌘O)"))
 
+            if !model.recentProjects.isEmpty {
+                Menu(chinese ? "最近项目" : "Recent projects") {
+                    ForEach(model.recentProjects) { recent in
+                        Button(recent.name) { model.openRecentProject(recent) }
+                            .help(taskHelp(recent.directory.path))
+                            .disabled(model.hasActiveProcessing)
+                    }
+                }
+            }
+
+            Button(action: onSaveProject) {
+                Label(model.localized(.saveAction), systemImage: "square.and.arrow.down")
+            }
+            .keyboardShortcut("s", modifiers: [.command])
+            .disabled(model.hasActiveProcessing)
+            .help(taskHelp(model.localized(.saveAction) + " (⌘S)"))
+
+            Divider()
             Button(action: onOpenWorkflows) {
                 Label(model.localized(.workflowsAction), systemImage: "point.3.connected.trianglepath.dotted")
-                    .labelStyle(.titleAndIcon)
             }
-            .help(model.localized(.workflowsHelp))
             .keyboardShortcut("w", modifiers: [.command, .option])
             .accessibilityIdentifier("workspace.workflows")
+            .help(model.localized(.workflowsHelp) + " (⌥⌘W)")
 
             Button(action: onOpenCalibrationLibrary) {
-                Label(model.language == .simplifiedChinese ? "校准库" : "Calibration", systemImage: "externaldrive")
-                    .labelStyle(.titleAndIcon)
+                Label(chinese ? "校准库" : "Calibration", systemImage: "externaldrive")
             }
             .keyboardShortcut("c", modifiers: [.command, .option])
             .accessibilityIdentifier("workspace.calibration")
             .disabled(model.hasActiveProcessing)
+            .help(taskHelp((chinese ? "打开校准库" : "Open calibration library") + " (⌥⌘C)"))
 
-            Menu {
-                Button(action: onOpenProject) {
-                    Label(model.localized(.openAction), systemImage: "folder")
-                }
-                .keyboardShortcut("o", modifiers: [.command])
-
-                Button(action: onSaveProject) {
-                    Label(model.localized(.saveAction), systemImage: "square.and.arrow.down")
-                }
-                .keyboardShortcut("s", modifiers: [.command])
-            } label: {
-                Label(model.localized(.projectMenu), systemImage: "folder")
-            }
-            .labelStyle(.titleAndIcon)
-            .frame(minWidth: 84)
-            .fixedSize(horizontal: true, vertical: false)
-            .help(model.localized(.projectMenu))
-            .accessibilityIdentifier("workspace.projectMenu")
-            .disabled(model.hasActiveProcessing)
+            Divider()
+            imageToolsMenu
+        } label: {
+            Label(model.localized(.projectMenu), systemImage: "folder")
         }
+        .labelStyle(.titleAndIcon)
+        .frame(minWidth: 84)
+        .fixedSize(horizontal: true, vertical: false)
+        .help(model.localized(.projectMenu))
+        .accessibilityIdentifier("workspace.projectMenu")
+    }
+
+    private var imageToolsMenu: some View {
+        Menu(chinese ? "图像工具" : "Image tools") {
+            Button { model.startInspectSelectedAsset() } label: {
+                Label(model.localized(.inspectAction), systemImage: "info.circle")
+            }
+            .disabled(!canInspectAsset)
+            .help(inspectHelp(model.localized(.inspectAction)))
+
+            if model.latestDeepSkyResultURL == nil {
+                Button { model.startBuildPreview() } label: {
+                    Label(model.localized(.sourcePreviewAction), systemImage: "photo")
+                }
+                .accessibilityLabel("\(model.localized(.sourcePreviewAction)): \(model.selectedAsset?.displayName ?? model.localized(.sourcePreviewAction))")
+                .disabled(!canInspectAsset)
+                .help(inspectHelp(model.localized(.sourcePreviewAction)))
+            }
+
+            Divider()
+            Button { model.startAutoStretchPreview() } label: {
+                Label(model.localized(.autoStretchAction), systemImage: "sun.max")
+            }
+            .accessibilityIdentifier("adjustments.auto-stretch")
+            .disabled(!model.canProcessCurrentInput || model.isProcessing || model.editGraphNeedsReplay)
+            .help(model.isProcessing ? (chinese ? "任务进行中" : "A task is running.")
+                : model.editGraphNeedsReplay ? model.localized(.editGraphNeedsReplay)
+                : !model.canProcessCurrentInput ? (chinese ? "请先选择可读取的图像。" : "Select an available image first.")
+                : model.localized(.autoStretchHelp))
+        }
+    }
+
+    private var canInspectAsset: Bool {
+        model.selectedAsset != nil && !model.selectedAssetIsMissing && !model.isProcessing
+    }
+
+    private func inspectHelp(_ available: String) -> String {
+        if model.isProcessing { return chinese ? "任务进行中" : "A task is running." }
+        if model.selectedAsset == nil { return chinese ? "请先选择素材。" : "Select an asset first." }
+        if model.selectedAssetIsMissing { return chinese ? "请先重新链接缺失的素材。" : "Relink the missing asset first." }
+        return available
+    }
+
+    private var importMenu: some View {
+        Menu {
+            Button(action: onImportFiles) {
+                Label(model.localized(.importFilesAction), systemImage: "photo.on.rectangle.angled")
+            }
+            .keyboardShortcut("i", modifiers: [.command])
+            .help(model.localized(.importFilesAction) + " (⌘I)")
+
+            Button(action: onImportFolder) {
+                Label(model.localized(.importFolderAction), systemImage: "folder.badge.plus")
+            }
+            .keyboardShortcut("i", modifiers: [.command, .shift])
+            .help(model.localized(.importFolderAction) + " (⇧⌘I)")
+
+            Button(chinese ? "导入 SER 视频…" : "Import SER video…") { showSERImport = true }
+                .accessibilityIdentifier("workspace.import-ser")
+            Button(chinese ? "XISF 文件交换…" : "XISF exchange…") { showXisfExchange = true }
+                .accessibilityIdentifier("workspace.xisf")
+        } label: {
+            Label(model.localized(.importAction), systemImage: "plus")
+        }
+        .labelStyle(.titleAndIcon)
+        // Leave native CJK popup labels room for title, symbol and disclosure.
+        .frame(minWidth: 84)
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(model.hasActiveProcessing)
+        .help(taskHelp(model.localized(.importAction) + " (⌘I / ⇧⌘I)"))
+        .accessibilityIdentifier("workspace.import")
+        .sheet(isPresented: $showSERImport) { SerImportView(model: model) }
+        .sheet(isPresented: $showXisfExchange) { XisfExchangeView(model: model) }
+    }
+
+    private var workflowMenu: some View {
+        Menu {
+            Picker(chinese ? "工作流" : "Workflow", selection: Binding(
+                get: { model.usesMosaicWorkflow }, set: { onSelectWorkflow($0) }
+            )) {
+                Text(chinese ? "一键成片" : "Stack & finish").tag(false)
+                Text(chinese ? "天区拼接" : "Sky mosaic").tag(true)
+            }
+            .pickerStyle(.inline)
+
+            if !model.usesMosaicWorkflow {
+                if journey.state.lightCount >= 3, !journey.state.resultCurrent, !finishingRequested {
+                    Divider()
+                    Button(chinese ? "一键成片" : "Stack & finish") { model.startDeepSkyWorkflow(analyzeOnly: false) }
+                        .accessibilityIdentifier("journey.stack-and-finish")
+                        .help(chinese ? "按当前设置完成分析与堆栈。" : "Analyze and stack with the current settings.")
+                }
+                if journey.state.step != .finish, model.canProcessCurrentInput {
+                    Button(chinese ? "直接后期" : "Edit current image") { onSelectJourney(.finish) }
+                        .help(chinese ? "跳过筛片与堆栈，调整当前图像；适合已堆好的成片。" : "Skip stacking and edit the current image, for existing masters or single photos.")
+                        .accessibilityIdentifier("journey.edit-current")
+                }
+                if journey.excludedCount > 0 {
+                    Button(chinese ? "查看排除的 \(journey.excludedCount) 张" : "View \(journey.excludedCount) excluded") {
+                        NotificationCenter.default.post(name: .photonStackOpenDeepSky, object: DeepSkyReviewFilter.excluded)
+                    }
+                    .accessibilityIdentifier("journey.review-excluded")
+                    .help(chinese ? "打开筛片，查看完整排除依据。" : "Open review to inspect all exclusion evidence.")
+                }
+            }
+        } label: {
+            Text(model.usesMosaicWorkflow ? (chinese ? "天区拼接" : "Sky mosaic") : (chinese ? "一键成片" : "Stack & finish"))
+        }
+        .frame(minWidth: 84)
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(model.hasActiveProcessing)
+        .help(taskHelp(chinese ? "切换工作流或选择当前阶段操作。" : "Switch workflow or choose an action for the current stage."))
+        .accessibilityIdentifier("journey.workflow")
+    }
+
+    @ViewBuilder
+    private var primaryAction: some View {
+        if model.hasActiveProcessing {
+            Button(chinese ? "取消" : "Cancel") { model.cancelCurrentTask() }
+                .disabled(!model.canCancel)
+                .help(model.canCancel
+                    ? (chinese ? "取消当前任务。" : "Cancel the current task.")
+                    : (chinese ? "当前阶段无法取消，请等待任务完成。" : "This stage cannot be cancelled; wait for the task to finish."))
+        } else if model.usesMosaicWorkflow {
+            WorkspacePrimaryToolbarButton(title: mosaic.primaryTitle,
+                enabled: !mosaic.unavailable(mosaic.step), help: mosaic.primaryHelp,
+                identifier: mosaic.primaryIdentifier, action: { selectMosaicStep(mosaic.step) })
+        } else {
+            WorkspacePrimaryToolbarButton(title: journey.primaryTitle,
+                enabled: !journey.unavailable(journey.state.next), help: journey.primaryHelp,
+                identifier: "journey.next", action: { onSelectJourney(journey.state.next) })
+        }
+    }
+
+    private func selectMosaicStep(_ step: MosaicJourneyStep) {
+        mosaic.select(step, onImport: onMosaicImport, onInspect: onMosaicInspect,
+            onFinish: onMosaicFinish, onExport: onMosaicExport)
+    }
+
+    private func taskHelp(_ available: String) -> String {
+        model.hasActiveProcessing ? (chinese ? "任务进行中" : "A task is running.") : available
+    }
+}
+
+/// Toolbar item extraction drops SwiftUI's prominent button treatment on the
+/// supported compact toolbar. This bridge uses AppKit's standard push button;
+/// AppKit still owns its bezel, focus, disabled state and accessibility.
+private struct WorkspacePrimaryToolbarButton: NSViewRepresentable {
+    let title: String
+    let enabled: Bool
+    let help: String
+    let identifier: String
+    let action: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(title: title, target: context.coordinator, action: #selector(Coordinator.perform(_:)))
+        button.bezelStyle = .push
+        button.setButtonType(.momentaryPushIn)
+        button.controlSize = .regular
+        button.font = .systemFont(ofSize: NSFont.systemFontSize(for: .regular))
+        button.bezelColor = NSColor(PhotonStackTheme.accent)
+        if #available(macOS 26.0, *) { button.tintProminence = .primary }
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        // A visual primary action must not become the window's Return action.
+        button.keyEquivalent = ""
+        return button
+    }
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.action = action
+        button.title = title
+        button.isEnabled = enabled
+        button.toolTip = help
+        button.setAccessibilityIdentifier(identifier)
+        button.setAccessibilityLabel(title)
+        button.sizeToFit()
+        button.invalidateIntrinsicContentSize()
+    }
+    static func dismantleNSView(_ button: NSButton, coordinator: Coordinator) {
+        button.target = nil
+        button.action = nil
+        coordinator.action = {}
+    }
+    @MainActor final class Coordinator: NSObject {
+        var action: () -> Void = {}
+        @objc func perform(_ sender: NSButton) { if sender.isEnabled { action() } }
     }
 }

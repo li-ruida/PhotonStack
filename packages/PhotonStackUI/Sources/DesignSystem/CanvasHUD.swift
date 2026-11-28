@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Callers supply already-localized provenance; this component never infers
 /// whether rendered pixels represent linear samples or display-domain values.
-struct CanvasHUDInfo {
+struct CanvasHUDInfo: Equatable {
     var fileName: String
     var dimensions: String
     var source: String
@@ -25,20 +25,30 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
     let onZoomIn: () -> Void
     var canCompare = true
     var compareUnavailableReason: String? = nil
+    private let sourceMenu: AnyView?
+    private let onCompareResults: (() -> Void)?
+    private let provenanceIdentifier: String?
+    private let pixelReading: String?
+    private let loadingLabel: String?
+    private let progress: Double?
     private let overlays: Overlays
     private let content: Content
     @State private var idle = false
     @State private var activity = 0
-    private enum Control: Hashable { case fit, actualSize, zoomOut, zoomIn, compare, overlays, background }
+    private enum Control: Hashable { case fit, actualSize, zoomOut, zoomIn, compare, source, overlays, background }
     @FocusState private var focusedControl: Control?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
 
     init(info: CanvasHUDInfo, chinese: Bool, zoomPercent: Double, isActualSize: Bool = false,
          isComparing: Binding<Bool>, background: Binding<PhotonStackCanvasBackground>,
          onFit: @escaping () -> Void, onActualSize: @escaping () -> Void,
          onZoomOut: @escaping () -> Void, onZoomIn: @escaping () -> Void,
          canCompare: Bool = true, compareUnavailableReason: String? = nil,
+         sourceMenu: AnyView? = nil, onCompareResults: (() -> Void)? = nil,
+         provenanceIdentifier: String? = nil, pixelReading: String? = nil,
+         loadingLabel: String? = nil, progress: Double? = nil,
          @ViewBuilder overlays: () -> Overlays, @ViewBuilder content: () -> Content) {
         self.info = info
         self.chinese = chinese
@@ -52,13 +62,19 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
         self.onZoomIn = onZoomIn
         self.canCompare = canCompare
         self.compareUnavailableReason = compareUnavailableReason
+        self.sourceMenu = sourceMenu
+        self.onCompareResults = onCompareResults
+        self.provenanceIdentifier = provenanceIdentifier
+        self.pixelReading = pixelReading
+        self.loadingLabel = loadingLabel
+        self.progress = progress
         self.overlays = overlays()
         self.content = content()
     }
 
     private var opacity: Double {
         // Accessibility preferences keep the surface legible at all times.
-        idle && focusedControl == nil && !reduceTransparency ? 0.4 : 1
+        idle && focusedControl == nil && !reduceTransparency && contrast != .increased ? 0.4 : 1
     }
 
     var body: some View {
@@ -66,12 +82,33 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(PhotonStackTheme.canvasColor(for: background))
             .overlay(alignment: .topLeading) {
-                information.padding(PhotonStackTheme.Spacing.medium)
-                    .opacity(opacity)
-                    .allowsHitTesting(false)
+                HStack(alignment: .top, spacing: 12) {
+                    information.opacity(opacity)
+                    Spacer(minLength: 0)
+                    if let loadingLabel {
+                        HStack(spacing: 6) {
+                            ProgressView(value: progress).progressViewStyle(.circular).controlSize(.small)
+                            Text(loadingLabel).lineLimit(1).truncationMode(.tail)
+                        }
+                        .font(PhotonStackTheme.Typography.secondary)
+                        .padding(8).photonStackHUDSurface()
+                        .frame(maxWidth: 220)
+                        .accessibilityIdentifier("workspace.canvas-progress")
+                    }
+                }
+                .padding(PhotonStackTheme.Spacing.medium)
+                .allowsHitTesting(false)
             }
             .overlay(alignment: .bottom) {
-                controls
+                VStack(spacing: 6) {
+                    if let pixelReading {
+                        Text(pixelReading).font(.system(.caption2, design: .monospaced))
+                            .padding(.horizontal, 8).padding(.vertical, 4).photonStackHUDSurface()
+                            .accessibilityIdentifier("workspace.pixel-reading")
+                            .allowsHitTesting(false)
+                    }
+                    controls
+                }
                     .padding(PhotonStackTheme.Spacing.medium)
                     .opacity(opacity)
             }
@@ -90,22 +127,24 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
     }
 
     private var information: some View {
-        HStack(spacing: PhotonStackTheme.Spacing.xs) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(info.fileName)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .layoutPriority(1)
-            ForEach([info.dimensions, info.source, info.domain].filter { !$0.isEmpty }, id: \.self) { item in
-                Text("·").accessibilityHidden(true)
-                Text(item).fixedSize().monospacedDigit()
+                .accessibilityIdentifier("workspace.current-image")
+            HStack(spacing: 4) {
+                Text([info.dimensions, info.source, info.domain].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .lineLimit(1).truncationMode(.middle).monospacedDigit()
+                    .accessibilityIdentifier(provenanceIdentifier ?? "workspace.canvas-provenance")
             }
         }
         .font(PhotonStackTheme.Typography.secondary)
         .foregroundStyle(PhotonStackTheme.textPrimary)
         .padding(.horizontal, PhotonStackTheme.Spacing.medium)
         .padding(.vertical, PhotonStackTheme.Spacing.small)
-        .background(PhotonStackTheme.raised.opacity(reduceTransparency ? 1 : 0.96), in: Capsule())
-        .accessibilityElement(children: .ignore)
+        .background(PhotonStackTheme.raised.opacity(reduceTransparency ? 1 : 0.96), in: RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .contain)
         .accessibilityLabel(chinese ? "画布信息" : "Canvas information")
         .accessibilityValue([info.fileName, info.dimensions, info.source, info.domain].filter { !$0.isEmpty }.joined(separator: ", "))
     }
@@ -143,14 +182,12 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
             Button(chinese ? "适应" : "Fit") { wake(); onFit() }
                 .frame(minWidth: 22, minHeight: 22)
                 .focused($focusedControl, equals: .fit)
-                .keyboardShortcut("0", modifiers: .command)
                 .help(chinese ? "适应窗口（⌘0 / Z）" : "Fit to window (⌘0 / Z)")
                 .accessibilityLabel(chinese ? "适应窗口" : "Fit to window")
             Button("1:1") { wake(); onActualSize() }
                 .frame(minWidth: 22, minHeight: 22)
                 .focused($focusedControl, equals: .actualSize)
                 .foregroundStyle(isActualSize ? PhotonStackTheme.accent : PhotonStackTheme.textPrimary)
-                .keyboardShortcut("1", modifiers: .command)
                 .help(chinese ? "实际像素（⌘1 / Z）" : "Actual pixels (⌘1 / Z)")
                 .accessibilityLabel(chinese ? "实际像素，一比一" : "Actual pixels, one to one")
                 .accessibilityAddTraits(isActualSize ? .isSelected : [])
@@ -159,7 +196,6 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
                 Image(systemName: "minus").frame(width: 22, height: 22)
             }
             .focused($focusedControl, equals: .zoomOut)
-            .keyboardShortcut("-", modifiers: .command)
             .help(chinese ? "缩小（⌘−）" : "Zoom out (⌘−)")
             .accessibilityLabel(chinese ? "缩小" : "Zoom out")
             Text(zoomPercent.isFinite ? zoomPercent.formatted(.number.precision(.fractionLength(0))) + "%" : "—")
@@ -171,7 +207,6 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
                 Image(systemName: "plus").frame(width: 22, height: 22)
             }
             .focused($focusedControl, equals: .zoomIn)
-            .keyboardShortcut("+", modifiers: .command)
             .help(chinese ? "放大（⌘+）" : "Zoom in (⌘+)")
             .accessibilityLabel(chinese ? "放大" : "Zoom in")
         }
@@ -179,15 +214,31 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
 
     private var secondaryControls: some View {
         Group {
-            Toggle(chinese ? "对比" : "Compare", isOn: $isComparing)
-                .toggleStyle(.button)
+            if let sourceMenu {
+                Menu(chinese ? "来源" : "Source") { sourceMenu }
+                    .tint(PhotonStackTheme.textPrimary)
+                    .menuStyle(.borderlessButton).fixedSize().frame(minHeight: 22)
+                    .focused($focusedControl, equals: .source)
+                    .accessibilityLabel(chinese ? "显示来源" : "Preview source")
+            }
+            Menu(chinese ? "对比" : "Compare") {
+                Toggle(chinese ? "查看调整前" : "Show before", isOn: $isComparing)
+                    .disabled(!canCompare)
+                if let onCompareResults {
+                    Divider()
+                    Button(chinese ? "成片对比…" : "Compare results…", action: onCompareResults)
+                        .accessibilityIdentifier("result-comparison.open")
+                }
+            }
+                .tint(PhotonStackTheme.textPrimary)
+                .menuStyle(.borderlessButton).fixedSize()
                 .frame(minHeight: 22)
                 .focused($focusedControl, equals: .compare)
-                .disabled(!canCompare)
                 .help(canCompare ? (chinese ? "前后对比（按住 \\）" : "Before and after (hold \\)")
                       : compareUnavailableReason ?? (chinese ? "请先生成可比较的预览" : "Generate a preview before comparing"))
                 .accessibilityLabel(chinese ? "前后对比" : "Before and after comparison")
             Menu(chinese ? "叠加" : "Overlays") { overlays }
+                .tint(PhotonStackTheme.textPrimary)
                 .menuStyle(.borderlessButton)
                 .fixedSize()
                 .frame(minHeight: 22)
@@ -201,12 +252,14 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
                     Text(chinese ? "中灰" : "Middle gray").tag(PhotonStackCanvasBackground.middleGray)
                 }
             }
+            .tint(PhotonStackTheme.textPrimary)
             .menuStyle(.borderlessButton)
             .fixedSize()
             .frame(minHeight: 22)
             .focused($focusedControl, equals: .background)
             .help(chinese ? "画布背景" : "Canvas background")
             .accessibilityLabel(chinese ? "画布背景" : "Canvas background")
+            .accessibilityIdentifier("workspace.canvas-background")
         }
     }
 

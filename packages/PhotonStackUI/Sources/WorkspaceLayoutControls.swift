@@ -38,6 +38,7 @@ public struct PhotonStackWorkspaceCommands: Commands {
     private let language: AppLanguage
     @FocusedValue(\.workspaceLayoutActions) private var layout
     @FocusedValue(\.canvasActions) private var canvas
+    @FocusedValue(\.deepSkyReviewActions) private var review: DeepSkyReviewCommandActions?
 
     public init(language: AppLanguage) { self.language = language }
     private func text(_ chinese: String, _ english: String) -> String {
@@ -75,6 +76,22 @@ public struct PhotonStackWorkspaceCommands: Commands {
                 .disabled(canvas?.isEnabled != true)
             Button(text("前后对比（按住 \\ 临时查看）", "Before / After (Hold \\ to Compare)")) { canvas?.toggleComparison() }
                 .disabled(canvas?.isEnabled != true)
+            Divider()
+            Menu(text("筛片", "Frame Review")) {
+                Button(text("保留（P / ⌘K）", "Keep (P / ⌘K)")) { review?.perform(.keep) }
+                    .disabled(review?.isEnabled(.keep) != true)
+                Button(text("排除（X / ⌘R）", "Exclude (X / ⌘R)")) { review?.perform(.exclude) }
+                    .disabled(review?.isEnabled(.exclude) != true)
+                Button(text("恢复自动（U）", "Reset to Auto (U)")) { review?.perform(.automatic) }
+                    .disabled(review?.isEnabled(.automatic) != true)
+                Button(text("撤销筛片决定", "Undo Review Decision")) { review?.perform(.undo) }
+                    .disabled(review?.isEnabled(.undo) != true)
+                Divider()
+                Button(text("上一帧（← / ↑）", "Previous Frame (← / ↑)")) { review?.perform(.previous) }
+                    .disabled(review?.isEnabled(.previous) != true)
+                Button(text("下一帧（→ / ↓）", "Next Frame (→ / ↓)")) { review?.perform(.next) }
+                    .disabled(review?.isEnabled(.next) != true)
+            }
         }
     }
 }

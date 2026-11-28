@@ -54,11 +54,15 @@ struct DeepSkyFramePreview: View {
     @State private var referenceURL: URL?
     @State private var showingReference = false
     @State private var loading = false
+    @State private var referenceLoading = false
     @State private var failure: String?
+    @State private var referenceFailure: String?
     @State private var magnification = 1.0
     @State private var fit = true
+    @State private var releaseGeneration = 0
     private var chinese: Bool { model.language == .simplifiedChinese }
-    private var displayedURL: URL? { showingReference ? referenceURL : currentURL }
+    private var canCompare: Bool { referenceURL != nil && !frame.reference && !loading && failure == nil }
+    private var displayedURL: URL? { showingReference && canCompare ? referenceURL : currentURL }
     private var requestKey: [String] {
         [frame.input, reference?.input].compactMap { $0 }.flatMap {
             [$0, model.deepSkyReviewDecodeKey(for: URL(fileURLWithPath: $0))]
@@ -66,48 +70,39 @@ struct DeepSkyFramePreview: View {
     }
 
     var body: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Label(showingReference ? (chinese ? "参考帧 #\((reference?.index ?? 0) + 1)" : "Reference #\((reference?.index ?? 0) + 1)")
-                      : (chinese ? "原片 #\(frame.index + 1)" : "Original #\(frame.index + 1)"), systemImage: showingReference ? "star" : "photo")
-                    .font(.callout.weight(.medium))
-                Spacer()
-                Button(chinese ? "适配" : "Fit") { fit = true }.help(chinese ? "查看整张原片" : "Fit the full frame")
-                Button("1:1") { fit = false; magnification = 1 }.help(chinese ? "一个原片像素对应一个屏幕像素" : "One source pixel per screen pixel")
-                Button("2×") { fit = false; magnification = 2 }
-                Button {
-                    showingReference.toggle()
-                } label: {
-                    Label(showingReference ? (chinese ? "返回当前" : "Current frame") : (chinese ? "对照参考帧" : "Reference"), systemImage: "arrow.left.arrow.right")
+        ZStack {
+            Color.clear.photonStackCanvas()
+            if let url = displayedURL {
+                NativeImagePreview(url: url, magnification: $magnification, fitToWindow: $fit)
+                    // Never label the previous exposure as the newly selected one.
+                    .opacity(loading || failure != nil ? 0 : 1)
+            }
+            if let failure, !loading {
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundStyle(PhotonStackTheme.error)
+                    Text(failure).font(.caption).multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    Button(chinese ? "在访达中显示原片" : "Show original in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: frame.input)])
+                    }
+                    .buttonStyle(.bordered)
                 }
-                .disabled(referenceURL == nil || frame.reference || loading)
-                .help(chinese ? "切换原片和参考帧，保持缩放；预览未配准" : "Switch at the same zoom; previews are not registered")
-                .accessibilityIdentifier("review.compare-reference")
-            }.buttonStyle(.bordered).controlSize(.small)
-            ZStack {
-                Color.clear.photonStackCanvas()
-                if let url = displayedURL {
-                    NativeImagePreview(url: url, magnification: $magnification, fitToWindow: $fit)
-                        .opacity(loading || failure != nil ? 0 : 1)
-                }
-                if loading {
-                    ProgressView(chinese ? "读取原片…" : "Loading original…")
-                        .padding(14).background(PhotonStackTheme.raised, in: RoundedRectangle(cornerRadius: 8))
-                } else if let failure {
-                    VStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle")
-                        Text(failure).font(.caption).multilineTextAlignment(.center)
-                        Button(chinese ? "在访达中显示原片" : "Show original in Finder") {
-                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: frame.input)])
-                        }
-                    }.padding().background(PhotonStackTheme.raised, in: RoundedRectangle(cornerRadius: 8))
-                }
-            }.frame(minHeight: 190).clipShape(RoundedRectangle(cornerRadius: 6))
-            Text(chinese ? "单张拉伸预览 · 未对齐 · 不改原片；用于检查星形与轨迹，不直接比较亮度。" : "Stretched original, unregistered. Inspect star shape and trails; brightness is not directly comparable.")
-                .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12).photonStackHUDSurface()
+                .padding(.horizontal, 12)
+                .accessibilityIdentifier("review.preview.error")
+            }
         }
+        .frame(minHeight: 190)
+        .overlay(alignment: .top) { information.padding(8) }
+        .overlay(alignment: .bottom) { controls.padding(8) }
+        .clipShape(RoundedRectangle(cornerRadius: PhotonStackTheme.Radius.control))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("review.preview")
         .task(id: requestKey) {
+            releaseGeneration += 1
             referenceURL = nil; showingReference = false; failure = nil; loading = true
+            referenceFailure = nil; referenceLoading = false
             do {
                 if previews.cachedURL(frame.input, model: model) == nil {
                     try await Task.sleep(for: .milliseconds(100))
@@ -116,13 +111,93 @@ struct DeepSkyFramePreview: View {
                 try Task.checkCancellation()
                 currentURL = current; loading = false
                 if let reference, reference.input != frame.input {
-                    // A failed reference preview must not hide the current frame.
-                    let other = try? await previews.load(reference.input, model: model)
-                    try Task.checkCancellation()
-                    referenceURL = other
+                    // A failed reference remains a partial failure; the current
+                    // frame stays visible and usable at its existing zoom.
+                    referenceLoading = true
+                    do {
+                        let other = try await previews.load(reference.input, model: model)
+                        try Task.checkCancellation()
+                        referenceURL = other
+                        referenceLoading = false
+                    } catch is CancellationError { throw CancellationError() }
+                    catch {
+                        guard !Task.isCancelled else { return }
+                        referenceFailure = model.processingErrorMessage(error)
+                        referenceLoading = false
+                    }
                 }
             } catch is CancellationError { }
             catch { if !Task.isCancelled { failure = model.processingErrorMessage(error); loading = false } }
         }
+        .onDisappear { showingReference = false }
+    }
+
+    private var information: some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Label(showingReference && canCompare
+                      ? (chinese ? "参考帧 #\((reference?.index ?? 0) + 1)" : "Reference #\((reference?.index ?? 0) + 1)")
+                      : (chinese ? "原片 #\(frame.index + 1)" : "Original #\(frame.index + 1)"),
+                      systemImage: showingReference && canCompare ? "star" : "photo")
+                    .font(.caption.weight(.medium)).monospacedDigit()
+                Text(chinese ? "拉伸预览 · 未配准" : "Stretched · Unregistered")
+                    .font(.caption2).foregroundStyle(PhotonStackTheme.textSecondary)
+            }
+            .padding(8).photonStackHUDSurface()
+            .help(chinese ? "单张拉伸预览 · 未配准 · 不改原片；用于检查星形与轨迹，不直接比较亮度。"
+                  : "Stretched original, unregistered. Inspect star shape and trails; brightness is not directly comparable. The original is unchanged.")
+            Spacer(minLength: 0)
+            if loading || referenceLoading {
+                HStack(spacing: 4) {
+                    ProgressView().controlSize(.mini)
+                    Text(loading ? (chinese ? "读取原片…" : "Loading original…")
+                         : (chinese ? "读取参考帧…" : "Loading reference…"))
+                        .font(.caption)
+                }
+                .padding(8).photonStackHUDSurface()
+                .accessibilityIdentifier("review.preview.loading")
+            } else if let referenceFailure {
+                Image(systemName: "exclamationmark.triangle")
+                    .foregroundStyle(PhotonStackTheme.warning)
+                    .padding(8).photonStackHUDSurface()
+                    .help((chinese ? "参考帧无法读取：" : "Reference preview unavailable: ") + referenceFailure)
+                    .accessibilityLabel(chinese ? "参考帧无法读取" : "Reference preview unavailable")
+                    .accessibilityValue(referenceFailure)
+                    .accessibilityIdentifier("review.preview.reference-error")
+            }
+        }
+    }
+
+    private var controls: some View {
+        HStack(spacing: 8) {
+            Button(chinese ? "适应" : "Fit") { fit = true }
+                .help(chinese ? "查看整张原片" : "Fit the full frame")
+                .accessibilityIdentifier("review.preview.fit")
+            Button("1:1") { fit = false; magnification = 1 }
+                .help(chinese ? "一个原片像素对应一个屏幕像素" : "One source pixel per screen pixel")
+                .accessibilityIdentifier("review.preview.native")
+            Button("2×") { fit = false; magnification = 2 }
+                .help(chinese ? "以 2 倍像素大小查看星形与轨迹" : "Inspect star shape and trails at twice the pixel size")
+                .accessibilityIdentifier("review.preview.double")
+            Divider().frame(height: 20)
+            ReviewReferenceHoldButton(chinese: chinese, enabled: canCompare,
+                                      help: comparisonHelp, releaseGeneration: releaseGeneration) { holding in
+                showingReference = holding && canCompare
+            }
+        }
+        .buttonStyle(.bordered).controlSize(.small)
+        .padding(8).photonStackHUDSurface()
+    }
+
+    private var comparisonHelp: String {
+        if loading { return chinese ? "正在读取当前原片" : "The current original is loading" }
+        if failure != nil { return chinese ? "当前原片无法读取" : "The current original is unavailable" }
+        if frame.reference { return chinese ? "当前帧就是参考帧" : "This is the reference frame" }
+        if reference == nil { return chinese ? "报告没有参考帧" : "The report has no reference frame" }
+        if referenceLoading { return chinese ? "正在读取参考帧" : "The reference frame is loading" }
+        if let referenceFailure { return (chinese ? "参考帧无法读取：" : "Reference preview unavailable: ") + referenceFailure }
+        if referenceURL == nil { return chinese ? "参考帧预览尚不可用" : "The reference preview is not available yet" }
+        return chinese ? "按住鼠标或聚焦后按住空格查看参考帧，松开恢复；辅助功能操作可切换。保持缩放，预览未配准，亮度不可直接比较。"
+            : "Hold the mouse or focused Space to view the reference; release to restore. Accessibility press toggles. Zoom is retained; previews are unregistered and brightness is not directly comparable."
     }
 }

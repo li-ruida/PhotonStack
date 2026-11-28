@@ -64,6 +64,71 @@ if ["basic", "advanced", "tool", "curves"].contains(scene),
    find(application, identifier: "journey.step.3", depth: 0) != nil {
     guard press("journey.step.3") else { exit(1) }
 }
+// Review interaction tests intentionally persist the minimum sheet size.
+// Normalize only this isolated screenshot scenario to the specified default,
+// so before/after matrices compare the same native surface dimensions.
+if scene == "review" {
+    var sheet: AXUIElement?
+    for _ in 0..<200 {
+        if find(application, identifier: "review.search", depth: 0) != nil {
+            sheet = descendants(application).first { attribute($0, kAXRoleAttribute) as? String == kAXSheetRole }
+            if sheet != nil { break }
+        }
+        Thread.sleep(forTimeInterval: 0.1)
+    }
+    guard let sheet, let running = NSRunningApplication(processIdentifier: pid),
+          running.bundleIdentifier == "dev.photonstack.qualityqa" else {
+        fputs("Could not normalize the isolated review sheet size\n", stderr); exit(1)
+    }
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+        _ = running.activate(options: [])
+    }
+    for _ in 0..<50 {
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { break }
+        Thread.sleep(forTimeInterval: 0.1)
+    }
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+        fputs("Isolated QA app did not become active for sheet resizing\n", stderr); exit(1)
+    }
+    // Keep the attached sheet clear of the display's bottom edge while growing.
+    if let windows = attribute(application, kAXWindowsAttribute) as? [AXUIElement],
+       let parent = windows.first(where: { attribute($0, kAXRoleAttribute) as? String == kAXWindowRole }) {
+        var position = CGPoint(x: 30, y: 40)
+        guard let value = AXValueCreate(.cgPoint, &position),
+              AXUIElementSetAttributeValue(parent, kAXPositionAttribute as CFString, value) == .success else { exit(1) }
+        Thread.sleep(forTimeInterval: 0.3)
+    }
+    func sheetFrame() -> CGRect? {
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        guard let positionValue = attribute(sheet, kAXPositionAttribute),
+              CFGetTypeID(positionValue) == AXValueGetTypeID(),
+              AXValueGetValue(unsafeBitCast(positionValue, to: AXValue.self), .cgPoint, &origin),
+              let sizeValue = attribute(sheet, kAXSizeAttribute),
+              CFGetTypeID(sizeValue) == AXValueGetTypeID(),
+              AXValueGetValue(unsafeBitCast(sizeValue, to: AXValue.self), .cgSize, &size) else { return nil }
+        return CGRect(origin: origin, size: size)
+    }
+    // AppKit can apply a sheet's requested width delta symmetrically. Compensate
+    // from observed geometry, and verify the exact size before capture. This is
+    // only screenshot setup; the interaction driver tests actual corner drags.
+    guard let before = sheetFrame() else { exit(1) }
+    let targetSize = CGSize(width: 1180, height: 780)
+    for _ in 0..<4 {
+        guard let current = sheetFrame() else { exit(1) }
+        if abs(current.width - targetSize.width) < 0.5 && abs(current.height - targetSize.height) < 0.5 { break }
+        var requested = CGSize(width: current.width + (targetSize.width - current.width) / 2, height: targetSize.height)
+        guard let value = AXValueCreate(.cgSize, &requested),
+              AXUIElementSetAttributeValue(sheet, kAXSizeAttribute as CFString, value) == .success else { exit(1) }
+        Thread.sleep(forTimeInterval: 0.3)
+        fputs("Review sheet normalization step: \(current.size) -> \(String(describing: sheetFrame()?.size))\n", stderr)
+    }
+    guard let after = sheetFrame(), abs(after.width - targetSize.width) < 0.5,
+          abs(after.height - targetSize.height) < 0.5 else {
+        fputs("Review sheet default geometry mismatch: \(before) -> \(String(describing: sheetFrame()))\n", stderr); exit(1)
+    }
+    fputs("Review sheet normalized by verified AX geometry: \(before.size) -> \(after.size)\n", stderr)
+}
 if scene == "advanced" || scene == "tool" {
     guard press("finish.tab.advanced") else { exit(1) }
     if scene == "tool" {

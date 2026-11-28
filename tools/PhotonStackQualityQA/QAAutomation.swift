@@ -74,7 +74,11 @@ final class QAAutomation {
             // inactive control colors are never mistaken for disabled states.
             try await activateForCapture(active)
             if configuration.workspaceInteractions {
-                try await runWorkspaceInteractions(window: window, output: output, name: name)
+                if scene == "review" {
+                    try await runReviewInteractions(window: window, output: output, name: name)
+                } else {
+                    try await runWorkspaceInteractions(window: window, output: output, name: name)
+                }
                 await PhotonStackApplicationActivity.waitForPendingSettingsPersistence()
                 exit(0)
             }

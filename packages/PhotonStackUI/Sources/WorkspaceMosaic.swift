@@ -83,14 +83,20 @@ struct MosaicSection: View {
                 }
             }
 
-            Picker(model.localized(.mosaicAlignment), selection: $parameters.mosaicAlignment) {
-                ForEach(MosaicAlignmentMode.allCases) { alignment in
-                    Text(model.mosaicAlignmentName(alignment))
-                        .tag(alignment)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(model.localized(.mosaicAlignment))
+                Picker(model.localized(.mosaicAlignment), selection: $parameters.mosaicAlignment) {
+                    ForEach(MosaicAlignmentMode.allCases) { alignment in
+                        Text(model.mosaicAlignmentName(alignment))
+                            .tag(alignment)
+                    }
                 }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("mosaic.alignment")
             }
-            .pickerStyle(.segmented)
-            .accessibilityIdentifier("mosaic.alignment")
 
             Picker(model.localized(.mosaicBlend), selection: $parameters.mosaicBlendMode) {
                 ForEach(MosaicBlendMode.allCases) { blendMode in

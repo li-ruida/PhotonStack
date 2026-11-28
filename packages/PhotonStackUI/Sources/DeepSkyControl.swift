@@ -30,7 +30,6 @@ struct DeepSkyRecipeSheet: View {
     @State private var openingScope: DeepSkyReviewOpeningScope
     @State private var checkingSchema = true
     @State private var protectionPresented = false
-    @State private var stackSetupExpanded = false
     private var chinese: Bool { model.language == .simplifiedChinese }
     private var report: DeepSkyReport? { model.project.deepSkySettings?.lastReport }
     init(model: PhotonStackWorkspaceModel, presented: Binding<Bool>, reviewFilter: Binding<DeepSkyReviewFilter?>,
@@ -40,6 +39,18 @@ struct DeepSkyRecipeSheet: View {
         _reviewFilter = reviewFilter
         self.onImport = onImport
         _openingScope = State(initialValue: DeepSkyReviewOpeningScope(settings: model.deepSkySettings))
+    }
+
+    private func selectTab(_ destination: Int) {
+        guard destination != tab else { return }
+        // Clear native control/field focus while the old page is still enabled.
+        // Disabling a focused native control during a SwiftUI environment update
+        // can recursively ask FocusBridge for another key view.
+        if let keyWindow = NSApp?.keyWindow {
+            let window = keyWindow.attachedSheet ?? keyWindow
+            window.makeFirstResponder(nil)
+        }
+        tab = destination
     }
 
     private var processingPresentation: DeepSkyProcessingPresentation {
@@ -57,11 +68,16 @@ struct DeepSkyRecipeSheet: View {
         let tooFew = plannedCount < minimumKept
         ToolSheetShell(id: "deep-sky", title: chinese ? "深空筛片与堆栈" : "Deep Sky Assessment & Stack",
                        size: .review, chinese: chinese, onClose: { presented = false }) {
-            Picker(chinese ? "工作区" : "Workspace", selection: $tab) {
-                Text(chinese ? "筛片工作台" : "Frame review").tag(1)
-                Text(chinese ? "处理参数" : "Processing settings").tag(0)
-            }.pickerStyle(.segmented).labelsHidden()
-                .help(chinese ? "排除只跳过本次堆栈，原片保留" : "Exclusion skips this stack; original files are retained")
+            HStack(spacing: 12) {
+                Picker(chinese ? "工作区" : "Workspace", selection: Binding(get: { tab }, set: selectTab)) {
+                    Text(chinese ? "审片" : "Review").tag(1)
+                    Text(chinese ? "参数" : "Settings").tag(0)
+                }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 280)
+                    .help(chinese ? "排除只跳过本次堆栈，原片保留" : "Exclusion skips this stack; original files are retained")
+                Spacer(minLength: 8)
+                StackModeControl(model: model)
+                DeepSkyPreflightView(model: model)
+            }
         } content: {
             VStack(alignment: .leading, spacing: 12) {
             if resultIsCurrent && !model.isProcessing, let report {
@@ -70,20 +86,13 @@ struct DeepSkyRecipeSheet: View {
                     presented = false
                 }, editFinishing: {
                     expandedSettings = ["background", "denoise", "develop"]
-                    tab = 0
+                    selectTab(0)
                 }, reviewFrames: {
                     reviewQuery = ""
                     reviewFilter = report.frames.contains(where: DeepSkyReview.attention) ? .attention : .all
-                    tab = 1
+                    selectTab(1)
                 })
                 .accessibilityIdentifier("deep-sky.stack-complete")
-            }
-            if report == nil || tab == 0 {
-                StackModeControl(model: model)
-            } else {
-                DisclosureGroup(chinese ? "堆栈模式与对齐设置" : "Stack mode and alignment", isExpanded: $stackSetupExpanded) {
-                    StackModeControl(model: model).padding(.top, 6)
-                }.font(.callout)
             }
             ZStack {
                 reviewContent(reportIsCurrent: reportIsCurrent, canReview: canReview, settings: settings)
@@ -98,9 +107,6 @@ struct DeepSkyRecipeSheet: View {
             VStack(alignment: .leading, spacing: 8) {
             if model.isProcessing && (report != nil || tab == 0) {
                 DeepSkyProcessingView(presentation: processingPresentation, compact: true)
-            }
-            if !model.isProcessing && !model.lightAssets.isEmpty {
-                DeepSkyPreflightView(model: model)
             }
             if let error = model.errorMessage {
                 StatusBanner(kind: .error, message: model.localizedMessage(error), chinese: chinese)
@@ -192,7 +198,7 @@ struct DeepSkyRecipeSheet: View {
                         .accessibilityIdentifier("deep-sky.continue-finishing")
                 } else {
                     Button(chinese ? "确认并堆栈 \(plannedCount) 张" : "Confirm & stack \(plannedCount) frames") {
-                        tab = 1; model.startDeepSkyWorkflow(analyzeOnly: false)
+                        selectTab(1); model.startDeepSkyWorkflow(analyzeOnly: false)
                     }
                     .toolPrimaryAction().disabled(model.deepSkySchema == nil || tooFew)
                     .accessibilityIdentifier("deep-sky.confirm-stack")
@@ -209,7 +215,7 @@ struct DeepSkyRecipeSheet: View {
     }
 
     private func analyze() {
-        tab = 1
+        selectTab(1)
         reviewQuery = ""
         openingScope = DeepSkyReviewOpeningScope(settings: model.deepSkySettings)
         reviewFilter = nil

@@ -15,14 +15,15 @@ enum DeepSkyReviewFilter: String, CaseIterable {
 }
 
 enum DeepSkyReviewSort: String, CaseIterable {
-    case attention, capture, fwhm, noise, coverage
-    func title(chinese: Bool) -> String {
+    case attention, capture, fwhm, eccentricity, noise, coverage
+    func title(chinese: Bool, reversed: Bool = false) -> String {
         switch self {
         case .attention: chinese ? "异常优先" : "Attention first"
-        case .capture: chinese ? "拍摄顺序" : "Capture order"
-        case .fwhm: chinese ? "星点从大到小" : "Largest stars first"
-        case .noise: chinese ? "噪声从高到低" : "Noisiest first"
-        case .coverage: chinese ? "覆盖率从低到高" : "Lowest coverage first"
+        case .capture: reversed ? (chinese ? "拍摄倒序" : "Reverse capture order") : (chinese ? "拍摄顺序" : "Capture order")
+        case .fwhm: reversed ? (chinese ? "星点从小到大" : "Smallest stars first") : (chinese ? "星点从大到小" : "Largest stars first")
+        case .eccentricity: reversed ? (chinese ? "偏心率从低到高" : "Least elongated first") : (chinese ? "偏心率从高到低" : "Most elongated first")
+        case .noise: reversed ? (chinese ? "噪声从低到高" : "Quietest first") : (chinese ? "噪声从高到低" : "Noisiest first")
+        case .coverage: reversed ? (chinese ? "覆盖率从高到低" : "Highest coverage first") : (chinese ? "覆盖率从低到高" : "Lowest coverage first")
         }
     }
 }
@@ -200,7 +201,7 @@ enum DeepSkyReview {
     }
 
     static func listing(_ frames: [DeepSkyReport.Frame], selection: DeepSkyReviewSelection,
-                        filter: DeepSkyReviewFilter, query: String, sort: DeepSkyReviewSort, index: [String: [String]] = [:]) -> Listing {
+                        filter: DeepSkyReviewFilter, query: String, sort: DeepSkyReviewSort, reversed: Bool = false, index: [String: [String]] = [:]) -> Listing {
         var counts: [DeepSkyReviewFilter: Int] = [.all: frames.count]
         var visible: [(frame: DeepSkyReport.Frame, rank: Int)] = []
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -242,10 +243,11 @@ enum DeepSkyReview {
             let a = lhs.frame, b = rhs.frame
             switch sort {
             case .attention: if lhs.rank != rhs.rank { return lhs.rank > rhs.rank }
-            case .fwhm: if a.fwhm != b.fwhm { return a.fwhm > b.fwhm }
-            case .noise: if a.noiseRatio != b.noiseRatio { return a.noiseRatio > b.noiseRatio }
-            case .coverage: if a.coverage != b.coverage { return a.coverage < b.coverage }
-            case .capture: break
+            case .fwhm: if a.fwhm != b.fwhm { return reversed ? a.fwhm < b.fwhm : a.fwhm > b.fwhm }
+            case .eccentricity: if a.eccentricity != b.eccentricity { return reversed ? a.eccentricity < b.eccentricity : a.eccentricity > b.eccentricity }
+            case .noise: if a.noiseRatio != b.noiseRatio { return reversed ? a.noiseRatio < b.noiseRatio : a.noiseRatio > b.noiseRatio }
+            case .coverage: if a.coverage != b.coverage { return reversed ? a.coverage > b.coverage : a.coverage < b.coverage }
+            case .capture: if reversed { return a.index > b.index }
             }
             return a.index < b.index
         }

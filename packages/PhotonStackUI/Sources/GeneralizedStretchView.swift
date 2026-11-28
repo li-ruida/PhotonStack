@@ -42,13 +42,13 @@ struct GeneralizedStretchView: View {
                         Text(zh ? "拉伸后" : "After").tag(false)
                     }.pickerStyle(.segmented).accessibilityIdentifier("ghs.compare")
                     ZStack {
-                        Color.black
-                        if let image = session.image { Image(nsImage: image).resizable().scaledToFit() }
-                        else { Text(zh ? "等待预览" : "Waiting for preview").foregroundStyle(.white.opacity(0.6)) }
+                        Color.clear.photonStackCanvas()
+                        if let image = session.image { Image(nsImage: image).resizable().scaledToFit().photonStackMatte() }
+                        else { Text(zh ? "等待预览" : "Waiting for preview").foregroundStyle(PhotonStackTheme.canvasTextPrimary) }
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                     if let r = session.report {
                         GeneralizedStretchPlot(report: r, zh: zh).frame(height: 130)
-                        Text(zh ? "灰色：拉伸前；蓝色：拉伸后；白线：当前曲线。" : "Full-image luminance histogram (log counts): gray before, blue after; white line is the current curve.")
+                        Text(zh ? "虚线：拉伸前；灰色填充：拉伸后；白线：当前曲线。" : "Luminance histogram (log counts): dashed before, gray fill after; white line is the curve.")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                 }
@@ -105,9 +105,9 @@ struct GeneralizedStretchView: View {
                         }
                         if !session.settings.isValid {
                             Text(zh ? "请检查参数：暗部保护 ≤ 对称点 ≤ 高光保护，且黑点须小于白点。" : "Check settings: shadow protection ≤ symmetry ≤ highlight protection; black must be below white.")
-                                .foregroundStyle(.orange).font(.caption)
+                                .foregroundStyle(PhotonStackTheme.warning).font(.caption)
                         } else if !session.isCurrent {
-                            Text(zh ? "参数已更改，预览待更新。" : "Settings changed; update the preview.").foregroundStyle(.orange).font(.caption)
+                            Text(zh ? "参数已更改，预览待更新。" : "Settings changed; update the preview.").foregroundStyle(PhotonStackTheme.warning).font(.caption)
                         }
                         if let r = session.report {
                             Text(zh ? "截断像素：黑场 \(r.belowBlack)，白场 \(r.aboveWhite)\n颜色越界混合：\(r.gamutBlendedPixels) / \(r.coveredPixels)"
@@ -183,17 +183,20 @@ private struct GeneralizedStretchPlot: View {
     var body: some View {
         Canvas { context, size in
             let peak = log1p(Double(max(report.beforeHistogram.max() ?? 1, report.afterHistogram.max() ?? 1)))
-            for (values, color) in [(report.beforeHistogram, Color.gray.opacity(0.5)), (report.afterHistogram, Color.blue.opacity(0.7))] {
+            for (values, before) in [(report.beforeHistogram, true), (report.afterHistogram, false)] {
                 var path = Path(); path.move(to: CGPoint(x: 0, y: size.height))
                 for (i, n) in values.enumerated() { path.addLine(to: CGPoint(x: Double(i)*size.width/255, y: size.height*(1-log1p(Double(n))/peak))) }
-                path.addLine(to: CGPoint(x: size.width, y: size.height)); path.closeSubpath(); context.fill(path, with: .color(color))
+                path.addLine(to: CGPoint(x: size.width, y: size.height)); path.closeSubpath()
+                if !before { context.fill(path, with: .color(PhotonStackTheme.histogramFill)) }
+                context.stroke(path, with: .color(PhotonStackTheme.histogramStroke), style: StrokeStyle(lineWidth: 1, dash: before ? [3, 3] : []))
             }
             var curve = Path()
             for (i, y) in report.curve.enumerated() {
                 let point = CGPoint(x: Double(i)*size.width/1024, y: (1-y)*size.height)
                 if i == 0 { curve.move(to: point) } else { curve.addLine(to: point) }
             }
-            context.stroke(curve, with: .color(.primary), lineWidth: 1.5)
-        }.accessibilityLabel(zh ? "拉伸曲线与前后亮度直方图" : "Stretch curve and luminance histograms")
+            context.stroke(curve, with: .color(PhotonStackTheme.canvasTextPrimary), lineWidth: 1.5)
+        }.background(PhotonStackTheme.scopeWell)
+            .accessibilityLabel(zh ? "拉伸曲线与前后亮度直方图" : "Stretch curve and luminance histograms")
     }
 }

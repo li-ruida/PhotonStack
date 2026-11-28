@@ -31,7 +31,9 @@ struct ApplicationStateSynchronizationModifier: ViewModifier {
                     analysisWorkerCount: model.analysisWorkerCount,
                     stackWorkerCount: model.stackWorkerCount,
                     computeBackend: model.computeBackend,
-                    promptToSaveOnExit: model.promptToSaveOnExit
+                    promptToSaveOnExit: model.promptToSaveOnExit,
+                    appearance: model.appearance,
+                    canvasBackground: model.canvasBackground
                 )
                 commandState.update(snapshot)
             }

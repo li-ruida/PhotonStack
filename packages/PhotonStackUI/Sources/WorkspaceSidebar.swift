@@ -51,7 +51,7 @@ struct AssetSidebar: View {
                         if model.isShowingMosaicResult { Image(systemName: "checkmark") }
                     }
                     .padding(8)
-                    .background(model.isShowingMosaicResult ? Color.accentColor.opacity(0.16) : .clear,
+                    .background(model.isShowingMosaicResult ? PhotonStackTheme.accentSubtle : .clear,
                                 in: RoundedRectangle(cornerRadius: 6))
                     .contentShape(Rectangle())
                 }
@@ -76,7 +76,7 @@ struct AssetSidebar: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
-                    .background(model.isShowingLatestDeepSkyResult ? Color.accentColor.opacity(0.16) : .clear,
+                    .background(model.isShowingLatestDeepSkyResult ? PhotonStackTheme.accentSubtle : .clear,
                                 in: RoundedRectangle(cornerRadius: 6))
                     .contentShape(Rectangle())
                 }
@@ -93,7 +93,7 @@ struct AssetSidebar: View {
 
                 VStack(spacing: 12) {
                     Image(systemName: "photo.on.rectangle.angled")
-                        .font(.system(size: 38, weight: .regular))
+                        .font(.largeTitle)
                         .foregroundStyle(.secondary)
 
                     Text(model.localized(.emptyAssetsTitle))
@@ -110,7 +110,7 @@ struct AssetSidebar: View {
                         Label(model.localized(.importAction), systemImage: "plus")
                             .frame(maxWidth: 180)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .help(model.localized(.emptyAssetsMessage))
                     .disabled(model.isProcessing)
                 }
@@ -141,6 +141,12 @@ struct AssetSidebar: View {
                                                     showsRemoveButton: hoveredAssetID == asset.id || selection == row)
                                 }
                                 .tag(row)
+                                .listRowBackground(selection == row ? PhotonStackTheme.accentSubtle : .clear)
+                                .background {
+                                    #if os(macOS)
+                                    SidebarSelectionAppearance()
+                                    #endif
+                                }
                                 .contentShape(Rectangle())
                                 .onHover { hoveredAssetID = $0 ? asset.id : nil }
 
@@ -153,6 +159,7 @@ struct AssetSidebar: View {
                                             .padding(.leading, 22)
                                             .help(frame.path)
                                             .tag(SidebarSelection.frame(asset.id, frame))
+                                            .listRowBackground(selection == .frame(asset.id, frame) ? PhotonStackTheme.accentSubtle : .clear)
                                     }
                                 }
                             }
@@ -168,6 +175,7 @@ struct AssetSidebar: View {
                     }
                 }
                 .listStyle(.sidebar)
+                .scrollContentBackground(.hidden)
                 .contextMenu(forSelectionType: SidebarSelection.self) { rows in
                     if case let .asset(id) = rows.first, let asset = model.project.assets.first(where: { $0.id == id }) {
                         Button { presentRelinkPanel(for: asset, model: model) } label: {
@@ -194,12 +202,8 @@ struct AssetSidebar: View {
                 }
             }
 
-            Divider()
-
-            BuildIdentityBadge()
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
         }
+        .background(PhotonStackTheme.chrome)
         .onChange(of: model.project.id) {
             expandedPanels.removeAll()
             selectedFrame = nil
@@ -254,6 +258,32 @@ struct AssetSidebar: View {
     }
 }
 
+#if os(macOS)
+/// Keep the native List's selection, keyboard and accessibility behavior. Only
+/// its opaque system highlight is suppressed; the row supplies accentSubtle.
+private struct SidebarSelectionAppearance: NSViewRepresentable {
+    func makeNSView(context: Context) -> Attachment { Attachment() }
+    func updateNSView(_ nsView: Attachment, context: Context) { nsView.apply() }
+
+    final class Attachment: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); apply() }
+        override func layout() { super.layout(); apply() }
+        func apply() {
+            var ancestor = superview
+            while let view = ancestor {
+                if let table = view as? NSTableView {
+                    table.selectionHighlightStyle = .none
+                    return
+                }
+                ancestor = view.superview
+            }
+        }
+    }
+}
+
+#endif
+
 private enum SidebarSelection: Hashable {
     case asset(PhotonStackAsset.ID)
     case frame(PhotonStackAsset.ID, URL)
@@ -265,19 +295,6 @@ private struct SidebarAssetGroup: Identifiable {
 
     var id: CalibrationFrameRole {
         role
-    }
-}
-
-private struct BuildIdentityBadge: View {
-    private let identity = PhotonStackBuildIdentity.current
-
-    var body: some View {
-        Text("v\(identity.version)")
-        .font(.caption2)
-        .foregroundStyle(.secondary)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .help(identity.helpText)
-        .accessibilityLabel("PhotonStack \(identity.displayText)")
     }
 }
 
@@ -294,19 +311,22 @@ private struct SidebarAssetRow: View {
             Image(systemName: iconName)
                 .foregroundStyle(
                     missing
-                        ? Color.orange
-                        : (isSelected ? Color.accentColor : Color.secondary)
+                        ? PhotonStackTheme.warning
+                        : PhotonStackTheme.textSecondary
                 )
                 .frame(width: 18)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(asset.displayName)
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(PhotonStackTheme.textPrimary)
                 Text(subtitle)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .monospacedDigit()
             }
 
             Spacer(minLength: 6)

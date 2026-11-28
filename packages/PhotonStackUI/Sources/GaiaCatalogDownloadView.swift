@@ -47,14 +47,14 @@ struct GaiaCatalogDownloadView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(t("已保存 \(result.manifest.count) 颗光谱星 · 跳过 \(result.manifest.skipped.count) 颗", "Saved \(result.manifest.count) spectral stars · Skipped \(result.manifest.skipped.count)")).font(.subheadline.bold())
                     Text(String(format: "J%.8f · %d × 336–1020 nm", result.manifest.query.epoch ?? 0, 343)).font(.caption).monospacedDigit()
-                    if result.manifest.limited { Text(t("达到候选数量上限，仅选取当前范围内较亮的恒星。可提高上限后重新下载。", "Candidate limit reached; this contains the brightest subset. Increase the limit to retrieve more.")).font(.caption).foregroundStyle(.orange) }
+                    if result.manifest.limited { Text(t("达到候选数量上限，仅选取当前范围内较亮的恒星。可提高上限后重新下载。", "Candidate limit reached; this contains the brightest subset. Increase the limit to retrieve more.")).font(.caption).foregroundStyle(PhotonStackTheme.warning) }
                     if !result.manifest.skipped.isEmpty {
                         DisclosureGroup(t("跳过原因", "Skipped sources")) {
                             ScrollView { VStack(alignment: .leading) { ForEach(result.manifest.skipped, id: \.id) { s in Text(s.id + " · " + reason(s.reason)).font(.caption).textSelection(.enabled) } } }.frame(maxHeight: 80)
                         }.font(.caption)
                     }
                     Button(t("查看数据文件夹", "Show data folder")) { NSWorkspace.shared.activateFileViewerSelecting([result.directory]) }
-                    if !current { Text(t("查询条件已改变，请重新下载或重开保存的数据。", "Query settings changed; download again or reopen saved data.")).font(.caption).foregroundStyle(.orange) }
+                    if !current { Text(t("查询条件已改变，请重新下载或重开保存的数据。", "Query settings changed; download again or reopen saved data.")).font(.caption).foregroundStyle(PhotonStackTheme.warning) }
                 }
             }
             Spacer(minLength: 0)

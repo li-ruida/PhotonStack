@@ -233,7 +233,7 @@ private struct BatchRegistrationFrameSelection: View {
                 if selectedCount == 0 {
                     Text(model.localized(.registrationNoFramesSelected))
                         .font(.caption2)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(PhotonStackTheme.error)
                 }
             }
         }

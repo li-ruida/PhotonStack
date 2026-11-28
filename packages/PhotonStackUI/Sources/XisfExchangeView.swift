@@ -35,7 +35,7 @@ struct XisfExchangeView:View {
                 Text(zh ? "仅导出 FITS 主图像，不包含扩展数据。遇到不支持的编码会提示原因。":"Export the primary image on its existing grid. Scaled integers, Bayer offsets and bottom-up orientation require explicit conversion first; extension HDUs are not exported.").font(.caption).foregroundStyle(.secondary)
             }
             if importing, !(0..<1024).contains(image) {
-                Text(zh ? "图像序号须为 0–1023。" : "Image index must be 0–1023.").font(.caption).foregroundStyle(.orange)
+                Text(zh ? "图像序号须为 0–1023。" : "Image index must be 0–1023.").font(.caption).foregroundStyle(PhotonStackTheme.warning)
             }
             ToolActionBar {
                 Spacer()

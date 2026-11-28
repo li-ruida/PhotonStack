@@ -49,7 +49,7 @@ struct CalibrationJobView: View {
             if let error = model.error {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(t("校准未完成。请检查文件和母片分配后重试，已完成的帧会保留。", "This operation did not succeed. Check master assignments and that source frames, masters and task files are readable and unchanged. Saved frames are retained."))
-                        .foregroundStyle(.red).accessibilityIdentifier("calibration.job-error")
+                        .foregroundStyle(PhotonStackTheme.error).accessibilityIdentifier("calibration.job-error")
                     DisclosureGroup(t("错误详情", "Error details")) {
                         ScrollView { Text(error).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 90)
                     }.accessibilityIdentifier("calibration.job-error-details")
@@ -141,7 +141,7 @@ struct CalibrationJobView: View {
                                 ForEach(0..<3, id: \.self) { role in
                                     masterPicker(draft, role: role, frames: [frame], options: draft.candidates(frame: frame, role: role), id: "frame")
                                 }
-                                if let issue = draft.issue(frame: frame) { Text(issueText(issue)).font(.caption).foregroundStyle(.orange) }
+                                if let issue = draft.issue(frame: frame) { Text(issueText(issue)).font(.caption).foregroundStyle(PhotonStackTheme.warning) }
                             }
                         }
                         Divider()

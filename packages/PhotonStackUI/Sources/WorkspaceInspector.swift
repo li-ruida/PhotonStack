@@ -13,7 +13,8 @@ struct InspectorPanel: View {
     @Binding var page: WorkspaceInspectorPage
     var isFinishing: Bool
     @State private var expandedGroups: Set<InspectorToolGroup> = Set(InspectorToolGroup.defaultExpanded)
-    private let groupAnimation = Animation.interactiveSpring(response: 0.28, dampingFraction: 0.9, blendDuration: 0.08)
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var groupAnimation: Animation? { reduceMotion ? nil : .easeOut(duration: 0.15) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -127,13 +128,15 @@ struct InspectorPanel: View {
                         }
                     }
                 }
-                .padding(16)
+                .padding(12)
             }
+            .scrollContentBackground(.hidden)
 
             Divider()
 
             StatusConsole(model: model)
         }
+        .background(PhotonStackTheme.chrome)
     }
 
     private func binding(for group: InspectorToolGroup) -> Binding<Bool> {
@@ -273,7 +276,8 @@ private struct InspectorToolGroupView<Content: View>: View {
     var summary: String? = nil
     @Binding var isExpanded: Bool
     @ViewBuilder let content: () -> Content
-    private let groupAnimation = Animation.interactiveSpring(response: 0.28, dampingFraction: 0.9, blendDuration: 0.08)
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var groupAnimation: Animation? { reduceMotion ? nil : .easeOut(duration: 0.15) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -282,7 +286,7 @@ private struct InspectorToolGroupView<Content: View>: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: group.iconName)
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(PhotonStackTheme.textSecondary)
                         .frame(width: 18)
                         .transaction { transaction in
                             transaction.animation = nil
@@ -292,6 +296,7 @@ private struct InspectorToolGroupView<Content: View>: View {
                         Text(model.localized(group.titleKey))
                             .font(.subheadline)
                             .fontWeight(.semibold)
+                            .foregroundStyle(PhotonStackTheme.textSecondary)
                             .transaction { transaction in
                                 transaction.animation = nil
                             }
@@ -343,7 +348,8 @@ private struct CollapsibleInspectorContent<Content: View>: View {
     let isExpanded: Bool
     @ViewBuilder let content: () -> Content
     @State private var measuredHeight: CGFloat = 0
-    private let groupAnimation = Animation.interactiveSpring(response: 0.28, dampingFraction: 0.9, blendDuration: 0.08)
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var groupAnimation: Animation? { reduceMotion ? nil : .easeOut(duration: 0.15) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {

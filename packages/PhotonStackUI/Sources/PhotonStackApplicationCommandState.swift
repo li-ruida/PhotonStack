@@ -1,9 +1,16 @@
 import PhotonStackAppCore
 import SwiftUI
 
+public extension Notification.Name {
+    static let photonStackSetAppearance = Notification.Name("dev.photonstack.setAppearance")
+    static let photonStackSetCanvasBackground = Notification.Name("dev.photonstack.setCanvasBackground")
+}
+
 public struct PhotonStackApplicationCommandSnapshot: Equatable, Sendable {
     public var language: AppLanguage
     public var promptToSaveOnExit: Bool
+    public var appearance: PhotonStackAppearance
+    public var canvasBackground: PhotonStackCanvasBackground
     public var analysisWorkerCount: Int
     public var stackWorkerCount: Int
     public var computeBackend: DeepSkyComputeBackend
@@ -21,12 +28,16 @@ public struct PhotonStackApplicationCommandSnapshot: Equatable, Sendable {
         computeBackend: DeepSkyComputeBackend? = nil,
         performance: DeepSkyRunPerformance? = nil,
         promptToSaveOnExit: Bool = false,
+        appearance: PhotonStackAppearance = .darkroom,
+        canvasBackground: PhotonStackCanvasBackground = .nearBlack,
         isWorkspaceActive: Bool,
         canRunBatchRegistration: Bool,
         canPreviewLayerStack: Bool
     ) {
         self.language = language
         self.promptToSaveOnExit = promptToSaveOnExit
+        self.appearance = appearance
+        self.canvasBackground = canvasBackground
         self.analysisWorkerCount = AppSettings.normalizedAnalysisWorkerCount(analysisWorkerCount)
         self.stackWorkerCount = AppSettings.normalizedStackWorkerCount(stackWorkerCount)
         self.computeBackend = computeBackend ?? DeepSkyComputeBackend(gpuAcceleration: gpuAccelerationEnabled)
@@ -42,7 +53,9 @@ public struct PhotonStackApplicationCommandSnapshot: Equatable, Sendable {
         stackWorkerCount: Int = 0,
         gpuAccelerationEnabled: Bool? = nil,
         computeBackend: DeepSkyComputeBackend? = nil,
-        promptToSaveOnExit: Bool = false
+        promptToSaveOnExit: Bool = false,
+        appearance: PhotonStackAppearance = .darkroom,
+        canvasBackground: PhotonStackCanvasBackground = .nearBlack
     ) -> Self {
         Self(
             language: language,
@@ -51,6 +64,8 @@ public struct PhotonStackApplicationCommandSnapshot: Equatable, Sendable {
             gpuAccelerationEnabled: gpuAccelerationEnabled,
             computeBackend: computeBackend,
             promptToSaveOnExit: promptToSaveOnExit,
+            appearance: appearance,
+            canvasBackground: canvasBackground,
             isWorkspaceActive: false,
             canRunBatchRegistration: false,
             canPreviewLayerStack: false
@@ -98,6 +113,18 @@ public final class PhotonStackApplicationCommandState: ObservableObject {
             name: .photonStackSetApplicationLanguage,
             object: language
         )
+    }
+
+    public func requestAppearance(_ appearance: PhotonStackAppearance) {
+        guard snapshot.appearance != appearance else { return }
+        snapshot.appearance = appearance
+        NotificationCenter.default.post(name: .photonStackSetAppearance, object: appearance)
+    }
+
+    public func requestCanvasBackground(_ background: PhotonStackCanvasBackground) {
+        guard snapshot.canvasBackground != background else { return }
+        snapshot.canvasBackground = background
+        NotificationCenter.default.post(name: .photonStackSetCanvasBackground, object: background)
     }
 
     public func requestPromptToSaveOnExit(_ enabled: Bool) {

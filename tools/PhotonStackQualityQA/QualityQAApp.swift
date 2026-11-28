@@ -10,7 +10,10 @@ import SwiftUI
 struct QualityQAApp: App {
     @StateObject private var model: PhotonStackWorkspaceModel
     @StateObject private var commands = PhotonStackApplicationCommandState()
+    @State private var minimumContentHeight: CGFloat = 668
     private let workflows: WorkflowRepository
+    private let configuration: QAConfiguration
+    private let automation: QAAutomation
 
     init() {
         guard Bundle.main.bundleIdentifier == "dev.photonstack.qualityqa",
@@ -18,38 +21,74 @@ struct QualityQAApp: App {
               path.hasPrefix("/"), path != "/" else {
             fatalError("Launch the staged QA app with its explicit isolated data directory.")
         }
+        let configuration = QAConfiguration(arguments: CommandLine.arguments)
+        QAAccessibility.install(configuration.accessibility)
+        self.configuration = configuration
         let root = URL(fileURLWithPath: path, isDirectory: true)
+            .appendingPathComponent(configuration.caseName ?? "manual", isDirectory: true)
+        try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        setenv("PHOTONSTACK_CALIBRATION_LIBRARY", root.appendingPathComponent("calibration-library").path, 1)
         let service = CLIProcessingService(executableURL:
             Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/photonstack"))
-        _model = StateObject(wrappedValue: PhotonStackWorkspaceModel(
-            project: PhotonStackProject(name: "QA · Synthetic workflow check"),
-            language: .simplifiedChinese, autosaveEnabled: false,
+        let project = try! QAFixture.project(configuration: configuration, directory: root)
+        let settings = QASettingsStore(language: configuration.language, appearance: configuration.appearance)
+        let model = PhotonStackWorkspaceModel(
+            project: project,
+            language: configuration.language, autosaveEnabled: false,
             processingService: service,
-            settingsRepository: AppSettingsRepository(settingsURL: root.appendingPathComponent("settings.json")),
-            previewDirectory: root.appendingPathComponent("previews", isDirectory: true)))
+            settingsRepository: settings,
+            previewDirectory: root.appendingPathComponent("previews", isDirectory: true))
+        _model = StateObject(wrappedValue: model)
+        automation = QAAutomation(configuration: configuration, model: model, root: root)
         workflows = WorkflowRepository(url: root.appendingPathComponent("workflows.json"))
     }
 
     var body: some Scene {
+        qaWindow
+    }
+
+    private var qaWindow: some Scene {
         Window("PhotonStack Quality QA — isolated", id: "qa") {
             PhotonStackRootView(workspaceModel: model, workflowRepository: workflows,
                                applicationCommandState: commands)
-                .frame(minWidth: 1120, minHeight: 720)
-                .background(QAWindowLayoutProbe())
+                .frame(minWidth: 1120, minHeight: configuration.compactToolbar ? minimumContentHeight : 720)
+                .modifier(QABaselineAppearance(configuration: configuration))
+                .background(QAWindowLayoutProbe(compact: configuration.compactToolbar, minimumContentHeight: $minimumContentHeight))
+                .background(QAAccessibilityEnvironmentProbe(automation: automation))
                 .onAppear { NSApp.setActivationPolicy(.regular); NSApp.activate(ignoringOtherApps: true) }
+                .task { await automation.run() }
         }
         .commands { PhotonStackProcessCommands(state: commands) }
     }
 }
 
+private struct QABaselineAppearance: ViewModifier {
+    let configuration: QAConfiguration
+    func body(content: Content) -> some View {
+        if configuration.compactToolbar { content }
+        else { content.preferredColorScheme(configuration.appearance) }
+    }
+}
+
 /// Records actual AppKit geometry for small-window layout regression checks.
-/// This lives only in the isolated QA harness and never changes window sizing.
+/// Baseline geometry is untouched. Compact mode mirrors the new app's minimum.
 private struct QAWindowLayoutProbe: NSViewRepresentable {
-    func makeNSView(context: Context) -> ProbeView { ProbeView() }
-    func updateNSView(_ nsView: ProbeView, context: Context) {}
+    let compact: Bool
+    @Binding var minimumContentHeight: CGFloat
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView(); updateNSView(view, context: context); return view
+    }
+    func updateNSView(_ nsView: ProbeView, context: Context) {
+        nsView.onChromeChange = compact ? { value in
+            if abs(minimumContentHeight - value) > 0.5 { minimumContentHeight = value }
+        } : nil
+    }
 
     final class ProbeView: NSView {
         private var pending: Task<Void, Never>?
+        var onChromeChange: ((CGFloat) -> Void)?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override func layout() {
             super.layout()
@@ -74,6 +113,7 @@ private struct QAWindowLayoutProbe: NSViewRepresentable {
                 self.pending = nil
                 guard let window = self.window, let content = window.contentView,
                       let path = Bundle.main.object(forInfoDictionaryKey: "PhotonStackQADataRoot") as? String else { return }
+                self.onChromeChange?(max(600, 720 - (window.frame.height - window.contentLayoutRect.height)))
                 @MainActor func tree(_ view: NSView, depth: Int) -> [String] {
                     let inset = view.safeAreaInsets
                     let row = "\(String(repeating: "  ", count: depth))\(type(of: view)) frame=\(view.frame) bounds=\(view.bounds) safe=\(inset) intrinsic=\(view.intrinsicContentSize)"

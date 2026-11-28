@@ -47,7 +47,7 @@ struct PhotonStackPreview: View {
             )
 
             ZStack {
-                Color.black
+                Color.clear.photonStackCanvas()
 
                 CurvePreviewCanvas(curves: model.interactiveCurve, input: model.currentInputURL,
                                   showCurve: !showArtifactMarkedPreview, magnification: $magnification, fit: $fitToWindow) {
@@ -63,6 +63,7 @@ struct PhotonStackPreview: View {
                         }
                     } else {
                         ContentUnavailableView(model.localized(.noImage), systemImage: "photo")
+                            .environment(\.colorScheme, .dark)
                     }
                 }
             }
@@ -178,6 +179,22 @@ private struct PreviewZoomBar: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 48, alignment: .trailing)
 
+            Menu {
+                Picker(model.language == .simplifiedChinese ? "画布背景" : "Canvas background", selection: Binding(
+                    get: { model.canvasBackground }, set: { model.setCanvasBackground($0) }
+                )) {
+                    Text(model.language == .simplifiedChinese ? "近黑" : "Near black").tag(PhotonStackCanvasBackground.nearBlack)
+                    Text(model.language == .simplifiedChinese ? "深灰" : "Deep gray").tag(PhotonStackCanvasBackground.darkGray)
+                    Text(model.language == .simplifiedChinese ? "中灰" : "Mid gray").tag(PhotonStackCanvasBackground.middleGray)
+                }
+            } label: {
+                Label(model.language == .simplifiedChinese ? "画布背景" : "Canvas background", systemImage: "circle.lefthalf.filled")
+                    .labelStyle(.iconOnly)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .help(model.language == .simplifiedChinese ? "画布背景" : "Canvas background")
+            .accessibilityIdentifier("workspace.canvas-background")
+
             if hasArtifactMarkedPreview {
                 Divider()
                     .frame(height: 18)
@@ -207,7 +224,7 @@ private struct PreviewZoomBar: View {
         .buttonStyle(.bordered)
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(.bar)
+        .background(PhotonStackTheme.chrome)
         .disabled(imageURL == nil)
     }
 }

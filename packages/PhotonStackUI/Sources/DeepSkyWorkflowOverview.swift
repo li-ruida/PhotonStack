@@ -28,7 +28,7 @@ struct DeepSkyWorkflowOverview: View {
                 Text(notice).font(.callout).foregroundStyle(.secondary)
             }
             DeepSkyControl(model: model)
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
             if model.latestDeepSkyResultURL != nil {
                 Button {
                     model.showLatestDeepSkyResult()

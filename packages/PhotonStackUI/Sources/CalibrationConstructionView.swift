@@ -18,7 +18,7 @@ struct CalibrationMasterReportView: View {
             }.font(.callout)
             if report.invalidPixels > 0 {
                 Label(t("部分像素有效样本不足，母片中保留为缺失值。", "Some pixels lack enough samples and remain missing in the master."), systemImage: "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(.orange)
+                    .font(.caption).foregroundStyle(PhotonStackTheme.warning)
             }
             Text(report.inspection.sourcesVerified ? t("原始输入和制作文件已在本次检查中核对。", "Original inputs and construction files were verified in this inspection.") : t("库内母片和制作文件已核对；本次未重新读取原始输入。", "Stored master and construction files verified; original inputs were not reread in this inspection."))
                 .font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("calibration.construction-verification")

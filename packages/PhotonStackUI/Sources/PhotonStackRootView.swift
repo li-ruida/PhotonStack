@@ -211,6 +211,9 @@ public struct PhotonStackRootView: View {
                 }
             }
         }
+        .background(PhotonStackTheme.chrome)
+        .toolbarBackground(PhotonStackTheme.chrome, for: .windowToolbar)
+        .toolbarBackground(.visible, for: .windowToolbar)
         .toolbar {
             WorkspaceToolbar(
                 model: model,
@@ -362,7 +365,7 @@ public struct PhotonStackRootView: View {
         )
     }
 
-    public var body: some View {
+    private var workspaceState: some View {
         workspaceDialogs
         .task {
             await model.loadUserSettings()
@@ -381,6 +384,12 @@ public struct PhotonStackRootView: View {
             )
         )
         .modifier(PerformanceSettingsNotificationModifier(model: model))
+        .onReceive(NotificationCenter.default.publisher(for: .photonStackSetAppearance)) { notification in
+            if let appearance = notification.object as? PhotonStackAppearance { model.setAppearance(appearance) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .photonStackSetCanvasBackground)) { notification in
+            if let background = notification.object as? PhotonStackCanvasBackground { model.setCanvasBackground(background) }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .photonStackSetApplicationLanguage)) { notification in
             guard let language = notification.object as? AppLanguage,
                   model.language != language
@@ -419,6 +428,10 @@ public struct PhotonStackRootView: View {
             pendingProductManifestExport = false
             pendingLayerStackPreview = false
         }
+    }
+
+    public var body: some View {
+        workspaceState
         .onReceive(NotificationCenter.default.publisher(for: .photonStackRunBatchRegistration)) { _ in
             guard model.applicationCommandSnapshot.canRunBatchRegistration,
                   let reference = model.batchRegistrationAssets.first
@@ -493,6 +506,7 @@ public struct PhotonStackRootView: View {
         // Window scenes own the minimum window size. The split view must
         // accept the actual content area after the toolbar's safe area.
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .photonStackTheme(appearance: model.appearance, canvasBackground: model.canvasBackground)
     }
 
     private func navigateJourney(_ step: WorkspaceJourneyStep) {

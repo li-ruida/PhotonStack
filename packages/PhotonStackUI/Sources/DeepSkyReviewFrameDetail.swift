@@ -67,7 +67,7 @@ struct DeepSkyReviewFrameDetail: View {
             HStack {
                 Label(evidence.decisionTitle, systemImage: !frame.usable ? "exclamationmark.octagon" :
                         evidence.kept ? "checkmark.circle.fill" : "minus.circle.fill")
-                    .font(.callout.weight(.semibold)).foregroundStyle(evidence.kept ? Color.green : .orange)
+                    .font(.callout.weight(.semibold)).foregroundStyle(evidence.kept ? PhotonStackTheme.success : PhotonStackTheme.warning)
                 if frame.reference {
                     Label(chinese ? "参考帧" : "Reference frame", systemImage: "star").font(.caption).foregroundStyle(.secondary)
                 }

@@ -61,7 +61,7 @@ struct MosaicJourneyBar: View {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(chinese ? "\(panels.count) 个天区 · \(frames) 帧" : "\(panels.count) panels · \(frames) frames")
-                            .font(.callout.weight(.semibold))
+                            .font(.callout.weight(.semibold)).monospacedDigit()
                         if let detail {
                             Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
@@ -80,16 +80,16 @@ struct MosaicJourneyBar: View {
             }
             if let error = model.errorMessage, !error.isEmpty {
                 Label(model.localizedMessage(error), systemImage: "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(.red).lineLimit(3).textSelection(.enabled)
+                    .font(.caption).foregroundStyle(PhotonStackTheme.error).lineLimit(3).textSelection(.enabled)
             }
             if step == .export, let job = model.latestJob, job.title == "Export Image", job.status == .succeeded,
                let output = job.outputURL {
                 Label(chinese ? "已导出 \(output.lastPathComponent)" : "Exported \(output.lastPathComponent)",
-                      systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.green)
+                      systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(PhotonStackTheme.success)
                     .lineLimit(1).help(output.path)
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, 10).background(.bar)
+        .padding(.horizontal, 16).padding(.vertical, 10).background(PhotonStackTheme.chrome)
         .onChange(of: inputs, initial: true) { _, value in products = model.mosaicJourneyProducts(for: value.panels) }
     }
 

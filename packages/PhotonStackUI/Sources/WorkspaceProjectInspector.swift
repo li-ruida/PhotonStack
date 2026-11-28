@@ -145,7 +145,7 @@ struct ProjectSection: View {
             if model.hasUnsavedChanges {
                 Label(model.localized(.unsavedChangesStatus), systemImage: "circle.fill")
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(PhotonStackTheme.warning)
             }
 
             VStack(alignment: .leading, spacing: 6) {

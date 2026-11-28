@@ -60,11 +60,11 @@ struct MosaicSeamReportView: View {
                     if !increased.isEmpty {
                         Text(text("\(increased) 通道 RMS 增加超过 1%，请同时检查分区差值和亮星。",
                                   "\(increased) RMS increased by more than 1%; inspect local differences and bright stars."))
-                            .font(.caption).foregroundStyle(.orange)
+                            .font(.caption).foregroundStyle(PhotonStackTheme.warning)
                     }
                     if before.samples < 16 {
                         Text(text("样本较少，不能据此判断整段接缝。", "Few samples; this does not establish the whole seam's quality."))
-                            .font(.caption).foregroundStyle(.orange)
+                            .font(.caption).foregroundStyle(PhotonStackTheme.warning)
                     }
                 } else {
                     Text(text("该区域没有完整覆盖的有效采样，无法判断亮度差。", "No fully covered samples in this region; brightness difference is unknown."))
@@ -76,7 +76,7 @@ struct MosaicSeamReportView: View {
                         Text(f.status == "review" ? text("检测到可疑变化，请放大复核接缝与细丝。", "Potential changes detected; inspect seams and fine structure.") :
                              f.status == "insufficient-samples" ? text("覆盖或背景候选不足，无法判断。", "Insufficient coverage or background candidates.") :
                              text("采样范围未发现明显越界，仍需目视复核。", "No large excess in sampled areas; visual review is still needed."))
-                            .foregroundStyle(f.status == "no-large-excess" ? Color.secondary : Color.orange)
+                            .foregroundStyle(f.status == "no-large-excess" ? Color.secondary : PhotonStackTheme.warning)
                         Text(text("有效点 \(f.samples) · 背景候选 \(f.backgroundCandidates) · 结构点 \(f.structuredSamples)", "Samples \(f.samples) · background candidates \(f.backgroundCandidates) · structure \(f.structuredSamples)"))
                         Text(text("背景梯度超差 RMS / P95：", "Background gradient excess RMS / P95: ") + number(f.backgroundGradientExcessRms[channel])+" / "+number(f.backgroundGradientExcessP95[channel]))
                         Text(text("细结构超差 P95 / 比例：", "Fine-structure excess P95 / fraction: ")+number(f.structureExcessP95[channel])+" / "+String(format:"%.1f%%",f.structureExcessFraction[channel]*100))
@@ -132,7 +132,7 @@ struct MosaicSeamReportView: View {
                             }
                             Text(value.map(number) ?? "—").font(.caption2.monospacedDigit())
                         }.frame(height: 40)
-                            .overlay(RoundedRectangle(cornerRadius: 3).stroke(selectedCell == index ? Color.accentColor : .clear, lineWidth: 2))
+                            .overlay(RoundedRectangle(cornerRadius: 3).stroke(selectedCell == index ? PhotonStackTheme.accent : .clear, lineWidth: 2))
                     }.buttonStyle(.plain).accessibilityIdentifier("mosaic.seams.\(after ? "after" : "before").\(index)")
                 }
             }

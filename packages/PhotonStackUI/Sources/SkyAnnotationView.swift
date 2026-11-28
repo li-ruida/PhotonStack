@@ -58,7 +58,7 @@ struct SkyAnnotationView: View {
                         if let object = r.objects.first(where: { $0.id == selected }) { detail(object) }
                         Text(r.linearDisplayPreview ? text("线性母片使用显示拉伸预览；未改原像素。", "Linear master shown with a display stretch; source pixels are unchanged.") : text("保留母片已有的显示色彩。", "Preserves the master's display colors.")).font(.caption2).foregroundStyle(.secondary)
                     }
-                    if !session.isCurrent, session.report != nil { Text(text("筛选或显示设置已变更，请更新标注后导出。", "Settings changed; update annotations before export.")).font(.caption).foregroundStyle(.orange) }
+                    if !session.isCurrent, session.report != nil { Text(text("筛选或显示设置已变更，请更新标注后导出。", "Settings changed; update annotations before export.")).font(.caption).foregroundStyle(PhotonStackTheme.warning) }
                     if let error = session.error { ProcessingErrorNotice(message:error,chinese:chinese) }
                 }.frame(width: 320)
             }
@@ -96,7 +96,7 @@ struct SkyAnnotationView: View {
             Text(String(format: "%.2f′ × %.2f′", o.majorArcmin, o.minorArcmin)).font(.caption)
             if let magnitude = o.magnitude { Text(String(format: "%@ %.2f mag", o.magnitudeBand, magnitude)).font(.caption) }
             Text(o.outlineKind == "published-contour" ? text("公开星云轮廓，可能覆盖整个复合区。", "Published contour; may cover a larger complex.") : o.outlineKind == "catalog-ellipse" ? text("按星表尺寸与方向绘制的示意椭圆。", "Ellipse from catalog size and orientation.") : text("尺寸或方向不足，仅标出中心。", "Insufficient shape metadata; center only.")).font(.caption2).foregroundStyle(.secondary)
-            if o.invalidPositionAngle { Text(text("星表方向角无效，已忽略。", "Invalid catalog position angle ignored.")).font(.caption2).foregroundStyle(.orange) }
+            if o.invalidPositionAngle { Text(text("星表方向角无效，已忽略。", "Invalid catalog position angle ignored.")).font(.caption2).foregroundStyle(PhotonStackTheme.warning) }
         }.textSelection(.enabled)
     }
     private func choose() { let p = NSOpenPanel(); p.allowedContentTypes = [UTType(filenameExtension: "fits") ?? .data, UTType(filenameExtension: "fit") ?? .data]; if p.runModal() == .OK, let url = p.url { session.choose(url); selected = nil } }

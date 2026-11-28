@@ -58,9 +58,9 @@ struct BackgroundProtectionEditor: View {
                     Spacer()
                 }.frame(width: 250).disabled(image == nil || failure != nil)
             }
-            if let failure { Text(failure).foregroundStyle(.red).font(.caption) }
+            if let failure { Text(failure).foregroundStyle(PhotonStackTheme.error).font(.caption) }
             if !ellipses.allSatisfy(\.valid) {
-                Text(chinese ? "坐标必须是有效数值，两个半轴必须大于 0。" : "Use finite coordinates and positive semiaxes.").foregroundStyle(.red).font(.caption)
+                Text(chinese ? "坐标必须是有效数值，两个半轴必须大于 0。" : "Use finite coordinates and positive semiaxes.").foregroundStyle(PhotonStackTheme.error).font(.caption)
             }
             HStack {
                 Text(chinese ? "\(ellipses.count) 个保护区 · 原始参考坐标" : "\(ellipses.count) regions · reference coordinates").foregroundStyle(.secondary)
@@ -90,10 +90,11 @@ struct BackgroundProtectionEditor: View {
         GeometryReader { proxy in
             let geometry = BackgroundProtectionGeometry(crop: crop, size: proxy.size)
             ZStack(alignment: .topLeading) {
-                Color.black
+                Color.clear.photonStackCanvas()
                 if let image {
                     Image(decorative: image, scale: 1).resizable()
                         .frame(width: geometry.imageRect.width, height: geometry.imageRect.height)
+                        .photonStackMatte()
                         .position(x: geometry.imageRect.midX, y: geometry.imageRect.midY)
                     ForEach(ellipses.indices, id: \.self) { i in
                         ellipsePath(ellipses[i], geometry: geometry)

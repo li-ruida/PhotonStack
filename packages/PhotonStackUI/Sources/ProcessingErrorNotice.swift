@@ -92,7 +92,7 @@ struct ProcessingErrorNotice: View {
         let summary = ProcessingFailureSummary.message(message, chinese: chinese)
         VStack(alignment: .leading, spacing: 5) {
             Label(summary, systemImage: "exclamationmark.triangle")
-                .foregroundStyle(.red).textSelection(.enabled)
+                .foregroundStyle(PhotonStackTheme.error).textSelection(.enabled)
             if summary != message {
                 DisclosureGroup(chinese ? "错误详情" : "Error details") {
                     ScrollView {

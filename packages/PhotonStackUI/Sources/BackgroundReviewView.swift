@@ -78,7 +78,7 @@ struct BackgroundReviewView: View {
                                 }
                             }
                             ParameterSlider(title: zh ? "校正强度" : "Strength",
-                                            value: field(\.strength, fallback: 0.35), range: 0...1)
+                                            value: field(\.strength, fallback: 0.35), range: 0...1, resetValue: 0.35, resetLabel: zh ? "重置" : "Reset")
                             Toggle(zh ? "保留背景中值" : "Preserve background median",
                                    isOn: field(\.preserveBrightness, fallback: true))
                             Text(zh ? "\(session.recipe?.samples.filter(\.enabled).count ?? 0) 个启用采样点；至少 12 个。多项式还需不少于系数数量的两倍。"
@@ -100,7 +100,7 @@ struct BackgroundReviewView: View {
                             }
                             if !session.isCurrent {
                                 Text(zh ? "参数或采样已更改，预览待更新。" : "Settings or samples changed; update the preview.")
-                                    .font(.caption).foregroundStyle(.orange)
+                                    .font(.caption).foregroundStyle(PhotonStackTheme.warning)
                             }
                         }
                         HStack {
@@ -156,14 +156,15 @@ struct BackgroundReviewView: View {
                     }
                 }
                 .frame(width: width, height: height)
+                .photonStackMatte()
                 .contentShape(Rectangle())
                 .onTapGesture { point in
                     session.tap(x: point.x/width*Double(recipe.width)-0.5,
                                 y: point.y/height*Double(recipe.height)-0.5, tolerance: 12/width*Double(recipe.width))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else { ContentUnavailableView(zh ? "等待预览" : "Waiting for preview", systemImage: "photo") }
-        }.background(.black).accessibilityIdentifier("background.canvas")
+            } else { ContentUnavailableView(zh ? "等待预览" : "Waiting for preview", systemImage: "photo").environment(\.colorScheme, .dark) }
+        }.photonStackCanvas().accessibilityIdentifier("background.canvas")
     }
     private func color(_ index: Int) -> Color {
         if session.selected == index { return .cyan }

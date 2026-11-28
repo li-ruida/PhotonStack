@@ -22,7 +22,7 @@ struct SelectedAssetSection: View {
                 if model.isAssetMissing(asset) {
                     Label(model.localized(.missingAssetStatus), systemImage: "exclamationmark.triangle.fill")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(PhotonStackTheme.warning)
                 }
 
                 Button {
@@ -90,12 +90,12 @@ private struct RawPipelineSection: View {
                 ParameterSlider(
                     title: model.localized(.rawTemperature),
                     value: rawTemperatureBinding,
-                    range: 2000...50000
+                    range: 2000...50000, resetValue: RawProcessingOptions().manualWhiteBalanceTemperature, resetLabel: model.language == .simplifiedChinese ? "重置" : "Reset"
                 )
                 ParameterSlider(
                     title: model.localized(.rawTint),
                     value: rawTintBinding,
-                    range: -150...150
+                    range: -150...150, resetValue: RawProcessingOptions().manualWhiteBalanceTint, resetLabel: model.language == .simplifiedChinese ? "重置" : "Reset"
                 )
             }
 
@@ -122,7 +122,7 @@ private struct RawPipelineSection: View {
             ParameterSlider(
                 title: model.localized(.rawExposureBias),
                 value: rawExposureBiasBinding,
-                range: -2.0...2.0
+                range: -2.0...2.0, resetValue: RawProcessingOptions().exposureBias, resetLabel: model.language == .simplifiedChinese ? "重置" : "Reset"
             )
 
             Picker(model.localized(.rawBlackLevel), selection: rawBlackLevelBinding) {
@@ -137,7 +137,7 @@ private struct RawPipelineSection: View {
                 ParameterSlider(
                     title: model.localized(.rawManualBlackLevel),
                     value: rawManualBlackLevelBinding,
-                    range: 0...1
+                    range: 0...1, resetValue: RawProcessingOptions().manualBlackLevel, resetLabel: model.language == .simplifiedChinese ? "重置" : "Reset"
                 )
             }
 
@@ -164,7 +164,7 @@ private struct RawPipelineSection: View {
                     systemImage: status.usedFallback ? "exclamationmark.triangle.fill" : "checkmark.circle"
                 )
                 .font(.caption)
-                .foregroundStyle(status.usedFallback ? .orange : .secondary)
+                .foregroundStyle(status.usedFallback ? PhotonStackTheme.warning : .secondary)
                 .help(
                     status.usedFallback
                         ? "\(status.fallbackErrorCode): \(status.fallbackMessage)"

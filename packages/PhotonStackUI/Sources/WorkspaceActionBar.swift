@@ -12,6 +12,18 @@ struct ActionBar: View {
     @ObservedObject var model: PhotonStackWorkspaceModel
 
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            actions(compact: false).fixedSize(horizontal: true, vertical: false)
+            actions(compact: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .buttonStyle(.bordered)
+        .controlSize(.regular)
+        .padding(12)
+        .background(PhotonStackTheme.chrome)
+    }
+
+    private func actions(compact: Bool) -> some View {
         let canInspectAsset = model.selectedAsset != nil &&
             model.selectedAssetIsMissing == false &&
             model.isProcessing == false
@@ -19,15 +31,15 @@ struct ActionBar: View {
             model.isProcessing == false &&
             model.editGraphNeedsReplay == false
 
-        HStack(spacing: 8) {
+        return HStack(spacing: 8) {
             ResultComparisonControl(model: model)
-                .labelStyle(.titleAndIcon)
+                .labelStyle(ActionBarLabelStyle(compact: compact))
 
             Button {
                 model.startInspectSelectedAsset()
             } label: {
                 Label(model.localized(.inspectAction), systemImage: "info.circle")
-                    .labelStyle(.titleAndIcon)
+                    .labelStyle(ActionBarLabelStyle(compact: compact))
             }
             .disabled(canInspectAsset == false)
             .help(model.localized(.inspectAction))
@@ -37,7 +49,7 @@ struct ActionBar: View {
                     model.startBuildPreview()
                 } label: {
                     Label(model.localized(.sourcePreviewAction), systemImage: "photo")
-                        .labelStyle(.titleAndIcon)
+                        .labelStyle(ActionBarLabelStyle(compact: compact))
                 }
                 .accessibilityLabel(
                     "\(model.localized(.sourcePreviewAction)): \(model.selectedAsset?.displayName ?? model.localized(.sourcePreviewAction))"
@@ -88,7 +100,7 @@ struct ActionBar: View {
                 }
             } label: {
                 Label(model.localized(.quickAdjustments), systemImage: "slider.horizontal.3")
-                    .labelStyle(.titleAndIcon)
+                    .labelStyle(ActionBarLabelStyle(compact: compact))
             }
             .help(model.localized(.quickAdjustments))
             .disabled(canAdjustCurrentInput == false)
@@ -141,9 +153,13 @@ struct ActionBar: View {
                 #endif
             }
         }
-        .buttonStyle(.bordered)
-        .controlSize(.regular)
-        .padding(12)
-        .background(.bar)
+    }
+}
+
+private struct ActionBarLabelStyle: LabelStyle {
+    let compact: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        if compact { Label(configuration).labelStyle(.iconOnly) }
+        else { Label(configuration).labelStyle(.titleAndIcon) }
     }
 }

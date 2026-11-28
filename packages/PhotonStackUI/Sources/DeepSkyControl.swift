@@ -19,6 +19,7 @@ struct DeepSkyControl: View {
 }
 
 struct DeepSkyRecipeSheet: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var model: PhotonStackWorkspaceModel
     @Binding var presented: Bool
     @Binding var reviewFilter: DeepSkyReviewFilter?
@@ -102,7 +103,7 @@ struct DeepSkyRecipeSheet: View {
                 DeepSkyPreflightView(model: model)
             }
             if let error = model.errorMessage {
-                Text(model.localizedMessage(error)).font(.caption).foregroundStyle(.red).lineLimit(3)
+                Text(model.localizedMessage(error)).font(.caption).foregroundStyle(PhotonStackTheme.error).lineLimit(3)
             }
             ViewThatFits(in: .horizontal) {
                 HStack {
@@ -138,16 +139,20 @@ struct DeepSkyRecipeSheet: View {
     }
 
     @ViewBuilder private func recipeControls(plannedCount: Int, minimumKept: Int) -> some View {
-        Menu(chinese ? "参数文件" : "Settings file") {
+        Menu {
             Button(chinese ? "导入参数…" : "Import settings…") { importRecipe() }
             Button(chinese ? "导出参数…" : "Export settings…") { exportRecipe() }
             Divider()
             Button(chinese ? "恢复默认处理参数" : "Reset processing settings") { model.resetDeepSkySettings() }
-        }.disabled(model.isProcessing)
+        } label: {
+            Text(chinese ? "参数文件" : "Settings file")
+                .foregroundStyle(colorScheme == .dark ? PhotonStackTheme.canvasTextPrimary : Color(.sRGB, red: 0, green: 0, blue: 0, opacity: 0.85))
+        }
+        .disabled(model.isProcessing)
         .fixedSize()
         if plannedCount < minimumKept {
             Text(chinese ? "当前保留 \(plannedCount) 张，至少需要 \(minimumKept) 张。请增加保留的亮场。" : "\(plannedCount) kept; at least \(minimumKept) required. Add or restore light frames.")
-                .font(.caption).foregroundStyle(.orange)
+                .font(.caption).foregroundStyle(PhotonStackTheme.warning)
         }
     }
 
@@ -237,16 +242,16 @@ struct DeepSkyRecipeSheet: View {
                             chinese ? "素材或分析参数已变化。下方显示上次筛片记录，重新分析后可修改标记。" : "Inputs or analysis settings changed. This is the previous selection. Analyze again to edit decisions."
                         }
                         Label(status, systemImage: "arrow.clockwise.circle")
-                            .font(.caption).foregroundStyle(.orange)
+                            .font(.caption).foregroundStyle(PhotonStackTheme.warning)
                     } else if report.success, !report.analysisOnly,
                               !DeepSkyReview.sameResultRecipe(model.displayedDeepSkyRecipe(), report.recipe) {
                         Label(model.canRefinishDeepSkyMaster
                             ? (chinese ? "修整参数已变化；筛片仍有效。点击“从母片重新显影”生成新成片，当前显示仍是上次结果。" : "Finishing settings changed; frame review is still valid. Reprocess the master to update the displayed result.")
                             : (chinese ? "当前选择或参数尚未生成成片，显示的仍是上次结果。" : "Current decisions have not been rendered; the displayed image is the previous result."), systemImage: "photo.badge.arrow.down")
-                            .font(.caption).foregroundStyle(.orange)
+                            .font(.caption).foregroundStyle(PhotonStackTheme.warning)
                             .accessibilityIdentifier("deep-sky.result-outdated")
                     }
-                    if !report.success { Text(report.message).font(.caption).foregroundStyle(.red).lineLimit(2) }
+                    if !report.success { Text(report.message).font(.caption).foregroundStyle(PhotonStackTheme.error).lineLimit(2) }
                     if DeepSkyReview.hasRecordedSelection(report) {
                         DeepSkyReviewView(model: model, report: report, settings: settings, reportIsCurrent: canReview,
                                           filter: selectedReviewFilter(report: report, current: canReview), query: $reviewQuery)
@@ -272,11 +277,11 @@ struct DeepSkyRecipeSheet: View {
                 } else {
                     VStack(spacing: 16) {
                         Spacer()
-                        Image(systemName: "photo.on.rectangle.angled").font(.system(size: 42)).foregroundStyle(.secondary)
+                        Image(systemName: "photo.on.rectangle.angled").font(.largeTitle).foregroundStyle(.secondary)
                         Text(chinese ? "尚未分析" : "Not analyzed").font(.title3.weight(.semibold))
                         if model.lightAssets.count < 3 {
                             Button(chinese ? "导入亮场文件夹…" : "Import light folder…", action: onImport)
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(.bordered)
                                 .accessibilityIdentifier("deep-sky.import-lights")
                                 .disabled(model.isProcessing)
                             Text(chinese ? "至少需要 3 张亮场。" : "At least 3 light frames are required.").font(.caption)

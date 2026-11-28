@@ -420,6 +420,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     @Published public var selectedTemplate: ProjectTemplate
     @Published public var autosaveEnabled: Bool
     @Published public private(set) var promptToSaveOnExit: Bool
+    @Published public private(set) var appearance: PhotonStackAppearance
+    @Published public private(set) var canvasBackground: PhotonStackCanvasBackground
     @Published public private(set) var analysisWorkerCount: Int
     @Published public private(set) var stackWorkerCount: Int
     @Published public private(set) var computeBackend: DeepSkyComputeBackend
@@ -504,6 +506,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     private var batchGeneration = 0
     private var autosaveGeneration = 0
     private var settingsPersistenceGeneration = 0
+    private var appearanceRevision = 0
+    private var canvasBackgroundRevision = 0
     private var projectChangeGeneration = 0
     @Published public private(set) var foregroundTaskRequested = false
     private var previewHistory: [PreviewHistoryState] = []
@@ -562,6 +566,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         selectedTemplate: ProjectTemplate = .deepSky,
         autosaveEnabled: Bool = true,
         promptToSaveOnExit: Bool = false,
+        appearance: PhotonStackAppearance = .darkroom,
+        canvasBackground: PhotonStackCanvasBackground = .nearBlack,
         analysisWorkerCount: Int = 0,
         stackWorkerCount: Int = 0,
         gpuAccelerationEnabled: Bool? = nil,
@@ -585,6 +591,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         self.selectedTemplate = selectedTemplate
         self.autosaveEnabled = autosaveEnabled
         self.promptToSaveOnExit = promptToSaveOnExit
+        self.appearance = appearance
+        self.canvasBackground = canvasBackground
         self.analysisWorkerCount = AppSettings.normalizedAnalysisWorkerCount(analysisWorkerCount)
         self.stackWorkerCount = AppSettings.normalizedStackWorkerCount(stackWorkerCount)
         self.computeBackend = computeBackend ?? DeepSkyComputeBackend(gpuAcceleration: gpuAccelerationEnabled)
@@ -1308,6 +1316,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             computeBackend: computeBackend,
             performance: lastPerformance,
             promptToSaveOnExit: promptToSaveOnExit,
+            appearance: appearance,
+            canvasBackground: canvasBackground,
             isWorkspaceActive: true,
             canRunBatchRegistration: isProcessing == false && canRegisterBatch(reference: reference),
             canPreviewLayerStack: isProcessing == false && canPreviewVisibleLayerStack
@@ -2053,6 +2063,10 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             let baseline = hasLoadedUserSettings
                 ? currentUserSettingsSnapshot()
                 : initialUserSettingsSnapshot ?? currentUserSettingsSnapshot()
+            // A choice that returns to the initial value is still an explicit
+            // change. Preserve it while the first settings load is in flight.
+            let appearanceRevisionAtLoad = hasLoadedUserSettings ? appearanceRevision : 0
+            let canvasBackgroundRevisionAtLoad = hasLoadedUserSettings ? canvasBackgroundRevision : 0
             let settings = try await settingsRepository.load()
             let current = currentUserSettingsSnapshot()
 
@@ -2072,6 +2086,9 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             promptToSaveOnExit = current.promptToSaveOnExit == baseline.promptToSaveOnExit
                 ? settings.promptToSaveOnExit
                 : current.promptToSaveOnExit
+            appearance = appearanceRevision == appearanceRevisionAtLoad ? settings.appearance : current.appearance
+            canvasBackground = canvasBackgroundRevision == canvasBackgroundRevisionAtLoad
+                ? settings.canvasBackground : current.canvasBackground
             selectedTemplate = current.selectedTemplate == baseline.selectedTemplate
                 ? settings.selectedTemplate
                 : current.selectedTemplate
@@ -2115,6 +2132,20 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         }
     }
 
+    public func setAppearance(_ appearance: PhotonStackAppearance) {
+        guard self.appearance != appearance else { return }
+        appearanceRevision += 1
+        self.appearance = appearance
+        persistUserSettings()
+    }
+
+    public func setCanvasBackground(_ background: PhotonStackCanvasBackground) {
+        guard canvasBackground != background else { return }
+        canvasBackgroundRevision += 1
+        canvasBackground = background
+        persistUserSettings()
+    }
+
     public func setPromptToSaveOnExit(_ enabled: Bool) {
         guard promptToSaveOnExit != enabled else { return }
         promptToSaveOnExit = enabled
@@ -2136,6 +2167,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             recentProjects: recentProjects,
             autosaveEnabled: autosaveEnabled,
             promptToSaveOnExit: promptToSaveOnExit,
+            appearance: appearance,
+            canvasBackground: canvasBackground,
             selectedTemplate: selectedTemplate,
             language: language,
             analysisWorkerCount: analysisWorkerCount,
@@ -11475,6 +11508,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             recentProjects: recentProjects,
             autosaveEnabled: autosaveEnabled,
             promptToSaveOnExit: promptToSaveOnExit,
+            appearance: appearance,
+            canvasBackground: canvasBackground,
             selectedTemplate: selectedTemplate,
             language: language,
             analysisWorkerCount: analysisWorkerCount,

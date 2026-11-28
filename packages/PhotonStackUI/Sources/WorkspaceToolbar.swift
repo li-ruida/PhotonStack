@@ -39,8 +39,12 @@ struct WorkspaceToolbar: ToolbarContent {
                     .accessibilityIdentifier("workspace.xisf")
             } label: {
                 Label(model.localized(.importAction), systemImage: "plus")
-                    .labelStyle(.titleAndIcon)
             }
+            .labelStyle(.titleAndIcon)
+            // Native popup labels round CJK fitting widths down; leave room
+            // for the title, symbol and disclosure without truncating a glyph.
+            .frame(minWidth: 84)
+            .fixedSize(horizontal: true, vertical: false)
             .help(model.localized(.importAction))
             .accessibilityIdentifier("workspace.import")
             .sheet(isPresented:$showSERImport) {SerImportView(model:model)}
@@ -75,8 +79,10 @@ struct WorkspaceToolbar: ToolbarContent {
                 .keyboardShortcut("s", modifiers: [.command])
             } label: {
                 Label(model.localized(.projectMenu), systemImage: "folder")
-                    .labelStyle(.titleAndIcon)
             }
+            .labelStyle(.titleAndIcon)
+            .frame(minWidth: 84)
+            .fixedSize(horizontal: true, vertical: false)
             .help(model.localized(.projectMenu))
             .accessibilityIdentifier("workspace.projectMenu")
             .disabled(model.hasActiveProcessing)

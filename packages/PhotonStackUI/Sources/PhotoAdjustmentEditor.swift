@@ -179,7 +179,7 @@ struct PhotoAdjustmentEditor: View {
                     Button(chinese ? "应用调整" : "Apply edits") {
                         model.startPhotoAdjustment(draft.settings, input: input)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .accessibilityIdentifier("finish.apply")
                 }
                 .disabled(draft.settings.isNeutral)
@@ -204,18 +204,21 @@ struct PhotoAdjustmentEditor: View {
                             .toggleStyle(.button)
                     }
                     ParameterSlider(title: chinese ? "裁切缩放" : "Crop zoom",
-                        value: $draft.settings.cropScale, range: 1...3, continuous: true)
+                        value: $draft.settings.cropScale, range: 1...3, continuous: true,
+                        resetValue: PhotoAdjustments().cropScale, resetLabel: chinese ? "重置" : "Reset")
                     if let sourceSize {
                         let size = draft.settings.quarterTurns.isMultiple(of: 2) ? sourceSize
                             : CGSize(width: sourceSize.height, height: sourceSize.width)
                         let crop = draft.settings.cropRect(in: size)
                         if crop.width < size.width {
                             ParameterSlider(title: chinese ? "水平取景" : "Horizontal framing",
-                                value: $draft.settings.horizontalPosition, range: 0...1, continuous: true)
+                                value: $draft.settings.horizontalPosition, range: 0...1, continuous: true,
+                                resetValue: PhotoAdjustments().horizontalPosition, resetLabel: chinese ? "重置" : "Reset")
                         }
                         if crop.height < size.height {
                             ParameterSlider(title: chinese ? "垂直取景" : "Vertical framing",
-                                value: $draft.settings.verticalPosition, range: 0...1, continuous: true)
+                                value: $draft.settings.verticalPosition, range: 0...1, continuous: true,
+                                resetValue: PhotoAdjustments().verticalPosition, resetLabel: chinese ? "重置" : "Reset")
                         }
                         Text("\(Int(crop.width)) × \(Int(crop.height)) px")
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -338,7 +341,7 @@ private struct PhotoPreviewError: View {
     @ObservedObject var preview: PhotoAdjustmentPreview
     var body: some View {
         if let message = preview.errorMessage {
-            Text(message).font(.caption).foregroundStyle(.red)
+            Text(message).font(.caption).foregroundStyle(PhotonStackTheme.error)
         }
     }
 }

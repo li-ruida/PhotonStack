@@ -44,7 +44,7 @@ struct SpectralProfileLibraryView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(e.label).lineLimit(2)
                             Text(e.issue == nil ? quality(e.profile?.quality ?? "") : t("配置记录损坏", "Damaged record"))
-                                .font(.caption).foregroundStyle(e.issue == nil ? Color.secondary : .orange)
+                                .font(.caption).foregroundStyle(e.issue == nil ? Color.secondary : PhotonStackTheme.warning)
                         }.tag(e.id)
                     }.listStyle(.bordered).disabled(operation != nil).accessibilityIdentifier("spcc.library.list")
                     Text(t("导入后保存独立副本。相同内容自动合并；同名但不同的响应各自保留。", "Imports are independent copies. Identical content is deduplicated; different responses with the same name remain separate.")).font(.caption).foregroundStyle(.secondary)
@@ -57,7 +57,7 @@ struct SpectralProfileLibraryView: View {
                                 Button(t("改名", "Rename")) { perform { try await library.rename(e, label: name); try await reload(prefer: e.id) } }.disabled(operation != nil || name == e.label || e.issue != nil)
                             }
                             if let s = inspected { details(s) }
-                            else if let issue = e.issue { Text(issue).foregroundStyle(.orange).textSelection(.enabled) }
+                            else if let issue = e.issue { Text(issue).foregroundStyle(PhotonStackTheme.warning).textSelection(.enabled) }
                         } else {
                             ContentUnavailableView(t("选择相机与滤镜响应", "Choose camera and filter response"), systemImage: "waveform.path",
                                 description: Text(t("导入已有 profile.txt，查看通带、白参考及来源后用于校准。", "Import a profile.txt, inspect its passbands, white reference and provenance, then use it for calibration.")))
@@ -102,11 +102,11 @@ struct SpectralProfileLibraryView: View {
         let r = s.inspection, low = r.bands.map { $0.support[0] }.min()!, high = r.bands.map { $0.support[1] }.max()!
         return VStack(alignment: .leading, spacing: 10) {
             Text(r.profile.name).font(.subheadline.bold()).textSelection(.enabled)
-            Text(quality(r.profile.quality)).font(.caption).foregroundStyle(r.profile.quality == "measured" ? Color.secondary : .orange)
+            Text(quality(r.profile.quality)).font(.caption).foregroundStyle(r.profile.quality == "measured" ? Color.secondary : PhotonStackTheme.warning)
             if let model = r.profile.narrowband {
                 Text(model.title(chinese: chinese)).font(.caption.bold())
                 Text(zip(model.centers, model.widths).map { String(format: "%.2f / %.2f nm", $0.0, $0.1) }.joined(separator: " · ")).font(.caption).monospacedDigit()
-                Text(t("名义中心 / 宽度；单位透过率梯形通带为近似模型。恒星平衡不恢复宽带颜色，也不代替 HOO / SHO 调色。", "Nominal center / width; unit-transmission trapezoidal passbands are approximate. Stellar balance does not recover broadband colors or replace HOO / SHO palette work.")).font(.caption2).foregroundStyle(.orange)
+                Text(t("名义中心 / 宽度；单位透过率梯形通带为近似模型。恒星平衡不恢复宽带颜色，也不代替 HOO / SHO 调色。", "Nominal center / width; unit-transmission trapezoidal passbands are approximate. Stellar balance does not recover broadband colors or replace HOO / SHO palette work.")).font(.caption2).foregroundStyle(PhotonStackTheme.warning)
             }
             Text(t("R / G / B 总响应（各组件透过率相乘）", "R / G / B combined response (product of components)")).font(.caption)
             SpectralResponsePlot(series: r.bands.map(\.samples), colors: [.red, .green, .blue], low: low, high: high, minimum: 0).frame(height: 135)

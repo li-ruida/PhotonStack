@@ -40,12 +40,12 @@ struct PlateSolveView: View {
             HStack(alignment: .top, spacing: 16) {
                 VStack {
                     ZStack {
-                        Color.black
-                        if let image = session.image { Image(nsImage: image).resizable().scaledToFit() }
-                        else { Text(zh ? "定位后显示母片与复核星点" : "Solve to review the master and validation stars").foregroundStyle(.secondary) }
+                        Color.clear.photonStackCanvas()
+                        if let image = session.image { Image(nsImage: image).resizable().scaledToFit().photonStackMatte() }
+                        else { Text(zh ? "定位后显示母片与复核星点" : "Solve to review the master and validation stars").foregroundStyle(PhotonStackTheme.canvasTextPrimary) }
                         if marks, let report = session.report { PlateSolveMarks(report: report) }
                     }
-                    Toggle(zh ? "标出复核恒星：青色为留出星，黄色为拟合星" : "Show stars: cyan held out, yellow fitted", isOn: $marks).font(.caption)
+                    Toggle(zh ? "标出复核恒星：实线为留出星，虚线为拟合星" : "Show stars: solid held out, dashed fitted", isOn: $marks).font(.caption)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
@@ -53,7 +53,7 @@ struct PlateSolveView: View {
                         configuration
                         Divider()
                         if let r = session.report { result(r) }
-                        if !session.isCurrent, session.report != nil { Text(zh ? "设置已更改，请重新定位后再保存。" : "Settings changed; solve again before saving.").font(.caption).foregroundStyle(.orange) }
+                        if !session.isCurrent, session.report != nil { Text(zh ? "设置已更改，请重新定位后再保存。" : "Settings changed; solve again before saving.").font(.caption).foregroundStyle(PhotonStackTheme.warning) }
                         if let error = session.error { ProcessingErrorNotice(message:error,chinese:zh) }
                     }
                 }.frame(width: 330)
@@ -96,7 +96,7 @@ struct PlateSolveView: View {
     }
     private func result(_ r: PlateSolveReport) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label(zh ? "定位与留出复核通过" : "Solved and independently checked", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            Label(zh ? "定位与留出复核通过" : "Solved and independently checked", systemImage: "checkmark.circle.fill").foregroundStyle(PhotonStackTheme.success)
             Text(String(format: "RA %.6f° · Dec %+.6f°\n%.4f ″/px", r.centerRA, r.centerDec, r.scaleArcsecPerPixel)).font(.caption).monospacedDigit()
             Text(zh ? "拟合 \(r.fitted.count) 星 · 留出复核 \(r.validation.count) 星\n留出覆盖 \(r.validation.regions) / 16 区" : "\(r.fitted.count) fitted · \(r.validation.count) held-out matches\nHeld-out coverage: \(r.validation.regions) / 16 regions").font(.caption)
             Text(String(format: zh ? "留出残差：中位 %.3f / P95 %.3f 像素" : "Held-out residual: median %.3f / P95 %.3f px", r.validation.medianPixels, r.validation.p95Pixels)).font(.caption).monospacedDigit()
@@ -134,7 +134,10 @@ private struct PlateSolveMarks: View {
             let x0 = (size.width-Double(report.width)*scale)/2, y0 = (size.height-Double(report.height)*scale)/2
             for r in report.residuals {
                 let s = report.stars[r.source], p = CGPoint(x: x0+(s.x+0.5)*scale, y: y0+(s.y+0.5)*scale)
-                context.stroke(Path(ellipseIn: CGRect(x: p.x-4, y: p.y-4, width: 8, height: 8)), with: .color(s.heldOut ? .cyan : .yellow.opacity(0.7)), lineWidth: 1)
+                let ring = Path(ellipseIn: CGRect(x: p.x-4, y: p.y-4, width: 8, height: 8))
+                let dash: [CGFloat] = s.heldOut ? [] : [3, 2]
+                context.stroke(ring, with: .color(Color(.sRGB, white: 0, opacity: 0.5)), style: StrokeStyle(lineWidth: 3, dash: dash))
+                context.stroke(ring, with: .color(PhotonStackTheme.overlayStar), style: StrokeStyle(lineWidth: 1, dash: dash))
             }
         }.allowsHitTesting(false)
     }

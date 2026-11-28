@@ -28,6 +28,7 @@ struct DeepSkyReviewFocus {
 }
 
 struct DeepSkyReviewView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var model: PhotonStackWorkspaceModel
     let report: DeepSkyReport
     let settings: DeepSkySettings
@@ -163,7 +164,7 @@ struct DeepSkyReviewView: View {
                         .monospacedDigit().fixedSize()
                 }
                 .buttonStyle(.bordered)
-                .tint(filter == scope ? Color.accentColor : .secondary)
+                .tint(filter == scope ? PhotonStackTheme.accent : .secondary)
                 .accessibilityIdentifier("review.filter.\(scope.rawValue)")
                 .accessibilityAddTraits(filter == scope ? .isSelected : [])
             }
@@ -177,11 +178,18 @@ struct DeepSkyReviewView: View {
             } label: {
                 if [.all, .attention, .manual].contains(filter) {
                     Text("\(filter.title(chinese: chinese)) \(counts[filter, default: 0])")
+                        .foregroundStyle(popupLabelColor)
                 } else {
                     Text(chinese ? "其他名单" : "Other lists")
+                        .foregroundStyle(popupLabelColor)
                 }
-            }.fixedSize().accessibilityIdentifier("review.filter.more")
+            }
+            .fixedSize().accessibilityIdentifier("review.filter.more")
         }
+    }
+
+    private var popupLabelColor: Color {
+        colorScheme == .dark ? PhotonStackTheme.canvasTextPrimary : Color(.sRGB, red: 0, green: 0, blue: 0, opacity: 0.85)
     }
 
     private var searchAndSort: some View {
@@ -213,7 +221,9 @@ struct DeepSkyReviewView: View {
                         Text(active.map { "\($0.title) · \($0.count)" } ??
                              (exclusionCode == nil ? (chinese ? "全部 \(summary.items.count) 种" : "All \(summary.items.count) reasons")
                                 : (chinese ? "该原因已无排除帧" : "No exclusions for this reason")))
-                    }.fixedSize().accessibilityIdentifier("review.exclusion-reasons")
+                            .foregroundStyle(popupLabelColor)
+                    }
+                    .fixedSize().accessibilityIdentifier("review.exclusion-reasons")
                     if exclusionCode != nil {
                         Button(chinese ? "全部原因" : "All reasons") { exclusionCode = nil }.controlSize(.small)
                     } else {

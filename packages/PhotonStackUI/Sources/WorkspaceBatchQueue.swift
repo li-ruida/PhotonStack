@@ -224,9 +224,9 @@ struct BatchQueueSection: View {
         case .running:
             return .blue
         case .succeeded:
-            return .green
+            return PhotonStackTheme.success
         case .failed:
-            return .red
+            return PhotonStackTheme.error
         }
     }
 }

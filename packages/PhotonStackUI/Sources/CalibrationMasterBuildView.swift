@@ -71,7 +71,7 @@ struct CalibrationMasterBuildView: View {
     }
     private func step(_ number: String, _ label: String, complete: Bool) -> some View {
         Label(label, systemImage: complete ? "checkmark.circle.fill" : number + ".circle")
-            .foregroundStyle(complete ? Color.accentColor : Color.secondary)
+            .foregroundStyle(complete ? PhotonStackTheme.success : PhotonStackTheme.textSecondary)
     }
     private var settings: some View {
         ScrollView {

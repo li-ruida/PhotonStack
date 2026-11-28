@@ -217,7 +217,7 @@ struct MaskBrushEditorSheet: View {
             }
             .buttonStyle(.bordered)
             .padding(14)
-            .background(.bar)
+            .background(PhotonStackTheme.chrome)
 
             Divider()
 
@@ -229,7 +229,6 @@ struct MaskBrushEditorSheet: View {
                 )
                 ScrollView([.horizontal, .vertical]) {
                     ZStack {
-                        Color.black
                         if let maskImage {
                             Image(decorative: maskImage, scale: 1).resizable()
                                 .frame(width: geometry.imageRect.width, height: geometry.imageRect.height)
@@ -242,10 +241,11 @@ struct MaskBrushEditorSheet: View {
                         }
                     }
                     .frame(width: geometry.canvasSize.width, height: geometry.canvasSize.height)
+                    .photonStackCanvas()
                     .contentShape(Rectangle())
                     .gesture(brushGesture(in: geometry))
                 }
-                .background(.black)
+                .photonStackCanvas()
                 .overlay {
                     if loading { ProgressView() } else if maskImage == nil {
                         ContentUnavailableView(maskURL.lastPathComponent, systemImage: "exclamationmark.triangle")
@@ -283,6 +283,7 @@ struct MaskBrushEditorSheet: View {
                 Button(model.localized(.cancelAction)) {
                     dismiss()
                 }
+                .keyboardShortcut(.cancelAction)
 
                 Button(model.localized(.saveAction)) {
                     if model.applyMaskBrushEdits(strokeGroups.flatMap { $0 }, to: layerID) {
@@ -297,7 +298,7 @@ struct MaskBrushEditorSheet: View {
                 )
             }
             .padding(14)
-            .background(.bar)
+            .background(PhotonStackTheme.chrome)
         }
         .frame(minWidth: 820, minHeight: 620)
         .task(id: maskURL) {

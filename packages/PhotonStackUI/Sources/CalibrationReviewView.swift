@@ -42,7 +42,7 @@ struct CalibrationReviewView: View {
                         choices(group.roles)
                         if !group.issues.isEmpty {
                             Text(t("此组缺少可靠的目标或日期信息，或文件头有冲突；请核对原片。", "Check this group's target, date and header conflicts."))
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(PhotonStackTheme.warning)
                         }
                         if let frameSelection, group.members.contains(frameSelection) {
                             Divider()
@@ -61,7 +61,7 @@ struct CalibrationReviewView: View {
                                 Text(CalibrationPresentation.role(master.role, chinese: chinese) + " · " + label(c.master))
                                     .font(.subheadline.bold())
                                 Text("\(t("匹配", "Match")) \(c.compatibleCount) · \(t("待核对", "Review")) \(c.reviewCount) · \(t("冲突", "Conflict")) \(c.incompatibleCount)")
-                                    .foregroundStyle(c.status == "compatible" ? Color.secondary : Color.orange)
+                                    .foregroundStyle(c.status == "compatible" ? Color.secondary : PhotonStackTheme.warning)
                                 if !c.issues.isEmpty {
                                     DisclosureGroup(t("组内异常示例", "Group issue examples")) {
                                         ForEach(c.issues.indices, id: \.self) { j in
@@ -87,7 +87,7 @@ struct CalibrationReviewView: View {
                 if let choice = roles[role] {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(CalibrationPresentation.role(role, chinese: chinese) + "：" + CalibrationPresentation.status(choice.status, chinese: chinese))
-                            .foregroundStyle(choice.status == "unique-compatible" ? Color.primary : Color.orange)
+                            .foregroundStyle(choice.status == "unique-compatible" ? Color.primary : PhotonStackTheme.warning)
                         if !choice.compatibleMasters.isEmpty {
                             Text(choice.compatibleMasters.map(label).joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
                         }
@@ -117,7 +117,7 @@ struct CalibrationAcquisitionDetails: View {
             }.font(.callout)
             ForEach(source.issues.indices, id: \.self) { i in
                 let issue = source.issues[i]
-                Text(CalibrationPresentation.field(issue.field, chinese: chinese) + ": " + issue.message).font(.caption).foregroundStyle(.orange)
+                Text(CalibrationPresentation.field(issue.field, chinese: chinese) + ": " + issue.message).font(.caption).foregroundStyle(PhotonStackTheme.warning)
             }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6)
     }

@@ -10,6 +10,7 @@ private let photonStackMacLogger = Logger(subsystem: "dev.photonstack.app", cate
 struct PhotonStackMacApp: App {
     @NSApplicationDelegateAdaptor(PhotonStackMacAppDelegate.self) private var appDelegate
     @StateObject private var commandState = PhotonStackApplicationCommandState()
+    @State private var minimumWindowContentHeight: CGFloat = 668
 
     @StateObject private var updateChecker = PhotonStackUpdateChecker()
 
@@ -20,7 +21,8 @@ struct PhotonStackMacApp: App {
                 applicationCommandState: commandState
             )
                 .checkPhotonStackUpdatesOnLaunch(updateChecker, chinese: commandState.snapshot.language == .simplifiedChinese)
-                .frame(minWidth: 1120, minHeight: 720)
+                .frame(minWidth: 1120, minHeight: minimumWindowContentHeight)
+                .background(PhotonStackWindowSize(minimumContentHeight: $minimumWindowContentHeight))
                 .onAppear {
                     NSApp.setActivationPolicy(.regular)
                     NSApp.activate(ignoringOtherApps: true)
@@ -30,6 +32,7 @@ struct PhotonStackMacApp: App {
                     PhotonStackMenuBarCoordinator.schedule(language: language)
                 }
         }
+        .windowToolbarStyle(.unifiedCompact)
         .commands {
             PhotonStackApplicationCommands(state: commandState)
             PhotonStackProcessCommands(state: commandState)

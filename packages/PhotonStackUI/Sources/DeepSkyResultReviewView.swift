@@ -94,7 +94,7 @@ struct DeepSkyResultReviewView: View {
             }.font(.caption)
             HStack {
                 Button(chinese ? "打开成图复查" : "Inspect rendered image", action: viewImage)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .accessibilityIdentifier("deep-sky.quality.inspect")
                 Button(chinese ? "调整后期参数" : "Adjust finishing", action: editFinishing)
                     .accessibilityIdentifier("deep-sky.quality.finish")

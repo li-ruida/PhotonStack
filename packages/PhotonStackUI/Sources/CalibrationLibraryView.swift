@@ -127,7 +127,7 @@ struct CalibrationLibraryView: View {
                         if let entry = session.selectedEntry {
                             Text(entry.label).font(.headline)
                             if let r = entry.receipt {
-                                if r.rejected { Label(t("已拒绝参与校准", "Rejected for calibration"), systemImage: "xmark.circle").foregroundStyle(.red) }
+                                if r.rejected { Label(t("已拒绝参与校准", "Rejected for calibration"), systemImage: "xmark.circle").foregroundStyle(PhotonStackTheme.error) }
                                 Button(t("检查并编辑…", "Review and edit declarations…")) { reviewEntry = entry }
                                     .disabled(session.busy).accessibilityIdentifier("calibration.edit-review")
                                 Button(t("检查母片质量…", "Inspect pixels and defects…")) { qualityEntry = entry }
@@ -149,7 +149,7 @@ struct CalibrationLibraryView: View {
                                     .font(.caption).foregroundStyle(.secondary)
                                 CalibrationAcquisitionDetails(source: session.verified ?? r.acquisition, chinese: chinese)
                             }
-                            if let issue = entry.issue { Text(issue).foregroundStyle(.red).textSelection(.enabled) }
+                            if let issue = entry.issue { Text(issue).foregroundStyle(PhotonStackTheme.error).textSelection(.enabled) }
                         } else {
                             ContentUnavailableView(t("添加已有母片", "Add existing masters"), systemImage: "externaldrive.badge.plus",
                                 description: Text(t("保存偏置、暗场和平场，供不同日期和滤镜的素材检查匹配。", "Store bias, dark and flat masters for review across dates and filters.")))
@@ -175,9 +175,9 @@ struct CalibrationLibraryView: View {
             }
             if session.parsedTolerance == nil {
                 Text(t("温度容差请输入 0–10°C 内的数值。", "Enter a temperature tolerance between 0 and 10°C."))
-                    .font(.caption).foregroundStyle(.orange)
+                    .font(.caption).foregroundStyle(PhotonStackTheme.warning)
             }
-            if session.archived { Text(t("返回母片管理并关闭“已归档”，再检查当前母片。", "Turn off Archived in Masters to review active candidates.")).foregroundStyle(.orange) }
+            if session.archived { Text(t("返回母片管理并关闭“已归档”，再检查当前母片。", "Turn off Archived in Masters to review active candidates.")).foregroundStyle(PhotonStackTheme.warning) }
             ZStack {
                 if let report = session.report {
                     VStack {

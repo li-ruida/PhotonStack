@@ -85,14 +85,14 @@ struct DeepSkyFramePreview: View {
                 .accessibilityIdentifier("review.compare-reference")
             }.buttonStyle(.bordered).controlSize(.small)
             ZStack {
-                Color.black
+                Color.clear.photonStackCanvas()
                 if let url = displayedURL {
                     NativeImagePreview(url: url, magnification: $magnification, fitToWindow: $fit)
                         .opacity(loading || failure != nil ? 0 : 1)
                 }
                 if loading {
                     ProgressView(chinese ? "读取原片…" : "Loading original…")
-                        .padding(14).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                        .padding(14).background(PhotonStackTheme.raised, in: RoundedRectangle(cornerRadius: 8))
                 } else if let failure {
                     VStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle")
@@ -100,7 +100,7 @@ struct DeepSkyFramePreview: View {
                         Button(chinese ? "在访达中显示原片" : "Show original in Finder") {
                             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: frame.input)])
                         }
-                    }.padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                    }.padding().background(PhotonStackTheme.raised, in: RoundedRectangle(cornerRadius: 8))
                 }
             }.frame(minHeight: 190).clipShape(RoundedRectangle(cornerRadius: 6))
             Text(chinese ? "单张拉伸预览 · 未对齐 · 不改原片；用于检查星形与轨迹，不直接比较亮度。" : "Stretched original, unregistered. Inspect star shape and trails; brightness is not directly comparable.")

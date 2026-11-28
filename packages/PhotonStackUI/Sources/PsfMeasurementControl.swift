@@ -47,8 +47,8 @@ struct PsfMeasurementControl:View {
     @ViewBuilder private func summary(_ r:PsfMeasurementReport) -> some View {
         Text(zh ? "采用 \(r.accepted) / 检查 \(r.stars.count) / 检出 \(r.detected)" : "Accepted \(r.accepted) / Reviewed \(r.stars.count) / Detected \(r.detected)").font(.caption)
         Text(String(format:zh ? "长 / 短轴 FWHM %.3f / %.3f px\n方向 %.1f° · 星宽 P10–P90 %.3f–%.3f px" : "Major / minor FWHM %.3f / %.3f px\nAngle %.1f° · Width P10–P90 %.3f–%.3f px",r.majorFwhm,r.minorFwhm,r.angle,r.fwhmP10,r.fwhmP90)).font(.caption2).monospacedDigit()
-        if r.minorFwhm<2 {Text(zh ? "星点不足 2 像素，测量可能受采样相位影响；不是光学分辨率。" : "Stars are narrower than 2 pixels; sampling phase may bias the fit. This is not optical resolution.").font(.caption2).foregroundStyle(.orange)}
-        if r.spatiallyVariable {Text(zh ? "星宽或形状随位置明显变化，单一 PSF 可能不适合全图。" : "Stellar widths or shapes vary substantially; a single PSF may not suit the full field.").font(.caption2).foregroundStyle(.orange)}
+        if r.minorFwhm<2 {Text(zh ? "星点不足 2 像素，测量可能受采样相位影响；不是光学分辨率。" : "Stars are narrower than 2 pixels; sampling phase may bias the fit. This is not optical resolution.").font(.caption2).foregroundStyle(PhotonStackTheme.warning)}
+        if r.spatiallyVariable {Text(zh ? "星宽或形状随位置明显变化，单一 PSF 可能不适合全图。" : "Stellar widths or shapes vary substantially; a single PSF may not suit the full field.").font(.caption2).foregroundStyle(PhotonStackTheme.warning)}
         HStack {
             Button(zh ? "检查星点" : "Review stars") {show("stars-preview.tiff")}.accessibilityIdentifier("psf.review")
             Button(zh ? "PSF 核" : "PSF kernel") {show("psf.fits")}.accessibilityIdentifier("psf.kernel")

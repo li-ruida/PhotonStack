@@ -51,7 +51,7 @@ struct WorkflowLibrarySheet: View {
             }
             if busy { ProgressView().controlSize(.small) }
             if let error = error ?? batch.error ?? model.errorMessage {
-                Text(localizedWorkflowMessage(error)).foregroundStyle(.red).textSelection(.enabled).font(.callout)
+                Text(localizedWorkflowMessage(error)).foregroundStyle(PhotonStackTheme.error).textSelection(.enabled).font(.callout)
             }
         }
         .padding(20)
@@ -159,7 +159,7 @@ struct WorkflowLibrarySheet: View {
             ForEach(workflow.notices, id: \.self) {
                 Text(localizedWorkflowMessage($0)).font(.caption).foregroundStyle(.secondary)
             }
-        }.padding(10).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+        }.padding(10).background(PhotonStackTheme.card, in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func targetSection(_ workflow: ReusableWorkflow) -> some View {
@@ -226,7 +226,7 @@ struct WorkflowLibrarySheet: View {
             ForEach(batch.items) { item in
                 HStack(alignment: .top) {
                     Image(systemName: item.status == .succeeded ? "checkmark.circle.fill" : item.status == .failed ? "exclamationmark.triangle" : "circle")
-                        .foregroundStyle(item.status == .failed ? Color.red : Color.secondary)
+                        .foregroundStyle(item.status == .failed ? PhotonStackTheme.error : Color.secondary)
                     VStack(alignment: .leading) {
                         Text(item.title)
                         Text("\(model.language.processingStatusName(item.status)) · \(localizedWorkflowMessage(item.message))")

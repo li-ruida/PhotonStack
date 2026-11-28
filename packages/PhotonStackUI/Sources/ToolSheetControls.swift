@@ -46,8 +46,12 @@ struct ToolTaskStatus: View {
 
 extension View {
     /// Command-Return submits; Return remains available for numeric field editing.
-    func toolPrimaryAction() -> some View {
-        buttonStyle(.borderedProminent)
-            .keyboardShortcut(.return, modifiers: .command)
+    @ViewBuilder func toolPrimaryAction(when isPrimary: Bool = true) -> some View {
+        if isPrimary {
+            buttonStyle(.borderedProminent)
+                .keyboardShortcut(.return, modifiers: .command)
+        } else {
+            buttonStyle(.bordered)
+        }
     }
 }

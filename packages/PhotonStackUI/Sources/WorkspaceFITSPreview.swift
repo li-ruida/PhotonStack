@@ -19,20 +19,20 @@ struct WorkspaceFITSPreview: View {
     var body: some View {
         VStack(spacing: 6) {
             ZStack {
-                Color.black
+                Color.clear.photonStackCanvas()
                 if loadedKey == requestKey, let preview {
                     NativeImagePreview(url: preview, magnification: $magnification, fitToWindow: $fitToWindow, alignmentStars: alignmentStars)
                 } else if loadedKey == requestKey, let failure {
                     Text(failure).font(.callout).multilineTextAlignment(.center)
-                        .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                        .padding().background(PhotonStackTheme.raised, in: RoundedRectangle(cornerRadius: 8))
                 } else {
                     ProgressView(chinese ? "读取原片…" : "Loading original…")
-                        .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                        .padding().background(PhotonStackTheme.raised, in: RoundedRectangle(cornerRadius: 8))
                 }
             }
             if !isMosaic {
                 Text(chinese ? "FITS 显示预览 · 不改原文件" : "FITS display preview · Source unchanged")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(PhotonStackTheme.canvasTextPrimary)
                     .accessibilityIdentifier("workspace.single-frame-preview")
             }
         }

@@ -2,6 +2,7 @@
 import AppKit
 import CoreImage
 import ImageIO
+import PhotonStackAppCore
 import SwiftUI
 
 enum NativePreviewZoom {
@@ -199,8 +200,14 @@ final class NativePreviewImageView: NSImageView {
             if let previousInterpolation { context?.imageInterpolation = previousInterpolation }
         }
         super.draw(dirtyRect)
-        guard image != nil, !alignmentStars.isEmpty else { return }
-        let zoom = max(0.1, enclosingScrollView?.magnification ?? 1)
+        guard image != nil else { return }
+        let magnification = enclosingScrollView?.magnification ?? 1
+        let zoom = magnification.isFinite && magnification > 0 ? magnification : 1
+        let matte = NSBezierPath(rect: bounds.insetBy(dx: 0.5 / zoom, dy: 0.5 / zoom))
+        matte.lineWidth = 1 / zoom
+        PhotonStackTheme.nsCanvasMatte.setStroke()
+        matte.stroke()
+        guard !alignmentStars.isEmpty else { return }
         let radius = 4.5 / zoom
         let path = NSBezierPath()
         for star in alignmentStars {
@@ -208,16 +215,17 @@ final class NativePreviewImageView: NSImageView {
             let ring = CGRect(x: center.x - radius, y: center.y - radius, width: 2 * radius, height: 2 * radius)
             if dirtyRect.intersects(ring) { path.appendOval(in: ring) }
         }
-        path.lineWidth = 2 / zoom
-        NSColor.black.withAlphaComponent(0.8).setStroke()
+        path.lineWidth = 3 / zoom
+        NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.5).setStroke()
         path.stroke()
         path.lineWidth = 1 / zoom
-        NSColor.systemMint.setStroke()
+        PhotonStackTheme.nsOverlayStar.setStroke()
         path.stroke()
     }
 }
 
 struct NativeImagePreview: NSViewRepresentable {
+    @Environment(\.canvasBackground) private var canvasBackground
     let url: URL
     @Binding var magnification: Double
     @Binding var fitToWindow: Bool
@@ -237,7 +245,7 @@ struct NativeImagePreview: NSViewRepresentable {
         let scrollView = NativePreviewScrollView()
         scrollView.contentView = CenteringClipView()
         scrollView.drawsBackground = true
-        scrollView.backgroundColor = .black
+        scrollView.backgroundColor = PhotonStackTheme.canvasNSColor(for: canvasBackground)
         scrollView.hasHorizontalScroller = true
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
@@ -253,6 +261,7 @@ struct NativeImagePreview: NSViewRepresentable {
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        scrollView.backgroundColor = PhotonStackTheme.canvasNSColor(for: canvasBackground)
         (context.coordinator.imageView as? NativePreviewImageView)?.samplePoint = samplePoint
         (context.coordinator.imageView as? NativePreviewImageView)?.alignmentStars = alignmentStars
         context.coordinator.centerFirstImage = centerFirstImage
@@ -276,6 +285,7 @@ struct NativeImagePreview: NSViewRepresentable {
             nativeScrollView.userMagnificationChanged = { [weak scrollView, weak coordinator = context.coordinator] value in
                 guard let scrollView else { return }
                 coordinator?.cancelDeferredFitZoom()
+                coordinator?.imageView?.needsDisplay = true
                 self.fitToWindow = false
                 self.magnification = NativePreviewZoom.pixelMagnification(
                     scrollMagnification: value,
@@ -427,6 +437,7 @@ struct NativeImagePreview: NSViewRepresentable {
                     context.allowsImplicitAnimation = false
                     scrollView.setMagnification(CGFloat(scrollTarget), centeredAt: scrollView.contentView.bounds.center)
                 }
+                imageView?.needsDisplay = true
             }
 
             if abs(magnification - clamped) > 0.001 {

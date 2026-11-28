@@ -80,22 +80,25 @@ struct TimeSeriesView:View {
                         for (i,star) in session.configuration.stars.enumerated() {
                             let center=CGPoint(x:(star.x+0.5)/Double(session.width)*size.width,y:(star.y+0.5)/Double(session.height)*size.height)
                             let radius=max(5,session.configuration.radius*size.width/Double(session.width))
-                            context.stroke(Path(ellipseIn:CGRect(x:center.x-radius,y:center.y-radius,width:2*radius,height:2*radius)),with:.color(i==0 ? .orange:.cyan),lineWidth:session.selection==i ? 3:1.5)
-                            context.draw(Text(star.id).font(.caption).foregroundColor(i==0 ? .orange:.cyan),at:CGPoint(x:center.x,y:center.y-radius-9))
+                            let ring = Path(ellipseIn:CGRect(x:center.x-radius,y:center.y-radius,width:2*radius,height:2*radius))
+                            let dash: [CGFloat] = i == 0 ? [] : [3, 2]
+                            context.stroke(ring, with: .color(Color(.sRGB, white: 0, opacity: 0.5)), style: StrokeStyle(lineWidth: 3, dash: dash))
+                            context.stroke(ring, with: .color(PhotonStackTheme.overlayStar), style: StrokeStyle(lineWidth: 1, dash: dash))
+                            context.draw(Text(star.id).font(.caption).fontWeight(session.selection == i ? .bold : .regular).foregroundColor(PhotonStackTheme.overlayStar),at:CGPoint(x:center.x,y:center.y-radius-9))
                         }
                     }.allowsHitTesting(false)
-                }.frame(width:width,height:height).contentShape(Rectangle()).onTapGesture {point in
+                }.frame(width:width,height:height).photonStackMatte().contentShape(Rectangle()).onTapGesture {point in
                     guard !busy else{return};session.tap(x:point.x/width*Double(session.width)-0.5,y:point.y/height*Double(session.height)-0.5)
                 }.frame(maxWidth:.infinity,maxHeight:.infinity)
-            } else {ContentUnavailableView(zh ? "选择线性 FITS 序列":"Choose a linear FITS sequence",systemImage:"star.circle")}
-        }.background(.black).accessibilityIdentifier("photometry.canvas")
+            } else {ContentUnavailableView(zh ? "选择线性 FITS 序列":"Choose a linear FITS sequence",systemImage:"star.circle").environment(\.colorScheme, .dark)}
+        }.photonStackCanvas().accessibilityIdentifier("photometry.canvas")
     }
     private var starList:some View {
         ScrollView {
             VStack(alignment:.leading,spacing:5) {
                 ForEach(Array(session.configuration.stars.enumerated()),id:\.element.id) {index,star in
                     HStack {
-                        Button(star.id){session.selection=index;session.report=nil}.buttonStyle(.bordered).tint(index==0 ? .orange:.cyan)
+                        Button(star.id){session.selection=index;session.report=nil}.buttonStyle(.bordered).tint(index == session.selection ? PhotonStackTheme.accent : PhotonStackTheme.textSecondary)
                         Text(String(format:"x %.2f · y %.2f",star.x,star.y)).font(.caption.monospacedDigit())
                         Spacer()
                         Button{session.configuration.stars.remove(at:index);session.selection=nil;if index==0, !session.configuration.stars.isEmpty {session.configuration.stars[0].id="target"}}label:{Image(systemName:"minus.circle")}.buttonStyle(.borderless)
@@ -121,10 +124,10 @@ struct TimeSeriesView:View {
             }
             Text(zh ? "比较星亮度波动（越小越稳定）":"Comparison leave-one-out relative RMS (review required)").font(.caption.bold())
             ForEach(report.comparisons){comparison in Text(comparison.id+" · "+(comparison.leaveOneOutRelativeRMS.map{String(format:"%.4f%%",$0*100)} ?? "—")).font(.caption.monospacedDigit())}
-            if !report.saturationKnown {Text(zh ? "未填写饱和值，请检查亮星是否过曝。":"Saturation threshold unknown; only obvious plateaus checked.").font(.caption).foregroundStyle(.orange)}
+            if !report.saturationKnown {Text(zh ? "未填写饱和值，请检查亮星是否过曝。":"Saturation threshold unknown; only obvious plateaus checked.").font(.caption).foregroundStyle(PhotonStackTheme.warning)}
             ScrollView {
                 LazyVStack(alignment:.leading,spacing:4) {
-                    ForEach(report.points.filter{$0.status != "measured"}) {point in Text("#\(point.index+1) · "+point.detail).font(.caption).foregroundStyle(.orange)}
+                    ForEach(report.points.filter{$0.status != "measured"}) {point in Text("#\(point.index+1) · "+point.detail).font(.caption).foregroundStyle(PhotonStackTheme.warning)}
                 }
             }.frame(maxHeight:100)
         }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)

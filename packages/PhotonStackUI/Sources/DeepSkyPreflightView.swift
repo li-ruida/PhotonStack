@@ -45,13 +45,13 @@ struct DeepSkyPreflightView: View {
                         .foregroundStyle(.secondary)
                     if plan.diskSpaceNeedsAttention {
                         Label(chinese ? "可用空间低于完整流程规划值，请在完整堆栈前整理空间或更换项目位置。" : "Available space is below the full-workflow estimate. Free space or move the project before a full stack.", systemImage: "externaldrive.badge.exclamationmark")
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(PhotonStackTheme.warning)
                     }
                     if !plan.issues.isEmpty {
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 4) {
                                 ForEach(Array(plan.issues.enumerated()), id: \.offset) { _, issue in
-                                    Text(issueText(issue)).foregroundStyle(.orange).lineLimit(2)
+                                    Text(issueText(issue)).foregroundStyle(PhotonStackTheme.warning).lineLimit(2)
                                         .textSelection(.enabled).help(issue.path + "\n" + issueText(issue))
                                 }
                             }.frame(maxWidth: .infinity, alignment: .leading)
@@ -66,7 +66,7 @@ struct DeepSkyPreflightView: View {
                         : "Covers analysis, stacking and finishing, not analysis alone or master reuse. Uses all lights and uncropped dimensions, with 10% headroom and a 64 MiB reserve. Headers do not verify pixel decoding or calibration compatibility; actual usage can vary.")
                         .foregroundStyle(.secondary)
                 } else if let error, !checking, completedRequest == request {
-                    Text(error).foregroundStyle(.orange).lineLimit(2)
+                    Text(error).foregroundStyle(PhotonStackTheme.warning).lineLimit(2)
                 }
                 HStack(alignment: .top) {
                     Text((chinese ? "工作目录：" : "Work directory: ") + destination.path)
@@ -81,12 +81,12 @@ struct DeepSkyPreflightView: View {
             HStack {
                 Label(chinese ? "完整堆栈资源估算" : "Full workflow estimate", systemImage: needsAttention ? "exclamationmark.circle" : "checklist")
                 Spacer()
-                Text(summary(plan: currentPlan, request: request)).foregroundStyle(needsAttention ? .orange : .secondary).lineLimit(1)
+                Text(summary(plan: currentPlan, request: request)).foregroundStyle(needsAttention ? PhotonStackTheme.warning : .secondary).lineLimit(1)
             }
         }
         .font(.callout)
         .padding(10)
-        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+        .background(PhotonStackTheme.card, in: RoundedRectangle(cornerRadius: 8))
         .accessibilityIdentifier("deep-sky.preflight")
         .task(id: request) {
             guard let request, let recipe = request.recipe else {

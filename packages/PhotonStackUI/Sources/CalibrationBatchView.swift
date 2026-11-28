@@ -84,7 +84,7 @@ struct CalibrationBatchView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(item.title + " · \(item.count) " + t("帧", "frames"))
-                            Text(status(item.status)).font(.caption).foregroundStyle(item.status == "failed" ? .red : .secondary)
+                            Text(status(item.status)).font(.caption).foregroundStyle(item.status == "failed" ? PhotonStackTheme.error : .secondary)
                             if !item.message.isEmpty { Text(item.message).font(.caption).textSelection(.enabled) }
                         }
                         Spacer()

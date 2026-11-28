@@ -32,7 +32,7 @@ struct DisplayGridControl: View {
                     Button(chinese ? "应用" : "Apply") {
                         presented = false
                         model.startDisplayGridPreview(settings: settings)
-                    }.buttonStyle(.borderedProminent).disabled(!settings.isValid)
+                    }.buttonStyle(.bordered).disabled(!settings.isValid)
                 }
             }.padding(18).frame(width: 330)
         }

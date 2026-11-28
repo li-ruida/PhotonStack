@@ -113,8 +113,8 @@ private struct SourceAssetWorkspaceRow: View {
                 .frame(width: 18)
                 .foregroundStyle(
                     missing
-                        ? Color.orange
-                        : (model.selectedAssetID == asset.id ? Color.accentColor : Color.secondary)
+                        ? PhotonStackTheme.warning
+                        : (model.selectedAssetID == asset.id ? PhotonStackTheme.accent : Color.secondary)
                 )
 
             VStack(alignment: .leading, spacing: 2) {
@@ -126,7 +126,7 @@ private struct SourceAssetWorkspaceRow: View {
                 if missing {
                     Text(model.localized(.missingAssetStatus))
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(PhotonStackTheme.warning)
                 }
             }
 
@@ -230,7 +230,7 @@ private struct SmartObjectWorkspaceRow: View {
             HStack(spacing: 8) {
                 Image(systemName: iconName)
                     .frame(width: 18)
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(PhotonStackTheme.textSecondary)
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(artifact.name)
@@ -278,7 +278,7 @@ private struct SmartObjectWorkspaceRow: View {
             if artifact.previewURL != nil && model.isArtifactPreviewAvailable(artifact) == false {
                 Label(model.localized(.missingWorkspaceSourceError), systemImage: "exclamationmark.triangle.fill")
                     .font(.caption2)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(PhotonStackTheme.warning)
                     .lineLimit(2)
             }
 
@@ -460,7 +460,7 @@ private struct ProcessingLayerRow: View {
                         if isActive {
                             Image(systemName: "target")
                                 .font(.caption2)
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(PhotonStackTheme.accent)
                         }
                     }
                     Text(
@@ -474,7 +474,7 @@ private struct ProcessingLayerRow: View {
 
                 if isWorkspaceSourceAvailable == false {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(PhotonStackTheme.warning)
                         .help(model.localized(.missingWorkspaceSourceError))
                 }
 
@@ -605,7 +605,7 @@ private struct ProcessingLayerRow: View {
                                 Label(model.localized(.invertLayerMask), systemImage: "circle.lefthalf.filled")
                                     .labelStyle(.iconOnly)
                                     .foregroundStyle(
-                                        model.layerMaskIsInverted(layer.id) ? Color.accentColor : Color.secondary
+                                        model.layerMaskIsInverted(layer.id) ? PhotonStackTheme.accent : Color.secondary
                                     )
                             }
                             .buttonStyle(.borderless)
@@ -647,7 +647,7 @@ private struct ProcessingLayerRow: View {
         .padding(.horizontal, 6)
         .opacity(layer.kind == .mask || model.layerIsVisible(layer.id) ? 1.0 : 0.55)
         .contentShape(Rectangle())
-        .background(isActive ? Color.accentColor.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+        .background(isActive ? PhotonStackTheme.accent.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
         .onTapGesture {
             guard model.canModifyWorkspaceProducts else {
                 return

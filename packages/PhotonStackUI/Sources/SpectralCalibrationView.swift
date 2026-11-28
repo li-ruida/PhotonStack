@@ -58,12 +58,13 @@ struct SpectralCalibrationView: View {
             if let error = session.error { ProcessingErrorNotice(message:error,chinese:zh) }
             ToolActionBar {
                 if locked { ToolTaskStatus(title: text("正在处理…", "Processing…"), chinese: zh) { session.cancel(); operation?.cancel() } }
-                if !session.isCurrent, session.report != nil { Text(text("设置已更改，请重新校准。", "Settings changed; review again.")).font(.caption).foregroundStyle(.orange) }
+                if !session.isCurrent, session.report != nil { Text(text("设置已更改，请重新校准。", "Settings changed; review again.")).font(.caption).foregroundStyle(PhotonStackTheme.warning) }
                 if let saved { Button(text("查看保存位置", "Show saved review")) { NSWorkspace.shared.activateFileViewerSelecting([saved]) } }
                 Spacer()
                 Button(text("保存检查结果…", "Save review…")) { save(use: false) }.disabled(locked || !session.isCurrent).accessibilityIdentifier("spcc.save")
                 Button(text("保存并使用…", "Save & use result…")) { save(use: true) }
-                    .toolPrimaryAction().disabled(locked || !session.isCurrent || session.report?.fit.valid != true).accessibilityIdentifier("spcc.use")
+                    .toolPrimaryAction(when: session.isCurrent && session.report?.fit.valid == true)
+                    .disabled(locked || !session.isCurrent || session.report?.fit.valid != true).accessibilityIdentifier("spcc.use")
             }
         }.padding(18).frame(width: 1140, height: 800)
             .interactiveDismissDisabled(locked)
@@ -85,10 +86,10 @@ struct SpectralCalibrationView: View {
             }
             if let report = session.report, let image = showingBefore ? session.beforeImage : session.afterImage {
                 SpectralCalibrationCanvas(report: report, image: image, showStars: showStars, selected: $selected)
-                Text(text("黄色：拟合　青色：独立留出　橙色：剔除 · 点击星点可查看原因", "Yellow: fit · Cyan: held out · Orange: rejected · Click a star for details")).font(.caption2).foregroundStyle(.secondary)
+                Text(text("实线：独立留出 · 虚线：拟合 · 叉号：剔除 · 点击查看原因", "Solid: held out · Dashed: fit · Cross: rejected · Click for details")).font(.caption2).foregroundStyle(.secondary)
                 if report.fit.valid {
                     SpectralResidualPlot(report: report, before: showingBefore, selected: selected).frame(height: 115)
-                    Text(text("相对白参考的对数颜色残差。留出星不参与增益拟合。", "Log color residuals relative to the white reference. Held-out stars do not fit the gains.")).font(.caption2).foregroundStyle(.secondary)
+                    Text(text("对数颜色残差 · 黄色：拟合，青色：留出，橙色：剔除。留出星不参与增益拟合。", "Log color residuals · Yellow: fit, cyan: held out, orange: rejected. Held-out stars do not fit the gains.")).font(.caption2).foregroundStyle(.secondary)
                 }
             } else {
                 ContentUnavailableView(text("检查恒星颜色与设备响应", "Review star colors and system response"), systemImage: "star.leadinghalf.filled",
@@ -114,7 +115,9 @@ struct SpectralCalibrationView: View {
                 }.padding(.top, 5)
             }.font(.caption)
             HStack {
-                Button(text("校准并检查", "Calibrate & review")) { session.begin() }.buttonStyle(.borderedProminent).disabled(!session.canReview).accessibilityIdentifier("spcc.run")
+                Button(text("校准并检查", "Calibrate & review")) { session.begin() }
+                    .toolPrimaryAction(when: !session.isCurrent || session.report?.fit.valid != true)
+                    .disabled(!session.canReview).accessibilityIdentifier("spcc.run")
                 if !session.settings.excluded.isEmpty { Button(text("取消全部排除", "Clear exclusions")) { session.settings.excluded = [] } }
             }
         }
@@ -124,14 +127,14 @@ struct SpectralCalibrationView: View {
     }
     private func summary(_ r: SpectralCalibrationReport) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(r.fit.valid ? text("校准检查通过", "Passed current quality limits") : text("校准检查未通过", "Calibration did not pass")).font(.subheadline.bold()).foregroundStyle(r.fit.valid ? Color.primary : .orange)
+            Text(r.fit.valid ? text("校准检查通过", "Passed current quality limits") : text("校准检查未通过", "Calibration did not pass")).font(.subheadline.bold()).foregroundStyle(r.fit.valid ? Color.primary : PhotonStackTheme.warning)
             Text(text("拟合 \(r.fit.training) · 留出 \(r.fit.validation) · 覆盖 \(r.fit.regions)/16 区", "Fit \(r.fit.training) · Held out \(r.fit.validation) · Regions \(r.fit.regions)/16")).font(.caption)
             if r.fit.valid {
                 Text("RGB " + triplet(r.fit.gains)).font(.caption).monospacedDigit()
             } else {
                 Text(r.fit.reason == "Held-out colors do not support the selected spectral response and a single multiplicative calibration"
                      ? text("留出恒星的颜色残差过大，当前响应配置与统一通道增益未通过验证。", r.fit.reason)
-                     : r.fit.reason).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+                     : r.fit.reason).font(.caption).foregroundStyle(PhotonStackTheme.warning).textSelection(.enabled)
             }
             Text("P90 ln(R/G), ln(B/G): " + [r.fit.validationP90[0],r.fit.validationP90[2]].map { $0.map { String(format:"%.4f",$0) } ?? "—" }.joined(separator: " / ")
                  + String(format: " · ≤ %.4f", r.options.maxValidationLogError)).font(.caption2).monospacedDigit().textSelection(.enabled)
@@ -146,10 +149,10 @@ struct SpectralCalibrationView: View {
                 }.font(.caption2).textSelection(.enabled)
             }.font(.caption)
             if let model = r.profile.narrowband {
-                Text(model.title(chinese: zh) + text(" · 名义通带近似；恒星平衡不等于 HOO / SHO 艺术混色。", " · Nominal passbands; stellar balance is separate from artistic HOO / SHO mixing.")).font(.caption2).foregroundStyle(.orange)
+                Text(model.title(chinese: zh) + text(" · 名义通带近似；恒星平衡不等于 HOO / SHO 艺术混色。", " · Nominal passbands; stellar balance is separate from artistic HOO / SHO mixing.")).font(.caption2).foregroundStyle(PhotonStackTheme.warning)
                 Text(zip(model.centers, model.widths).map { String(format: "%.2f / %.2f nm", $0.0, $0.1) }.joined(separator: " · ")).font(.caption2).monospacedDigit()
             }
-            if r.profile.quality != "measured" { Text(text("当前响应为近似或模拟配置，不等同于整机实测响应。", "Approximate or synthetic response; not a measured full optical system.")).font(.caption2).foregroundStyle(.orange) }
+            if r.profile.quality != "measured" { Text(text("当前响应为近似或模拟配置，不等同于整机实测响应。", "Approximate or synthetic response; not a measured full optical system.")).font(.caption2).foregroundStyle(PhotonStackTheme.warning) }
             Text(text("通过拟合不代表已验证仪器响应或绝对星色精度。", "Passing the fit does not verify the response or absolute color accuracy.")).font(.caption2).foregroundStyle(.secondary)
         }
     }
@@ -168,7 +171,7 @@ struct SpectralCalibrationView: View {
                         Text(spectralStarStatus(star.status, chinese: zh)).font(.caption2).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    if session.settings.excluded.contains(star.id) { Image(systemName: "minus.circle").foregroundStyle(.orange) }
+                    if session.settings.excluded.contains(star.id) { Image(systemName: "minus.circle").foregroundStyle(PhotonStackTheme.warning) }
                 }.tag(star.id)
             }.listStyle(.bordered).frame(minHeight: 110).accessibilityIdentifier("spcc.stars")
         }

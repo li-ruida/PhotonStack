@@ -142,7 +142,7 @@ struct DeepSkyReviewTable: NSViewRepresentable {
             name.stringValue = "#\(row.index + 1)  " + row.filename
             decision.stringValue = row.decision
             icon.image = NSImage(systemSymbolName: row.symbol, accessibilityDescription: nil)
-            icon.contentTintColor = row.kept ? .systemGreen : .systemOrange
+            icon.contentTintColor = row.kept ? PhotonStackTheme.nsSuccess : PhotonStackTheme.nsWarning
             toolTip = path + "\n" + row.decision
             setAccessibilityIdentifier("review.frame.\(row.index)")
             setAccessibilityLabel(name.stringValue + ", " + row.decision)

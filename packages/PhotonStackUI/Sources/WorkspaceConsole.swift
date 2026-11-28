@@ -40,7 +40,7 @@ struct StatusConsole: View {
                         }
                     } label: {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
+                            .foregroundStyle(PhotonStackTheme.error)
                     }
                     .buttonStyle(.borderless)
                     .frame(width: 28, height: 24)
@@ -133,7 +133,7 @@ struct StatusConsole: View {
                 if let errorMessage = model.errorMessage {
                     Text(model.localizedMessage(errorMessage))
                         .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(PhotonStackTheme.error)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
@@ -265,7 +265,7 @@ private struct ConsoleOutputView: View {
             ScrollView {
                 Text(model.localizedMessage(errorMessage))
                     .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.red)
+                    .foregroundStyle(PhotonStackTheme.error)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

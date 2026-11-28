@@ -48,7 +48,7 @@ struct EditGraphSection: View {
                 } label: {
                     Label(model.localized(.replayEditGraph), systemImage: "play.fill")
                         .labelStyle(.iconOnly)
-                        .foregroundStyle(model.editGraphNeedsReplay ? Color.accentColor : Color.primary)
+                        .foregroundStyle(model.editGraphNeedsReplay ? PhotonStackTheme.warning : PhotonStackTheme.textPrimary)
                 }
                 .buttonStyle(.borderless)
                 .help(model.localized(model.editGraphNeedsReplay ? .editGraphNeedsReplay : .replayEditGraph))
@@ -67,7 +67,7 @@ struct EditGraphSection: View {
                                 replayIfNeeded()
                             } label: {
                                 Image(systemName: operation.isEnabled ? "checkmark.circle" : "circle")
-                                    .foregroundStyle(operation.isEnabled ? .green : .secondary)
+                                    .foregroundStyle(operation.isEnabled ? PhotonStackTheme.success : .secondary)
                                     .frame(width: 18)
                             }
                             .buttonStyle(.plain)
@@ -262,7 +262,7 @@ private struct CurveNodePreviewView: View {
 
             ZStack {
                 RoundedRectangle(cornerRadius: 6)
-                    .fill(.quaternary.opacity(0.7))
+                    .fill(PhotonStackTheme.scopeWell)
 
                 Path { path in
                     path.move(to: CGPoint(x: 0, y: size.height))
@@ -271,11 +271,11 @@ private struct CurveNodePreviewView: View {
                 .stroke(.secondary.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [3, 4]))
 
                 curvePath(in: size)
-                    .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                    .stroke(PhotonStackTheme.canvasTextPrimary, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
 
                 ForEach(points) { point in
                     Circle()
-                        .fill(Color.accentColor)
+                        .fill(PhotonStackTheme.canvasTextPrimary)
                         .frame(width: 8, height: 8)
                         .position(position(for: point, in: size))
                 }

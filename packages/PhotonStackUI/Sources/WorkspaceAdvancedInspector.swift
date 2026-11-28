@@ -128,7 +128,7 @@ struct AdvancedProcessingSection: View {
                 }
                 .pickerStyle(.segmented)
 
-                ParameterSlider(title: model.localized(.backgroundStrength), value: $settings.backgroundStrength, range: 0.0...1.0)
+                ParameterSlider(title: model.localized(.backgroundStrength), value: $settings.backgroundStrength, range: 0.0...1.0, resetValue: 0.35, resetLabel: chinese ? "重置" : "Reset")
 
                 if settings.backgroundMode == "divide" {
                     Toggle(
@@ -169,7 +169,7 @@ struct AdvancedProcessingSection: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
 
-                ParameterSlider(title: model.localized(.cloudRemovalStrength), value: $parameters.cloudRemovalStrength, range: 0.0...1.0)
+                ParameterSlider(title: model.localized(.cloudRemovalStrength), value: $parameters.cloudRemovalStrength, range: 0.0...1.0, resetValue: ProcessingParameters().cloudRemovalStrength, resetLabel: chinese ? "重置" : "Reset")
 
                 Button {
                     model.startDetectClouds()
@@ -273,7 +273,7 @@ struct AdvancedProcessingSection: View {
                         Label(model.localized(.removeSelectedClouds), systemImage: "cloud.sun")
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .disabled(settings.selectedCloudIndices.isEmpty || model.canProcessCurrentInput == false || model.isProcessing)
                     if report.temporalFramesUsed > 0 {
                         Text(chinese ? "请保留同组的至少 3 帧，以便使用本次检测的蒙版去除云雾。"
@@ -283,8 +283,8 @@ struct AdvancedProcessingSection: View {
                     }
                 }
             case .normalize:
-                ParameterSlider(title: model.localized(.targetBackground), value: $settings.targetBackground, range: 0.02...0.6)
-                ParameterSlider(title: model.localized(.targetScale), value: $settings.targetScale, range: 0.5...2.0)
+                ParameterSlider(title: model.localized(.targetBackground), value: $settings.targetBackground, range: 0.02...0.6, resetValue: 0.25, resetLabel: chinese ? "重置" : "Reset")
+                ParameterSlider(title: model.localized(.targetScale), value: $settings.targetScale, range: 0.5...2.0, resetValue: 1.0, resetLabel: chinese ? "重置" : "Reset")
 
                 Button {
                     model.startNormalizePreview(targetBackground: settings.targetBackground, targetScale: settings.targetScale)
@@ -300,8 +300,8 @@ struct AdvancedProcessingSection: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
 
-                ParameterSlider(title: model.localized(.neutralizeStrength), value: $settings.neutralizeStrength, range: 0.0...1.0)
-                ParameterSlider(title: model.localized(.saturationAmount), value: $settings.saturationAmount, range: -0.5...1.5)
+                ParameterSlider(title: model.localized(.neutralizeStrength), value: $settings.neutralizeStrength, range: 0.0...1.0, resetValue: 1.0, resetLabel: chinese ? "重置" : "Reset")
+                ParameterSlider(title: model.localized(.saturationAmount), value: $settings.saturationAmount, range: -0.5...1.5, resetValue: 0.2, resetLabel: chinese ? "重置" : "Reset")
 
                 HStack {
                     Button {
@@ -447,7 +447,7 @@ struct AdvancedProcessingSection: View {
                         Label(model.localized(.removeSelectedTrails), systemImage: "checklist.checked")
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .disabled(settings.selectedArtifactIndices.isEmpty || model.canProcessCurrentInput == false || model.isProcessing)
                 }
             case .stars:
@@ -458,12 +458,12 @@ struct AdvancedProcessingSection: View {
                 ParameterSlider(
                     title: model.localized(.starDetectionThreshold),
                     value: $settings.starDetectionThreshold,
-                    range: 1.0...8.0
+                    range: 1.0...8.0, resetValue: 3.0, resetLabel: chinese ? "重置" : "Reset"
                 )
                 ParameterSlider(
                     title: model.localized(.starMinimumPeak),
                     value: $settings.starMinimumPeak,
-                    range: 0.0...0.5
+                    range: 0.0...0.5, resetValue: 0.05, resetLabel: chinese ? "重置" : "Reset"
                 )
                 Stepper(
                     "\(model.localized(.starMaskRadius)) \(settings.starMaskRadius)",
@@ -525,7 +525,7 @@ struct AdvancedProcessingSection: View {
                     value: $settings.deconvolutionRadius,
                     in: 1...8
                 )
-                ParameterSlider(title: model.localized(.deconvolutionSigma), value: $settings.deconvolutionSigma, range: 0.5...3.5)
+                ParameterSlider(title: model.localized(.deconvolutionSigma), value: $settings.deconvolutionSigma, range: 0.5...3.5, resetValue: 1.2, resetLabel: chinese ? "重置" : "Reset")
 
                 Button {
                     model.startDeconvolvePreview(
@@ -548,7 +548,7 @@ struct AdvancedProcessingSection: View {
                 ParameterSlider(
                     title: model.localized(.drizzlePixfrac),
                     value: $settings.drizzlePixfrac,
-                    range: 0.1...1.0
+                    range: 0.1...1.0, resetValue: 1.0, resetLabel: chinese ? "重置" : "Reset"
                 )
                 Picker(model.localized(.drizzleAlign), selection: $settings.drizzleAlignment) {
                     ForEach(AlignmentMethod.allCases, id: \.self) { method in
@@ -567,7 +567,7 @@ struct AdvancedProcessingSection: View {
                     Label(model.localized(.drizzleAction), systemImage: "rectangle.grid.2x2")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .disabled(model.canRunDrizzle == false || model.isProcessing)
             }
         }

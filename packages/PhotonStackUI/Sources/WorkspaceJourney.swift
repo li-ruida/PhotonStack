@@ -94,8 +94,8 @@ struct JourneyStepStrip<Step: CaseIterable & Hashable & RawRepresentable>: View 
                         Text(title(step)).fontWeight(current == step ? .semibold : .regular)
                     }
                     .padding(.vertical, 5).padding(.horizontal, 7)
-                    .foregroundStyle(current == step ? Color.accentColor : Color.secondary)
-                    .background(current == step ? Color.accentColor.opacity(0.1) : .clear, in: Capsule())
+                    .foregroundStyle(current == step ? PhotonStackTheme.accent : Color.secondary)
+                    .background(current == step ? PhotonStackTheme.accentSubtle : .clear, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("\(identifier).\(step.rawValue)")
@@ -126,7 +126,7 @@ struct WorkspaceJourneyBar: View {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
                         if let title = statusTitle(state) {
-                            Text(title).font(.callout.weight(.semibold))
+                            Text(title).font(.callout.weight(.semibold)).monospacedDigit()
                         }
                         if state.step == .stack, !model.hasActiveProcessing, let report = model.deepSkySettings.lastReport {
                             let kept = DeepSkyReview.keptCount(report.frames, settings: model.deepSkySettings)
@@ -141,7 +141,7 @@ struct WorkspaceJourneyBar: View {
                                     .buttonStyle(.link)
                                     .accessibilityIdentifier("journey.review-excluded")
                                 }
-                            }.font(.caption)
+                            }.font(.caption).monospacedDigit()
                         } else if let detail = statusDetail(state) {
                             Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
@@ -174,7 +174,7 @@ struct WorkspaceJourneyBar: View {
             }
             if let output = WorkspaceJourneyState.lastImageExport(in: model.jobs) {
                 Label(chinese ? "上次已导出：\(output.lastPathComponent)" : "Last export: \(output.lastPathComponent)", systemImage: "checkmark.circle.fill")
-                    .font(.caption).foregroundStyle(.green)
+                    .font(.caption).foregroundStyle(PhotonStackTheme.success)
                     .lineLimit(1).truncationMode(.middle)
                     .help(output.path)
                     .accessibilityLabel(chinese ? "上次已导出：\(output.path)" : "Last export: \(output.path)")
@@ -182,7 +182,7 @@ struct WorkspaceJourneyBar: View {
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
-        .background(.bar)
+        .background(PhotonStackTheme.chrome)
         .task { await model.loadDeepSkySchema() }
     }
 

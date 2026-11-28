@@ -18,16 +18,18 @@ struct SpectralNarrowbandProfileView: View {
         .init(layout: layout, baseSHA: inspected.inspection.profile.sha, centers: centerText.compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }, widths: widthText.compactMap { Double($0.trimmingCharacters(in: .whitespaces)) })
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(t("新建窄带响应", "Create narrowband response")).font(.headline)
-            Text(t("基础响应：", "Base response: ") + base.label).font(.subheadline)
+        ToolSheetShell(id: "spcc-narrowband", title: t("新建窄带响应", "Create narrowband response"), size: .compact, chinese: chinese, onClose: { operation?.cancel(); dismiss() }) {
+            Text(t("基础响应：", "Base response: ") + base.label).font(.caption)
+        } content: {
+            ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
             Text(t("基础响应应包含传感器和其余光路，不应重复包含下面要建模的窄带滤镜。", "The base response should include the detector and other optics, without the narrowband filter modeled below.")).font(.caption).foregroundStyle(.secondary)
-            TextField(t("配置名称", "Profile name"), text: $name).textFieldStyle(.roundedBorder).accessibilityIdentifier("spcc.narrowband.name").disabled(operation != nil)
+            TextField(t("配置名称", "Profile name"), text: $name).textFieldStyle(.roundedBorder).accessibilityIdentifier("spcc.narrowband.name").disabled(operation != nil).help(operation != nil ? t("正在创建配置，请等待完成", "A profile is being created; wait for it to finish") : "")
             Picker(t("输入类型", "Input layout"), selection: $layout) {
                 Text(t("单色滤镜合色", "Mono filter composite")).tag("mono")
                 Text(t("OSC 双窄带 RGB", "OSC dual-band RGB")).tag("osc-dual")
                 Text(t("提取后的 HOO", "Extracted HOO")).tag("extracted-hoo")
-            }.accessibilityIdentifier("spcc.narrowband.layout").disabled(operation != nil)
+            }.accessibilityIdentifier("spcc.narrowband.layout").disabled(operation != nil).help(operation != nil ? t("正在创建配置，请等待完成", "A profile is being created; wait for it to finish") : "")
             Text(layoutDescription).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
                 GridRow {
@@ -40,22 +42,31 @@ struct SpectralNarrowbandProfileView: View {
                             .accessibilityIdentifier("spcc.narrowband.center.\(c)")
                         TextField("nm", text: $widthText[c])
                             .accessibilityIdentifier("spcc.narrowband.width.\(c)")
-                    }.disabled(layout != "mono" && c == 2)
+                    }.disabled(layout != "mono" && c == 2).help(t("双窄带的 B 通道跟随 G 通道参数", "For dual-band layouts, B follows the G channel settings"))
                 }
-            }.textFieldStyle(.roundedBorder).monospacedDigit().disabled(operation != nil)
+            }.textFieldStyle(.roundedBorder).monospacedDigit().multilineTextAlignment(.trailing).disabled(operation != nil).help(operation != nil ? t("正在创建配置，请等待完成", "A profile is being created; wait for it to finish") : "")
             Text(t("宽度 3–100 nm；完整通带须在 336–1020 nm 及基础响应范围内。双窄带的 G / B 参数联动，两条通带必须分离。", "Widths: 3–100 nm; full passbands must lie within 336–1020 nm and the base response. Dual-band G / B settings are linked, and the two passbands must be separate.")).font(.caption).foregroundStyle(.secondary)
-            Text(t("此配置使用单位透过率梯形近似，边缘占名义宽度的 0.01%，不代表实测滤镜。Gaia 光谱采样间隔不等于光谱分辨率；未分辨谱线及响应模型误差不包含在通量误差条中。", "This uses unit-transmission trapezoidal approximations with edges 0.01% of nominal width, not measured filters. Gaia sampling interval is not resolving power; unresolved lines and response-model errors are not included in flux error bars.")).font(.caption).foregroundStyle(PhotonStackTheme.warning)
-            Text(t("用于未拉伸线性图的恒星平衡，不恢复宽带色彩或绝对发射线通量。HOO / SHO 的艺术混色请在通道合成与后期调整中完成。", "Use for stellar balance in unstretched linear images, not recovery of broadband colors or absolute emission-line flux. Use channel composition and finishing for artistic HOO / SHO palettes.")).font(.caption).foregroundStyle(.secondary)
-            if let error { ProcessingErrorNotice(message:error,chinese:chinese) }
-            HStack {
+            DisclosureGroup(t("关于此方法", "About this method")) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(t("此配置使用单位透过率梯形近似，边缘占名义宽度的 0.01%，不代表实测滤镜。Gaia 光谱采样间隔不等于光谱分辨率；未分辨谱线及响应模型误差不包含在通量误差条中。", "This uses unit-transmission trapezoidal approximations with edges 0.01% of nominal width, not measured filters. Gaia sampling interval is not resolving power; unresolved lines and response-model errors are not included in flux error bars.")).font(.caption).foregroundStyle(PhotonStackTheme.warning)
+                    Text(t("用于未拉伸线性图的恒星平衡，不恢复宽带色彩或绝对发射线通量。HOO / SHO 的艺术混色请在通道合成与后期调整中完成。", "Use for stellar balance in unstretched linear images, not recovery of broadband colors or absolute emission-line flux. Use channel composition and finishing for artistic HOO / SHO palettes.")).font(.caption).foregroundStyle(.secondary)
+                }
+            }.font(.caption)
+            }
+            }
+        } footer: {
+            VStack(alignment: .leading, spacing: 8) {
+            if let error { StatusBanner(kind: .error, message: error, chinese: chinese) }
+            HStack(spacing: 10) {
                 if operation != nil { ProgressView().controlSize(.small) }
                 Spacer()
-                Button(t("取消", "Cancel")) { operation?.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
-                Button(t("创建并检查", "Create & inspect")) { create() }.buttonStyle(.borderedProminent)
+                Button(t("创建并检查", "Create & inspect")) { create() }.toolPrimaryAction()
                     .disabled(operation != nil || !model.isValid || name.trimmingCharacters(in: .whitespaces).isEmpty)
                     .accessibilityIdentifier("spcc.narrowband.create")
+                    .help(t("填写名称和有效通带，等待当前任务结束（Return）", "Enter a name and valid passbands, then wait for the current task (Return)"))
             }
-        }.padding(20).frame(width: 640)
+            }
+        }
             .onAppear { name = base.label + t(" · 双窄带", " · Narrowband") }
             .onChange(of: layout) { _, _ in synchronize() }
             .onChange(of: centerText[1]) { _, _ in synchronize() }

@@ -150,13 +150,9 @@ struct MaskBrushEditorSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        ToolSheetShell(id: "mask-brush", title: model.localized(.maskEditorTitle),
+                       size: .standard, chinese: model.language == .simplifiedChinese, onClose: { dismiss() }) {
             HStack(spacing: 12) {
-                Text(model.localized(.maskEditorTitle))
-                    .font(.headline)
-
-                Spacer()
-
                 Picker(model.localized(.editLayerMask), selection: $mode) {
                     Label(model.localized(.maskBrushHide), systemImage: "paintbrush.pointed.fill")
                         .tag(MaskBrushMode.hide)
@@ -176,7 +172,7 @@ struct MaskBrushEditorSheet: View {
                     Label(model.localized(.zoomOut), systemImage: "minus.magnifyingglass")
                         .labelStyle(.iconOnly)
                 }
-                .help(model.localized(.zoomOut))
+                .help(zoomScale <= 1 ? (model.language == .simplifiedChinese ? "已达到最小缩放" : "At minimum zoom") : model.localized(.zoomOut))
                 .disabled(zoomScale <= 1)
 
                 Slider(value: $zoomScale, in: 1...8)
@@ -188,7 +184,7 @@ struct MaskBrushEditorSheet: View {
                     Label(model.localized(.zoomIn), systemImage: "plus.magnifyingglass")
                         .labelStyle(.iconOnly)
                 }
-                .help(model.localized(.zoomIn))
+                .help(zoomScale >= 8 ? (model.language == .simplifiedChinese ? "已达到最大缩放" : "At maximum zoom") : model.localized(.zoomIn))
                 .disabled(zoomScale >= 8)
 
                 Text("\(Int((zoomScale * 100).rounded()))%")
@@ -202,7 +198,7 @@ struct MaskBrushEditorSheet: View {
                     Label(model.localized(.undoMaskStroke), systemImage: "arrow.uturn.backward")
                         .labelStyle(.iconOnly)
                 }
-                .help(model.localized(.undoMaskStroke))
+                .help(strokeGroups.isEmpty ? (model.language == .simplifiedChinese ? "没有可撤销的笔划" : "No strokes to undo") : model.localized(.undoMaskStroke))
                 .disabled(strokeGroups.isEmpty)
 
                 Button {
@@ -212,15 +208,11 @@ struct MaskBrushEditorSheet: View {
                     Label(model.localized(.resetMaskStrokes), systemImage: "trash")
                         .labelStyle(.iconOnly)
                 }
-                .help(model.localized(.resetMaskStrokes))
+                .help(strokeGroups.isEmpty && activeSampler.visibleSegments.isEmpty ? (model.language == .simplifiedChinese ? "没有可清除的笔划" : "No strokes to clear") : model.localized(.resetMaskStrokes))
                 .disabled(strokeGroups.isEmpty && activeSampler.visibleSegments.isEmpty)
             }
-            .buttonStyle(.bordered)
-            .padding(14)
-            .background(PhotonStackTheme.chrome)
-
-            Divider()
-
+        } content: {
+            ToolSheetColumns {
             GeometryReader { proxy in
                 let geometry = MaskBrushCanvasGeometry(
                     sourceSize: sourceSize,
@@ -252,55 +244,38 @@ struct MaskBrushEditorSheet: View {
                     }
                 }
             }
-            .frame(minHeight: 440)
-
-            Divider()
-
-            HStack(spacing: 14) {
-                Text(model.localized(.maskBrushSize))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Slider(value: $brushSize, in: brushSizeRange)
-                    .frame(width: 210)
-                Text("\(Int(brushSize.rounded())) px")
-                    .font(.caption.monospacedDigit())
-                    .frame(width: 60, alignment: .trailing)
-
-                Divider()
-                    .frame(height: 20)
-
-                Text(model.localized(.maskBrushOpacity))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Slider(value: $brushOpacity, in: 0.05...1)
-                    .frame(width: 150)
-                Text("\(Int((brushOpacity * 100).rounded()))%")
-                    .font(.caption.monospacedDigit())
-                    .frame(width: 42, alignment: .trailing)
-
-                Spacer()
-
-                Button(model.localized(.cancelAction)) {
-                    dismiss()
+            } parameters: {
+                VStack(alignment: .leading, spacing: 16) {
+                    ParameterRow(title: model.localized(.maskBrushSize), value: $brushSize,
+                                 range: brushSizeRange, continuous: true,
+                                 resetValue: min(max(min(sourceSize.width, sourceSize.height) * 0.025, 8), 160),
+                                 resetLabel: model.localized(.resetAction), fractionLength: 0...0)
+                    ParameterRow(title: model.localized(.maskBrushOpacity), value: $brushOpacity,
+                                 range: 0.05...1, continuous: true, resetValue: 1,
+                                 resetLabel: model.localized(.resetAction))
                 }
-                .keyboardShortcut(.cancelAction)
-
+            }
+        } footer: {
+            if !loading && maskImage == nil {
+                StatusBanner(kind: .error,
+                             message: model.language == .simplifiedChinese ? "无法读取蒙版：\(maskURL.lastPathComponent)" : "Could not read mask: \(maskURL.lastPathComponent)",
+                             chinese: model.language == .simplifiedChinese, details: maskURL.path)
+            }
+            HStack {
+                if loading { ProgressView().controlSize(.small) }
+                Spacer()
                 Button(model.localized(.saveAction)) {
                     if model.applyMaskBrushEdits(strokeGroups.flatMap { $0 }, to: layerID) {
                         dismiss()
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(
-                        strokeGroups.isEmpty ||
-                        maskImage == nil ||
-                        model.canModifyWorkspaceProducts == false
-                )
+                .toolPrimaryAction()
+                .disabled(strokeGroups.isEmpty || maskImage == nil || !model.canModifyWorkspaceProducts)
+                .help(model.language == .simplifiedChinese
+                      ? "保存蒙版（Return）；需先绘制笔划且工作区可编辑"
+                      : "Save mask (Return); draw a stroke and wait until the workspace is editable")
             }
-            .padding(14)
-            .background(PhotonStackTheme.chrome)
         }
-        .frame(minWidth: 820, minHeight: 620)
         .task(id: maskURL) {
             loading = true
             let url = maskURL

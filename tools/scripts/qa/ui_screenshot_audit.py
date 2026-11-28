@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit the Phase 1 screenshot matrix against native geometry evidence."""
+"""Audit a phase's screenshot matrix against explicit native geometry expectations."""
 import argparse
 import hashlib
 import itertools
@@ -24,6 +24,7 @@ def require(condition, message):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path)
+    parser.add_argument("--phase", choices=["1", "2"], default="1")
     args = parser.parse_args()
     root = args.root.resolve()
     groups = {group: inventory(root, group) for group in ["before", "after", "accessibility", "curves", "interaction"]}
@@ -53,7 +54,7 @@ def main():
             wanted_pixels = tuple(round(value * data["backingScale"]) for value in size(data["activeWindowPt"]))
             require(pixels == wanted_pixels, f"{name}: PNG pixels {pixels} != active window {wanted_pixels}")
             requested = size(data["requestedWindowPt"])
-            expected_parent = (1120, 772) if group == "before" and requested == (1120, 720) else requested
+            expected_parent = (1120, 772) if args.phase == "1" and group == "before" and requested == (1120, 720) else requested
             require(size(data["actualWindowPt"]) == expected_parent, f"{name}: unexpected parent dimensions")
             if group != "before":
                 require(data.get("applicationActive") is True and data.get("activeWindowIsKey") is True,
@@ -66,9 +67,14 @@ def main():
                 expected_appearance = "NSAppearanceNameAccessibilityDarkAqua"
             require(data["effectiveAppearance"] == expected_appearance, f"{name}: incorrect effective NSAppearance")
             scene = name.split("-", 3)[3]
+            if data.get("accessibilitySimulation", "none") != "none":
+                scene = scene.removesuffix("-" + data["accessibilitySimulation"])
             if scene in ["review", "tool"]:
                 require(data["screenshotSurface"] == "attached-sheet", f"{name}: expected native sheet")
-                require(size(data["activeWindowPt"]) == ((1180, 820) if scene == "review" else (1100, 780)), f"{name}: wrong sheet dimensions")
+                sheet_size = ((1180, 820) if scene == "review" else (1100, 780))
+                if args.phase == "2" and group != "before":
+                    sheet_size = (1180, 780)  # Both migrated tools use the review tier.
+                require(size(data["activeWindowPt"]) == sheet_size, f"{name}: wrong sheet dimensions")
             else:
                 require(data["screenshotSurface"] == "main-window", f"{name}: expected main window")
             if group == "accessibility":
@@ -97,7 +103,7 @@ def main():
               "canvasComparisons": canvas, "captures": checked,
               "limitations": ["Synthetic fixtures verify UI presentation, not scientific quality.",
                               "Accessibility values are simulated only in the QA process; all three actual SwiftUI environment readings are asserted.",
-                              "Baseline 1120x720 request was clamped to 1120x772; its canvas height is not directly comparable with the true 1120x720 after window.",
+                              "Phase 1 baseline's 1120x720 request was clamped to 1120x772; Phase 2 uses the completed Phase 1 captures as its baseline.",
                               "The review and GHS images capture their larger native sheets; requested dimensions describe their parent main window.",
                               "NSView snapshots cover the repository's default GUI build. Modern glass-linked native builds require compositor capture instead."]}
     (root / "audit.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")

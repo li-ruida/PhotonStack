@@ -52,6 +52,7 @@ struct WorkspaceStorageView: View {
                     model.requestPreviewCacheCleanup()
                 }
                 .disabled(isLoading || snapshot.reclaimableFileCount == 0 || model.hasActiveProcessing)
+                .help(model.hasActiveProcessing ? (chinese ? "任务进行中" : "A task is running") : isLoading ? (chinese ? "正在统计存储" : "Measuring storage") : snapshot.reclaimableFileCount == 0 ? (chinese ? "没有可清理缓存" : "No reclaimable cache") : (chinese ? "先核对引用，再确认清理" : "Review references before confirming cleanup"))
                 .accessibilityIdentifier("workspace.storage.cleanup")
                 Text(chinese
                      ? "保留内容包括项目引用与未知归属的文件；目录外文件不计入。清理前会重新核对引用。"
@@ -66,8 +67,7 @@ struct WorkspaceStorageView: View {
                 }
             }
             if let failure {
-                Text(failure).font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                StatusBanner(kind: .error, message: failure, chinese: chinese, onDismiss: { self.failure = nil })
             }
         }
         .accessibilityIdentifier("workspace.storage")

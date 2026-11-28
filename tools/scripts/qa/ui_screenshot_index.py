@@ -65,7 +65,7 @@ def main():
     counts = " · ".join(f"{name}: {len(records)}" for name, records in groups.items())
     page = '''<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PhotonStack · Phase 1 native UI evidence</title>
+<title>PhotonStack · STAGE native UI evidence</title>
 <style>
 *{box-sizing:border-box}body{font:14px system-ui,sans-serif;margin:0;background:#171719;color:#e5e5e7}
 header{padding:24px;position:sticky;top:0;background:#202024ee;backdrop-filter:blur(12px);z-index:1}
@@ -76,9 +76,9 @@ figure{margin:0;padding:12px;background:#242428;border:1px solid #45454b;border-
 figure:only-child{grid-column:1/-1;max-width:1440px}figcaption{margin-bottom:10px}img{display:block;width:100%;height:auto}
 a{color:#9cc8ff}small{color:#bdbdc5;overflow-wrap:anywhere}.missing{padding:20px}[hidden]{display:none!important}
 @media(max-width:900px){.pair{grid-template-columns:1fr}header{position:static}}
-</style><header><h1>PhotonStack · Obsidian Darkroom v2 · Phase 1</h1>
+</style><header><h1>PhotonStack · Obsidian Darkroom v2 · STAGE</h1>
 <p>COUNTS</p><p>Native isolated QA captures. Click an image for its original PNG; metadata dimensions are points.</p>
-<p>Baseline requested 1120 × 720 is clamped to 1120 × 772. After is 1120 × 720. Review captures the 1180 × 820 sheet; GHS captures its 1100 × 780 sheet. Parent dimensions remain separately recorded.</p>
+<p>Parent and active sheet sizes are recorded separately. Compare the actual parent sizes before interpreting canvas-area changes; sheet defaults can differ between phases.</p>
 <p>Accessibility captures simulate NSWorkspace values within the QA process only. Fixtures are synthetic display evidence, not scientific image-quality validation.</p>
 <nav><label>Language <select data-filter="language"></select></label><label>Appearance <select data-filter="appearance"></select></label>
 <label>Requested size <select data-filter="size"></select></label><label>Scene <select data-filter="scene"></select></label><span id="count"></span></nav></header><main>BODY</main>
@@ -89,7 +89,7 @@ function update(){let count=0;for(const section of sections){section.hidden=filt
 for(const filter of filters)filter.addEventListener('change',update);update();
 </script></html>'''
     destination = root / "index.html"
-    destination.write_text(page.replace("COUNTS", html.escape(counts)).replace("BODY", "\n".join(body)))
+    destination.write_text(page.replace("STAGE", html.escape(root.name.removeprefix("ui-redesign-").replace("phase", "Phase "))).replace("COUNTS", html.escape(counts)).replace("BODY", "\n".join(body)))
     print(destination)
     print(counts)
 

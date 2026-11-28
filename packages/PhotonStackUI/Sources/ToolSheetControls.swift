@@ -23,6 +23,8 @@ struct ToolSheetCloseButton: View {
         Button(chinese ? "关闭" : "Close", action: action)
             .keyboardShortcut(.cancelAction)
             .disabled(busy)
+            .help(busy ? (chinese ? "任务进行中，请先取消任务或等待保存完成" : "A task is running; cancel it or wait for saving to finish")
+                       : (chinese ? "关闭（Esc）" : "Close (Esc)"))
     }
 }
 
@@ -45,11 +47,12 @@ struct ToolTaskStatus: View {
 }
 
 extension View {
-    /// Command-Return submits; Return remains available for numeric field editing.
+    /// Only the current primary action claims Return. A focused text field
+    /// still receives its native commit event before the default button.
     @ViewBuilder func toolPrimaryAction(when isPrimary: Bool = true) -> some View {
         if isPrimary {
             buttonStyle(.borderedProminent)
-                .keyboardShortcut(.return, modifiers: .command)
+                .keyboardShortcut(.defaultAction)
         } else {
             buttonStyle(.bordered)
         }

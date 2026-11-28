@@ -55,14 +55,15 @@ struct DeepSkyRecipeSheet: View {
         let plannedCount = canReview ? DeepSkyReview.keptCount(report?.frames ?? [], settings: settings) : lightCount
         let minimumKept = DeepSkyReview.minimumKept(settings: settings, count: lightCount)
         let tooFew = plannedCount < minimumKept
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(chinese ? "深空筛片与堆栈" : "Deep Sky Assessment & Stack").font(.title2)
-                Spacer()
-                Button(chinese ? "关闭" : "Close") { presented = false }.keyboardShortcut(.cancelAction)
-            }
-            Text(chinese ? "排除的帧会跳过本次堆栈，原片保留。" : "Excluded frames are skipped in this stack. The original files are kept.")
-                .font(.callout).foregroundStyle(.secondary)
+        ToolSheetShell(id: "deep-sky", title: chinese ? "深空筛片与堆栈" : "Deep Sky Assessment & Stack",
+                       size: .review, chinese: chinese, onClose: { presented = false }) {
+            Picker(chinese ? "工作区" : "Workspace", selection: $tab) {
+                Text(chinese ? "筛片工作台" : "Frame review").tag(1)
+                Text(chinese ? "处理参数" : "Processing settings").tag(0)
+            }.pickerStyle(.segmented).labelsHidden()
+                .help(chinese ? "排除只跳过本次堆栈，原片保留" : "Exclusion skips this stack; original files are retained")
+        } content: {
+            VStack(alignment: .leading, spacing: 12) {
             if resultIsCurrent && !model.isProcessing, let report {
                 DeepSkyResultReviewView(report: report, chinese: chinese, viewImage: {
                     model.showLatestDeepSkyResult()
@@ -77,10 +78,6 @@ struct DeepSkyRecipeSheet: View {
                 })
                 .accessibilityIdentifier("deep-sky.stack-complete")
             }
-            Picker(chinese ? "工作区" : "Workspace", selection: $tab) {
-                Text(chinese ? "筛片工作台" : "Frame review").tag(1)
-                Text(chinese ? "处理参数" : "Processing settings").tag(0)
-            }.pickerStyle(.segmented).labelsHidden()
             if report == nil || tab == 0 {
                 StackModeControl(model: model)
             } else {
@@ -96,6 +93,9 @@ struct DeepSkyRecipeSheet: View {
                     .accessibilityHidden(tab != 1)
                 if tab == 0 { settingsContent }
             }
+            }
+        } footer: {
+            VStack(alignment: .leading, spacing: 8) {
             if model.isProcessing && (report != nil || tab == 0) {
                 DeepSkyProcessingView(presentation: processingPresentation, compact: true)
             }
@@ -103,7 +103,7 @@ struct DeepSkyRecipeSheet: View {
                 DeepSkyPreflightView(model: model)
             }
             if let error = model.errorMessage {
-                Text(model.localizedMessage(error)).font(.caption).foregroundStyle(PhotonStackTheme.error).lineLimit(3)
+                StatusBanner(kind: .error, message: model.localizedMessage(error), chinese: chinese)
             }
             ViewThatFits(in: .horizontal) {
                 HStack {
@@ -126,9 +126,8 @@ struct DeepSkyRecipeSheet: View {
                     }
                 }
             }
-        }.padding(16)
-            .frame(minWidth: 700, idealWidth: 1180, maxWidth: .infinity,
-                   minHeight: 680, idealHeight: 820, maxHeight: .infinity)
+            }
+        }
             .task {
                 await model.loadDeepSkySchema()
                 if !Task.isCancelled { checkingSchema = false }
@@ -149,6 +148,7 @@ struct DeepSkyRecipeSheet: View {
                 .foregroundStyle(colorScheme == .dark ? PhotonStackTheme.canvasTextPrimary : Color(.sRGB, red: 0, green: 0, blue: 0, opacity: 0.85))
         }
         .disabled(model.isProcessing)
+        .help(model.isProcessing ? (chinese ? "任务进行中" : "A task is running") : (chinese ? "导入、导出或恢复处理参数" : "Import, export or reset processing settings"))
         .fixedSize()
         if plannedCount < minimumKept {
             Text(chinese ? "当前保留 \(plannedCount) 张，至少需要 \(minimumKept) 张。请增加保留的亮场。" : "\(plannedCount) kept; at least \(minimumKept) required. Add or restore light frames.")
@@ -165,6 +165,7 @@ struct DeepSkyRecipeSheet: View {
             }
             .accessibilityIdentifier("deep-sky.show-result")
             .disabled(!model.canModifyProcessingConfiguration)
+            .help(!model.canModifyProcessingConfiguration ? (chinese ? "工作区正忙，请等待当前任务完成" : "The workspace is busy; wait for the current task") : (chinese ? "查看已生成的成图" : "View the generated result"))
         }
     }
 
@@ -181,26 +182,28 @@ struct DeepSkyRecipeSheet: View {
             if reportIsCurrent {
                 Button(chinese ? "重新分析" : "Analyze again") { analyze() }
                     .disabled(model.lightAssets.count < 3 || model.deepSkySchema == nil)
+                    .help(model.lightAssets.count < 3 ? (chinese ? "请先导入至少三张亮场" : "Import at least three light frames") : model.deepSkySchema == nil ? (chinese ? "请等待处理参数读取完成" : "Wait for processing settings to load") : (chinese ? "重新分析当前素材" : "Analyze current inputs again"))
                 if resultIsCurrent {
                     Button(chinese ? "下一步：后期调整" : "Next: finish image") {
                         model.showLatestDeepSkyResult()
                         presented = false
                         NotificationCenter.default.post(name: .photonStackOpenFinishing, object: nil)
-                    }.buttonStyle(.borderedProminent)
+                    }.toolPrimaryAction()
                         .accessibilityIdentifier("deep-sky.continue-finishing")
                 } else {
                     Button(chinese ? "确认并堆栈 \(plannedCount) 张" : "Confirm & stack \(plannedCount) frames") {
                         tab = 1; model.startDeepSkyWorkflow(analyzeOnly: false)
                     }
-                    .buttonStyle(.borderedProminent).disabled(model.deepSkySchema == nil || tooFew)
+                    .toolPrimaryAction().disabled(model.deepSkySchema == nil || tooFew)
                     .accessibilityIdentifier("deep-sky.confirm-stack")
-                    .help(chinese ? "按当前标记运行；引擎会重新核验质量。" : "Run with current decisions; the engine rechecks quality.")
+                    .help(model.deepSkySchema == nil ? (chinese ? "请等待处理参数读取完成" : "Wait for processing settings to load") : tooFew ? (chinese ? "保留帧数不足，请增加保留的亮场" : "Too few frames kept; keep more light frames") : (chinese ? "按当前标记运行（Return）；引擎会重新核验质量。" : "Run with current decisions (Return); the engine rechecks quality."))
                 }
             } else {
                 Button(chinese ? "开始分析照片" : "Analyze photos") { analyze() }
-                    .buttonStyle(.borderedProminent)
+                    .toolPrimaryAction()
                     .disabled(model.lightAssets.count < 3 || model.deepSkySchema == nil)
                     .accessibilityIdentifier("deep-sky.analyze")
+                    .help(model.lightAssets.count < 3 ? (chinese ? "请先导入至少三张亮场" : "Import at least three light frames") : model.deepSkySchema == nil ? (chinese ? "请等待处理参数读取完成" : "Wait for processing settings to load") : (chinese ? "开始分析照片（Return）" : "Analyze photos (Return)"))
             }
         }
     }

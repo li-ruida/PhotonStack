@@ -14,28 +14,28 @@ struct BackgroundReviewView: View {
         _session = StateObject(wrappedValue: BackgroundReviewSession(source: input))
     }
     var body: some View {
-        VStack(spacing: 12) {
+        ToolSheetShell(id: "background", title: zh ? "背景采样与模型" : "Background samples & model", size: .review, chinese: zh, busy: session.busy || saving, onClose: { dismiss() }) {
             HStack {
-                Text(zh ? "背景采样与模型" : "Background samples & model").font(.headline)
+                Text(session.source.lastPathComponent).font(.caption).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                 Spacer()
-                ToolSheetCloseButton(chinese: zh, busy: session.busy || saving) { dismiss() }
-            }
-            HStack(alignment: .top, spacing: 16) {
+                Button(zh ? "打开参数…" : "Open settings…") { openRecipe() }
+                Button(zh ? "保存参数…" : "Save settings…") { saveRecipe() }.disabled(session.recipe == nil)
+                    .help(zh ? "先读取背景参数后再保存" : "Load background settings before saving")
+            }.disabled(session.busy || saving)
+                .help(zh ? "任务进行中不可更换参数文件" : "Settings files cannot change during a task")
+        } content: {
+            ToolSheetColumns {
                 VStack {
                     Picker(zh ? "预览" : "Preview", selection: $session.display) {
                         Text(zh ? "原图" : "Source").tag("source")
-                        Text(zh ? "校正" : "Corrected").tag("corrected").disabled(session.renderedRecipe == nil)
-                        Text(zh ? "背景模型" : "Model").tag("model").disabled(session.renderedRecipe == nil)
-                        Text(zh ? "扣除量" : "Removed").tag("difference").disabled(session.renderedRecipe == nil)
+                        Text(zh ? "校正" : "Corrected").tag("corrected").disabled(session.renderedRecipe == nil).help(zh ? "更新预览后可查看" : "Update the preview to view this result")
+                        Text(zh ? "背景模型" : "Model").tag("model").disabled(session.renderedRecipe == nil).help(zh ? "更新预览后可查看" : "Update the preview to view this result")
+                        Text(zh ? "扣除量" : "Removed").tag("difference").disabled(session.renderedRecipe == nil).help(zh ? "更新预览后可查看" : "Update the preview to view this result")
                     }.pickerStyle(.segmented).accessibilityIdentifier("background.preview")
                     canvas
-                    Text(zh ? "原图和校正使用相同预览拉伸；模型单独缩放。扣除量中灰为零，亮为减去、暗为加回。"
-                         : "Source/corrected share a display stretch. Model scales separately. Removed: gray = zero, bright = subtract, dark = add.")
-                        .font(.caption).foregroundStyle(.secondary)
                 }
-                ScrollView {
+            } parameters: {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text(session.source.lastPathComponent).font(.caption).lineLimit(2)
                         Picker(zh ? "采样操作" : "Sample action", selection: $session.editMode) {
                             Text(zh ? "添加 / 选择" : "Add / select").tag("add")
                             Text(zh ? "删除" : "Remove").tag("remove")
@@ -45,9 +45,6 @@ struct BackgroundReviewView: View {
                             Button(zh ? "生成网格" : "Reset grid") { session.resetGrid() }
                             Button(zh ? "清空" : "Clear") { session.recipe?.samples = []; session.selected = nil }
                         }
-                        Text(zh ? "点击空白天空添加采样点，避开星云和亮星。绿点有效，橙红点需检查，灰点未使用。"
-                             : "Click to add points away from nebulosity, halos and bright stars. Green: used; orange: partial; red: outlier; gray: disabled or uncovered.")
-                            .font(.caption).foregroundStyle(.secondary)
                         selectedSample
                         Divider()
                         if session.recipe != nil {
@@ -69,9 +66,6 @@ struct BackgroundReviewView: View {
                                 }
                                 Toggle(zh ? "剔除留出检查异常点" : "Reject leave-one-out outliers",
                                        isOn: field(\.rbfRejectOutliers, fallback: true))
-                                Text(zh ? "平滑值越大，背景变化越缓和。采样点请避开星云，最多 512 个。"
-                                     : "More smoothing approaches a plane; 0 interpolates retained points. Low smoothing may overfit. Avoid targets. Maximum 512 valid samples.")
-                                    .font(.caption).foregroundStyle(.secondary)
                             } else {
                                 Picker(zh ? "多项式阶数" : "Polynomial degree", selection: field(\.degree, fallback: 2)) {
                                     ForEach(1...4, id: \.self) { Text("\($0)").tag($0) }
@@ -85,10 +79,6 @@ struct BackgroundReviewView: View {
                                  : "\(session.recipe?.samples.filter(\.enabled).count ?? 0) enabled samples; at least 12 and twice the number of coefficients.")
                                 .font(.caption)
                         }
-                        Button(zh ? "更新预览" : "Update preview") { session.begin() }
-                            .buttonStyle(.bordered)
-                            .disabled(session.recipe == nil)
-                            .accessibilityIdentifier("background.evaluate")
                         if let report = session.report, session.renderedRecipe != nil {
                             Text(zh ? "拟合残差 RMS（线性 R/G/B）" : "Fit residual RMS (linear R/G/B)").font(.caption)
                             Text(report.residualRMS.map { String(format: "%.4g", $0) }.joined(separator: " / "))
@@ -103,29 +93,44 @@ struct BackgroundReviewView: View {
                                     .font(.caption).foregroundStyle(PhotonStackTheme.warning)
                             }
                         }
-                        HStack {
-                            Button(zh ? "保存参数…" : "Save settings…") { saveRecipe() }.disabled(session.recipe == nil)
-                            Button(zh ? "打开参数…" : "Open settings…") { openRecipe() }
-                        }
-                        Text(zh ? "另存为 FITS，保留原坐标和有效范围。"
-                             : "Correction keeps pixel positions. Float FITS retains negative values, coverage and recognized TAN/SIP coordinates.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }.disabled(session.busy || saving)
-                }.frame(width: 290)
+                        DisclosureGroup(zh ? "关于此方法" : "About this method") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(zh ? "原图和校正使用相同预览拉伸；模型单独缩放。扣除量中灰为零，亮为减去、暗为加回。"
+                                                         : "Source/corrected share a display stretch. Model scales separately. Removed: gray = zero, bright = subtract, dark = add.")
+                                                        .font(.caption).foregroundStyle(.secondary)
+                                Text(zh ? "点击空白天空添加采样点，避开星云和亮星。绿点有效，橙红点需检查，灰点未使用。"
+                                                             : "Click to add points away from nebulosity, halos and bright stars. Green: used; orange: partial; red: outlier; gray: disabled or uncovered.")
+                                                            .font(.caption).foregroundStyle(.secondary)
+                                Text(zh ? "平滑值越大，背景变化越缓和。采样点请避开星云，最多 512 个。"
+                                                                     : "More smoothing approaches a plane; 0 interpolates retained points. Low smoothing may overfit. Avoid targets. Maximum 512 valid samples.")
+                                                                    .font(.caption).foregroundStyle(.secondary)
+                                Text(zh ? "另存为 FITS，保留原坐标和有效范围。"
+                                                             : "Correction keeps pixel positions. Float FITS retains negative values, coverage and recognized TAN/SIP coordinates.")
+                                                            .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }.font(.caption)
+                    }.disabled(session.busy || saving).help(session.busy || saving ? (zh ? "任务进行中，请等待或取消任务" : "A task is running; wait or cancel it") : "")
             }
-            if let error = session.error { ProcessingErrorNotice(message:error,chinese:zh) }
-            ToolActionBar {
+        } footer: {
+            VStack(alignment: .leading, spacing: 8) {
+                if let error = session.error { StatusBanner(kind: .error, message: error, chinese: zh) }
+                HStack(spacing: 10) {
                 if session.busy || saving {
                     ToolTaskStatus(title: saving ? (zh ? "正在保存…" : "Saving…") : (zh ? "正在更新预览…" : "Updating preview…"), chinese: zh,
                                    cancel: saving ? nil : { session.cancel() })
                 }
                 Spacer()
+                Button(zh ? "更新预览" : "Update preview") { session.begin() }
+                    .disabled(session.recipe == nil || session.busy || saving).toolPrimaryAction(when: !session.isCurrent)
+                    .help((zh ? "读取图像并完成采样后更新预览；任务进行中不可用" : "Load the image and configure samples before previewing; unavailable during a task") + ((!session.isCurrent && !session.busy && !saving) ? (zh ? "（Return）" : " (Return)") : ""))
+                    .accessibilityIdentifier("background.evaluate")
                 Button(zh ? "保存并使用…" : "Save & use result…") { saveResult() }
                     .disabled(!session.isCurrent || session.busy || saving)
-                    .toolPrimaryAction().accessibilityIdentifier("background.save-result")
+                    .toolPrimaryAction(when: session.isCurrent).accessibilityIdentifier("background.save-result")
+                    .help((zh ? "预览与当前采样和参数一致后可保存" : "Update the preview to match current samples and settings before saving") + ((session.isCurrent && !session.busy && !saving) ? (zh ? "（Return）" : " (Return)") : ""))
+                }
             }
         }
-        .padding(18).frame(minWidth: 920, idealWidth: 1100, minHeight: 640, idealHeight: 760)
         .interactiveDismissDisabled(session.busy || saving)
         .task { session.begin(inspect: true) }
         .onDisappear { operation?.cancel(); session.close(after: operation) }

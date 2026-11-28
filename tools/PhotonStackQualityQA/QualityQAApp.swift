@@ -14,6 +14,7 @@ struct QualityQAApp: App {
     private let workflows: WorkflowRepository
     private let configuration: QAConfiguration
     private let automation: QAAutomation
+    private let root: URL
 
     init() {
         guard Bundle.main.bundleIdentifier == "dev.photonstack.qualityqa",
@@ -26,8 +27,10 @@ struct QualityQAApp: App {
         self.configuration = configuration
         let root = URL(fileURLWithPath: path, isDirectory: true)
             .appendingPathComponent(configuration.caseName ?? "manual", isDirectory: true)
+        self.root = root
         try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         setenv("PHOTONSTACK_CALIBRATION_LIBRARY", root.appendingPathComponent("calibration-library").path, 1)
+        setenv("PHOTONSTACK_SPECTRAL_LIBRARY", root.appendingPathComponent("spectral-library").path, 1)
         let service = CLIProcessingService(executableURL:
             Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/photonstack"))
         let project = try! QAFixture.project(configuration: configuration, directory: root)
@@ -47,10 +50,23 @@ struct QualityQAApp: App {
         qaWindow
     }
 
+
+    @ViewBuilder private var qaContent: some View {
+        #if DEBUG
+        if let tool = configuration.sheet {
+            PhotonStackSheetQAHarness(model: model, repository: workflows, root: root, tool: tool)
+                .photonStackTheme(appearance: model.appearance, canvasBackground: model.canvasBackground)
+        } else {
+            PhotonStackRootView(workspaceModel: model, workflowRepository: workflows, applicationCommandState: commands)
+        }
+        #else
+        PhotonStackRootView(workspaceModel: model, workflowRepository: workflows, applicationCommandState: commands)
+        #endif
+    }
+
     private var qaWindow: some Scene {
         Window("PhotonStack Quality QA — isolated", id: "qa") {
-            PhotonStackRootView(workspaceModel: model, workflowRepository: workflows,
-                               applicationCommandState: commands)
+            qaContent
                 .frame(minWidth: 1120, minHeight: configuration.compactToolbar ? minimumContentHeight : 720)
                 .modifier(QABaselineAppearance(configuration: configuration))
                 .background(QAWindowLayoutProbe(compact: configuration.compactToolbar, minimumContentHeight: $minimumContentHeight))

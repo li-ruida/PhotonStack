@@ -18,24 +18,23 @@ struct SpectralProfileLibraryView: View {
     private var selected: SpectralProfileLibrary.Entry? { entries.first { $0.id == selection } }
     private func t(_ zh: String, _ en: String) -> String { chinese ? zh : en }
     var body: some View {
-        VStack(spacing: 12) {
+        ToolSheetShell(id: "spcc-library", title: t("光谱响应配置库", "Spectral response library"), size: .standard, chinese: chinese, onClose: { dismiss() }) {
             HStack {
-                Text(t("光谱响应配置库", "Spectral response library")).font(.headline)
                 Spacer()
                 Button(t("新建窄带…", "New narrowband…")) { creatingNarrowband = true }
                     .disabled(operation != nil || archived || inspected?.inspection.profile.mode != "broadband")
                     .help(t("先选择不含待建模窄带滤镜的基础响应。", "First select a base response without the narrowband filter being modeled."))
                     .accessibilityIdentifier("spcc.library.narrowband")
-                Button(t("导入配置…", "Import profile…")) { importProfile() }.disabled(operation != nil).accessibilityIdentifier("spcc.library.import")
-                Button(t("关闭", "Close")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(t("导入配置…", "Import profile…")) { importProfile() }.disabled(operation != nil).help(operation != nil ? t("任务进行中，请等待完成", "A task is running; wait for it to finish") : "").accessibilityIdentifier("spcc.library.import")
             }
+        } content: {
             HStack(alignment: .top, spacing: 14) {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle(t("已归档", "Archived"), isOn: Binding(get: { archived }, set: { value in
                         guard operation == nil, archived != value else { return }
                         archived = value
                         perform { try await reload() }
-                    })).disabled(operation != nil).accessibilityIdentifier("spcc.library.archived")
+                    })).disabled(operation != nil).help(operation != nil ? t("任务进行中，请等待完成", "A task is running; wait for it to finish") : "").accessibilityIdentifier("spcc.library.archived")
                     List(entries, selection: Binding(get: { selection }, set: { value in
                         guard operation == nil, selection != value else { return }
                         selection = value
@@ -46,7 +45,7 @@ struct SpectralProfileLibraryView: View {
                             Text(e.issue == nil ? quality(e.profile?.quality ?? "") : t("配置记录损坏", "Damaged record"))
                                 .font(.caption).foregroundStyle(e.issue == nil ? Color.secondary : PhotonStackTheme.warning)
                         }.tag(e.id)
-                    }.listStyle(.bordered).disabled(operation != nil).accessibilityIdentifier("spcc.library.list")
+                    }.listStyle(.bordered).disabled(operation != nil).help(operation != nil ? t("任务进行中，请等待完成", "A task is running; wait for it to finish") : "").accessibilityIdentifier("spcc.library.list")
                     Text(t("导入后保存独立副本。相同内容自动合并；同名但不同的响应各自保留。", "Imports are independent copies. Identical content is deduplicated; different responses with the same name remain separate.")).font(.caption).foregroundStyle(.secondary)
                 }.frame(width: 230)
                 ScrollView {
@@ -54,7 +53,7 @@ struct SpectralProfileLibraryView: View {
                         if let e = selected {
                             HStack {
                                 TextField(t("配置名称", "Profile name"), text: $name).textFieldStyle(.roundedBorder).accessibilityIdentifier("spcc.library.name")
-                                Button(t("改名", "Rename")) { perform { try await library.rename(e, label: name); try await reload(prefer: e.id) } }.disabled(operation != nil || name == e.label || e.issue != nil)
+                                Button(t("改名", "Rename")) { perform { try await library.rename(e, label: name); try await reload(prefer: e.id) } }.disabled(operation != nil || name == e.label || e.issue != nil).help(t("任务结束后可修改有效配置的名称；名称需有变化", "Rename a valid profile after the task finishes; the name must change"))
                             }
                             if let s = inspected { details(s) }
                             else if let issue = e.issue { Text(issue).foregroundStyle(PhotonStackTheme.warning).textSelection(.enabled) }
@@ -65,22 +64,26 @@ struct SpectralProfileLibraryView: View {
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            if let error { ProcessingErrorNotice(message:error,chinese:chinese) }
-            HStack {
+        } footer: {
+            VStack(alignment: .leading, spacing: 8) {
+            if let error { StatusBanner(kind: .error, message: error, chinese: chinese) }
+            HStack(spacing: 10) {
                 if operation != nil { ProgressView().controlSize(.small) }
                 if let e = selected {
                     Button(archived ? t("恢复到配置库", "Restore") : t("归档", "Archive")) {
                         perform { try await library.archive(e); inspected = nil; try await reload() }
-                    }.disabled(operation != nil).accessibilityIdentifier("spcc.library.archive")
-                    Button(t("导出配置…", "Export profile…")) { export(e) }.disabled(operation != nil || inspected == nil).accessibilityIdentifier("spcc.library.export")
+                    }.disabled(operation != nil).help(operation != nil ? t("任务进行中，请等待完成", "A task is running; wait for it to finish") : "").accessibilityIdentifier("spcc.library.archive")
+                    Button(t("导出配置…", "Export profile…")) { export(e) }.disabled(operation != nil || inspected == nil).help(t("先选择并校验配置，等待当前任务结束", "Select and verify a profile and wait for the current task")).accessibilityIdentifier("spcc.library.export")
                 }
                 Spacer()
                 Button(t("使用此配置", "Use profile")) {
                     guard let e = selected else { return }
                     perform { let verified = try await library.select(e); try Task.checkCancellation(); use(verified); dismiss() }
-                }.buttonStyle(.borderedProminent).disabled(operation != nil || inspected == nil || archived).accessibilityIdentifier("spcc.library.use")
+                }.toolPrimaryAction().disabled(operation != nil || inspected == nil || archived)
+                    .help(t("选择未归档且校验通过的配置；任务结束后可使用（Return）", "Select a verified, unarchived profile and wait for the current task (Return)")).accessibilityIdentifier("spcc.library.use")
             }
-        }.padding(18).frame(width: 900, height: 690)
+            }
+        }
             .task { perform { try await reload() } }
             .onDisappear { operation?.cancel() }
             .sheet(isPresented: $creatingNarrowband) {
@@ -116,11 +119,9 @@ struct SpectralProfileLibraryView: View {
                     GridRow { Text(["R", "G", "B"][c]); Text(String(format: "%.2f nm", r.bands[c].meanWavelength)); Text(String(format: "%.2f nm", r.bands[c].rmsBandwidth)); Text(String(format: "%.5g", r.bands[c].whiteFlux / r.bands[1].whiteFlux)) }
                 }
             }.font(.caption).monospacedDigit()
-            Text(t("宽度为响应加权的标准差，不是半高全宽。曲线为显示采样，校准积分使用原始数据。", "Width is the response-weighted standard deviation, not FWHM. Plots are sampled for display; calibration integrates the original curves.")).font(.caption2).foregroundStyle(.secondary)
             Divider()
             Text(t("白参考：", "White reference: ") + r.profile.whiteName).font(.caption.bold())
             SpectralResponsePlot(series: [r.whiteSamples], colors: [.primary], low: r.whiteSamples.first![0], high: r.whiteSamples.last![0], minimum: min(0, r.whiteSamples.map { $0[1] }.min()!)).frame(height: 95)
-            Text(t("Fλ 按绝对峰值归一，仅供检查光谱形状；校准保留原始通量。", "Fλ normalized by absolute peak for inspection only; calibration retains the original flux.")).font(.caption2).foregroundStyle(.secondary)
             Text(r.profile.provenance).font(.caption).textSelection(.enabled)
             Text(r.profile.whiteProvenance).font(.caption).textSelection(.enabled)
             DisclosureGroup(t("许可与内容校验", "Licenses & content identity")) {
@@ -130,7 +131,13 @@ struct SpectralProfileLibraryView: View {
                     Text("SHA-256: " + r.profile.sha)
                 }.font(.caption2).textSelection(.enabled)
             }.font(.caption)
-            Text(t("配置不会按照片名称自动匹配。实测等级是来源声明，仍需确认相机、滤镜与整条光路一致。", "Profiles are not inferred from photo names. Measured quality is a provenance declaration; confirm the camera, filter and complete optical path.")).font(.caption2).foregroundStyle(.secondary)
+            DisclosureGroup(t("关于此方法", "About this method")) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(t("宽度为响应加权的标准差，不是半高全宽。曲线为显示采样，校准积分使用原始数据。", "Width is the response-weighted standard deviation, not FWHM. Plots are sampled for display; calibration integrates the original curves.")).font(.caption2).foregroundStyle(.secondary)
+                    Text(t("Fλ 按绝对峰值归一，仅供检查光谱形状；校准保留原始通量。", "Fλ normalized by absolute peak for inspection only; calibration retains the original flux.")).font(.caption2).foregroundStyle(.secondary)
+                    Text(t("配置不会按照片名称自动匹配。实测等级是来源声明，仍需确认相机、滤镜与整条光路一致。", "Profiles are not inferred from photo names. Measured quality is a provenance declaration; confirm the camera, filter and complete optical path.")).font(.caption2).foregroundStyle(.secondary)
+                }
+            }.font(.caption)
         }.accessibilityElement(children: .contain).accessibilityIdentifier("spcc.library.details")
     }
     private func perform(_ action: @escaping @MainActor () async throws -> Void) {

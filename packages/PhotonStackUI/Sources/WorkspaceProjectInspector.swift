@@ -45,9 +45,10 @@ struct NewProjectSheet: View {
     private var chinese: Bool { model.language == .simplifiedChinese }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(model.localized(.newProject))
-                .font(.title2.weight(.semibold))
+        ToolSheetShell(id: "new-project", title: model.localized(.newProject), size: .compact,
+                       chinese: chinese, onClose: onCancel, header: { EmptyView() }) {
+            ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
 
             Text(chinese ? "为下一组作品建立独立工作区。" : "Start an independent workspace for your next image.")
                 .foregroundStyle(.secondary)
@@ -96,10 +97,10 @@ struct NewProjectSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } footer: {
             HStack(spacing: 10) {
-                Button(model.localized(.cancelAction), action: onCancel)
-                    .keyboardShortcut(.cancelAction)
-
                 Spacer()
 
                 Button(chinese ? "创建项目" : "Create project", action: onCreate)
@@ -107,10 +108,9 @@ struct NewProjectSheet: View {
                     .keyboardShortcut(.defaultAction)
                     .disabled(draft.canCreate == false || model.hasActiveProcessing)
                     .accessibilityIdentifier("project.new.create")
+                    .help(model.hasActiveProcessing ? (chinese ? "任务进行中" : "A task is running") : !draft.canCreate ? (chinese ? "请输入项目名称" : "Enter a project name") : (chinese ? "创建项目（Return）" : "Create project (Return)"))
             }
         }
-        .padding(22)
-        .frame(width: 460)
         .onAppear { isNameFocused = true }
     }
 }

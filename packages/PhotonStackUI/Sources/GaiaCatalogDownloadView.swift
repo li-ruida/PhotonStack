@@ -19,29 +19,44 @@ struct GaiaCatalogDownloadView: View {
     private func t(_ zh: String, _ en: String) -> String { chinese ? zh : en }
     private var current: Bool { result?.manifest.field == field && result?.manifest.query == query && result != nil }
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        ToolSheetShell(id: "gaia-catalog", title: t("获取 Gaia 光谱星表", "Get Gaia spectral catalog"), size: .standard, chinese: chinese, busy: operation != nil, onClose: { dismiss() }) {
             HStack {
-                Text(t("获取 Gaia 光谱星表", "Get Gaia spectral catalog")).font(.headline)
                 Spacer()
-                Button(t("打开已保存数据…", "Open saved data…")) { reopen() }.disabled(operation != nil || field == nil).accessibilityIdentifier("gaia.reopen")
-                ToolSheetCloseButton(chinese: chinese, busy: operation != nil) { dismiss() }
+                Button(t("打开已保存数据…", "Open saved data…")) { reopen() }.disabled(operation != nil || field == nil).help(t("等待母片坐标读取完成及当前任务结束", "Wait for the master WCS to load and for the current task to finish")).accessibilityIdentifier("gaia.reopen")
             }
             Text(source.lastPathComponent).font(.caption).foregroundStyle(.secondary)
+        } content: {
+            ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
             if let field {
                 Text(String(format: t("ICRS 中心 %.5f° / %+.5f° · 视场包围半径 %.3f°", "ICRS center %.5f° / %+.5f° · Field bounding radius %.3f°"), field.ra, field.dec, field.radius)).font(.caption).monospacedDigit()
-            } else { Text(t("读取线性母片与天球坐标…", "Reading the linear master and WCS…")).font(.caption) }
-            Form {
+            } else if operation != nil {
+                Text(t("读取线性母片与天球坐标…", "Reading the linear master and WCS…")).font(.caption)
+            } else {
+                Text(t("需要带有效天球坐标的线性 RGB 母片。", "A linear RGB master with valid WCS is required."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 12) {
                 TextField(t("拍摄时间（UTC）", "Observation time (UTC)"), text: $query.observationUTC, prompt: Text("YYYY-MM-DDTHH:mm:ss"))
                     .textFieldStyle(.roundedBorder).accessibilityIdentifier("gaia.date")
-                Text(t("填写拍摄时间（UTC），用于修正星位。只填日期时按当天 00:00 计算。", "Enter a representative observation time for this master. A date alone means midnight UTC. It propagates J2016.0 positions to the observation epoch; dates are not inferred from filenames or today's date.")).font(.caption).foregroundStyle(.secondary)
-                HStack {
-                    TextField(t("最亮 G 星等", "Brightest G magnitude"), value: $query.minimumMagnitude, format: .number).frame(width: 190).accessibilityIdentifier("gaia.minimum")
-                    TextField(t("最暗 G 星等", "Faintest G magnitude"), value: $query.maximumMagnitude, format: .number).frame(width: 190).accessibilityIdentifier("gaia.maximum")
+                HStack(alignment: .top, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(t("最亮 G 星等", "Brightest G magnitude")).font(.caption)
+                        TextField(t("最亮 G 星等", "Brightest G magnitude"), value: $query.minimumMagnitude, format: .number)
+                            .textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing)
+                            .accessibilityIdentifier("gaia.minimum")
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(t("最暗 G 星等", "Faintest G magnitude")).font(.caption)
+                        TextField(t("最暗 G 星等", "Faintest G magnitude"), value: $query.maximumMagnitude, format: .number)
+                            .textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing)
+                            .accessibilityIdentifier("gaia.maximum")
+                    }
                 }
                 Stepper(t("候选上限：\(query.maximumStars)", "Candidate limit: \(query.maximumStars)"), value: $query.maximumStars, in: 20...1000, step: 20)
                     .accessibilityIdentifier("gaia.limit")
                 Toggle(t("重新联网获取（不复用缓存）", "Download fresh data (bypass cache)"), isOn: $refresh).accessibilityIdentifier("gaia.refresh")
-            }.formStyle(.grouped).disabled(operation != nil)
+            }.disabled(operation != nil).help(operation != nil ? t("任务进行中，请等待或取消任务", "A task is running; wait or cancel it") : "")
             Text(t("向 Gaia 查询星表和光谱，照片不上传。下载后可离线使用。", "Queries send field coordinates, magnitude limits and source IDs to ESA Gaia. Photos remain local. Original tables, spectra, query parameters and digests are saved together for offline reuse.")).font(.caption).foregroundStyle(.secondary)
             if let result {
                 VStack(alignment: .leading, spacing: 5) {
@@ -57,9 +72,20 @@ struct GaiaCatalogDownloadView: View {
                     if !current { Text(t("查询条件已改变，请重新下载或重开保存的数据。", "Query settings changed; download again or reopen saved data.")).font(.caption).foregroundStyle(PhotonStackTheme.warning) }
                 }
             }
-            Spacer(minLength: 0)
-            if let error { ProcessingErrorNotice(message:error,chinese:chinese) }
-            ToolActionBar {
+            DisclosureGroup(t("关于此方法", "About this method")) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(t("填写拍摄时间（UTC），用于修正星位。只填日期时按当天 00:00 计算。", "Enter a representative observation time for this master. A date alone means midnight UTC. It propagates J2016.0 positions to the observation epoch; dates are not inferred from filenames or today's date.")).font(.caption).foregroundStyle(.secondary)
+                }
+            }.font(.caption)
+            }
+            }
+        } footer: {
+            VStack(alignment: .leading, spacing: 8) {
+            if let error {
+                let summary = ProcessingFailureSummary.message(error, chinese: chinese)
+                StatusBanner(kind: .error, message: summary, chinese: chinese, details: summary == error ? nil : error)
+            }
+            HStack(spacing: 10) {
                 if operation != nil {
                     ProgressView().controlSize(.small)
                     if let progress {
@@ -71,13 +97,16 @@ struct GaiaCatalogDownloadView: View {
                     Button(t("取消任务", "Cancel task")) { operation?.cancel() }.keyboardShortcut(".", modifiers: .command).accessibilityIdentifier("gaia.cancel")
                 }
                 Spacer()
-                Button(t("查询并保存…", "Query & save…")) { download() }.disabled(operation != nil || field == nil || !query.valid).accessibilityIdentifier("gaia.download")
+                Button(t("查询并保存…", "Query & save…")) { download() }.disabled(operation != nil || field == nil || !query.valid).accessibilityIdentifier("gaia.download").toolPrimaryAction(when: !current)
+                    .help((t("读取有效 WCS 并填写有效时间和查询条件后可下载", "Read valid WCS and enter a valid observation time and query before downloading")) + ((!current && operation == nil) ? (chinese ? "（Return）" : " (Return)") : ""))
                 Button(t("使用此星表", "Use catalog")) {
                     guard let result, let field else { return }
                     perform { let checked = try await downloader.reopen(result.directory, source: source, field: field); use(checked.directory.appendingPathComponent("catalog.txt")); dismiss() }
-                }.toolPrimaryAction().disabled(operation != nil || !current).accessibilityIdentifier("gaia.use")
+                }.toolPrimaryAction(when: current).disabled(operation != nil || !current)
+                    .help((t("下载或重开与当前查询条件一致的星表", "Download or reopen a catalog matching current query settings")) + ((current && operation == nil) ? (chinese ? "（Return）" : " (Return)") : "")).accessibilityIdentifier("gaia.use")
             }
-        }.padding(18).frame(width: 760, height: 680)
+            }
+        }
             .interactiveDismissDisabled(operation != nil)
             .task { perform { field = try await GaiaSpectralField.read(source, service: service) } }
             .onDisappear { operation?.cancel() }

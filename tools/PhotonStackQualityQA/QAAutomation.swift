@@ -29,6 +29,11 @@ final class QAAutomation {
             }
             window.setFrame(NSRect(origin: window.frame.origin, size: configuration.size), display: true)
             try await Task.sleep(for: .milliseconds(400))
+            if let tool = configuration.sheet {
+                try await runSheetLifecycle(window: window, tool: tool, output: output, name: name)
+                await PhotonStackApplicationActivity.waitForPendingSettingsPersistence()
+                exit(0)
+            }
             switch scene {
             case "welcome", "imported", "sidebar-selection": break
             case "review":
@@ -93,7 +98,7 @@ final class QAAutomation {
         }
     }
 
-    private func failure(_ message: String) -> NSError { NSError(domain: "PhotonStackQA", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
+    func failure(_ message: String) -> NSError { NSError(domain: "PhotonStackQA", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
     private func waitForWindow() async throws -> NSWindow {
         for _ in 0..<100 {
             if let window = NSApp.windows.first(where: { $0.isVisible && $0.title.contains("QA") }) { return window }
@@ -102,7 +107,7 @@ final class QAAutomation {
         throw failure("QA window did not appear")
     }
 
-    private func attribute(_ node: NSObject, _ name: String, legacy: String) -> Any? {
+    func attribute(_ node: NSObject, _ name: String, legacy: String) -> Any? {
         let selector = NSSelectorFromString(name)
         if node.responds(to: selector) { return node.perform(selector)?.takeUnretainedValue() }
         let legacySelector = NSSelectorFromString("accessibilityAttributeValue:")
@@ -110,11 +115,11 @@ final class QAAutomation {
         return nil
     }
 
-    private func identifier(_ node: NSObject) -> String? {
+    func identifier(_ node: NSObject) -> String? {
         attribute(node, "accessibilityIdentifier", legacy: "AXIdentifier") as? String
     }
 
-    private func elements() -> [NSObject] {
+    func elements() -> [NSObject] {
         var result: [NSObject] = [], visited = Set<ObjectIdentifier>()
         func walk(_ object: Any, depth: Int) {
             guard depth < 40, let node = object as? NSObject,
@@ -139,7 +144,7 @@ final class QAAutomation {
         throw failure("Missing accessibility identifier: \(identifier)")
     }
 
-    private func waitForDriver(_ ready: URL) async throws {
+    func waitForDriver(_ ready: URL) async throws {
         for _ in 0..<600 {
             if FileManager.default.fileExists(atPath: ready.path) { return }
             try await Task.sleep(for: .milliseconds(100))
@@ -148,7 +153,7 @@ final class QAAutomation {
     }
 
     private func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
-    private func activateForCapture(_ window: NSWindow) async throws {
+    func activateForCapture(_ window: NSWindow) async throws {
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         for _ in 0..<20 {
@@ -160,7 +165,7 @@ final class QAAutomation {
         throw failure("QA capture surface did not become the active key window")
     }
 
-    private func settle(window: NSWindow, needsImage: Bool) async throws {
+    func settle(window: NSWindow, needsImage: Bool) async throws {
         for _ in 0..<150 {
             window.contentView?.layoutSubtreeIfNeeded()
             let images = window.contentView.map { views($0).compactMap { $0 as? NSImageView } } ?? []
@@ -173,11 +178,11 @@ final class QAAutomation {
         throw failure("Native canvas image did not finish decoding")
     }
 
-    private func rectangle(_ rect: NSRect) -> [String: Double] {
+    func rectangle(_ rect: NSRect) -> [String: Double] {
         ["x": rect.origin.x, "y": rect.origin.y, "width": rect.width, "height": rect.height]
     }
 
-    private func geometry(window: NSWindow, active: NSWindow, name: String) -> [String: Any] {
+    func geometry(window: NSWindow, active: NSWindow, name: String) -> [String: Any] {
         let canvases = window.contentView.map { views($0).compactMap { view -> [String: Any]? in
             guard let scroll = view as? NSScrollView, String(describing: type(of: view)).contains("NativePreviewScrollView") else { return nil }
             return ["kind": "native-image-viewport", "rectPt": rectangle(scroll.contentView.convert(scroll.contentView.bounds, to: nil)),
@@ -198,7 +203,7 @@ final class QAAutomation {
                 "pid": ProcessInfo.processInfo.processIdentifier]
     }
 
-    private func capture(_ window: NSWindow, to url: URL) throws {
+    func capture(_ window: NSWindow, to url: URL) throws {
         guard let view = window.contentView?.superview ?? window.contentView else { throw failure("No snapshot view") }
         view.layoutSubtreeIfNeeded()
         guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw failure("Cannot allocate window snapshot") }
@@ -207,7 +212,7 @@ final class QAAutomation {
         try data.write(to: url)
     }
 
-    private func nativeControlReport(window: NSWindow, active: NSWindow) -> String {
+    func nativeControlReport(window: NSWindow, active: NSWindow) -> String {
         var lines: [String] = []
         for item in window.toolbar?.items ?? [] {
             lines.append("Toolbar \(item.itemIdentifier.rawValue) label=\(item.label) view=\(String(describing: item.view))")
@@ -228,13 +233,13 @@ final class QAAutomation {
         return lines.joined(separator: "\n")
     }
 
-    private func accessibilityReport() -> String {
+    func accessibilityReport() -> String {
         elements().map { node in
             "\(identifier(node) ?? "-") | \(type(of: node)) | \(attribute(node, "accessibilityRole", legacy: "AXRole") ?? "-") | \(attribute(node, "accessibilityLabel", legacy: "AXDescription") ?? "")"
         }.joined(separator: "\n")
     }
 
-    private func writeJSON(_ object: [String: Any], to url: URL) throws {
+    func writeJSON(_ object: [String: Any], to url: URL) throws {
         try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]).write(to: url)
     }
 }

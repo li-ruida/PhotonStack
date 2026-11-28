@@ -15,14 +15,8 @@ struct MosaicSeamReportView: View {
     private func number(_ value: Double) -> String { String(format: "%.5g", value) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(text("重叠区亮度检查", "Overlap brightness review")).font(.headline)
-                Spacer()
-                Button(text("导出报告…", "Export report…")) { exporting = true }
-                    .accessibilityIdentifier("mosaic.seams.export")
-                Button(text("关闭", "Close")) { dismiss() }.keyboardShortcut(.cancelAction)
-            }
+        ToolSheetShell(id: "mosaic-seams", title: text("重叠区亮度检查", "Overlap brightness review"),
+                       chinese: chinese, onClose: { dismiss() }, header: { EmptyView() }) {
             ScrollView {
             VStack(alignment: .leading, spacing: 14) {
             Text(text("曝光匹配前后 · \(report.encoding) 输入单位 · 测量画布 \(report.width) × \(report.height)\(report.preview ? " · 预览采样" : " · 成片采样")",
@@ -96,17 +90,25 @@ struct MosaicSeamReportView: View {
                 Text(text("没有相交的天区；没有重叠区亮度数据。", "No intersecting panels; no overlap brightness data."))
             }
             Text(text("自动检查用于定位可疑接缝，仍需放大检查边缘和星云细丝。", "Automatic checks locate suspect seams; inspect edges and nebular filaments at full size.")).font(.caption).foregroundStyle(.secondary)
-            DisclosureGroup(text("检查方法与范围", "Method and coverage")) {
+            DisclosureGroup(text("关于此方法", "About this method")) {
             Text(text("面板差值采用 3×3 中值；融合检查另测实际成片的亮度、梯度和细结构。每对最多 48×48 点，覆盖须 ≥99%。暗且平缓仅是背景候选，可能仍含星云；检查不覆盖所有边缘，不能证明细丝保真。",
                       "Panel differences use 3×3 medians. Final checks sample actual blended intensity, gradients and fine structure, up to 48×48 points with ≥99% coverage. Dark, smooth candidates may contain nebulosity. Checks do not cover every edge or prove preservation."))
                 .font(.caption).foregroundStyle(.secondary)
             }
-            if let exportError { ProcessingErrorNotice(message:exportError,chinese:chinese) }
             }.frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
             }
+        } footer: {
+            VStack(alignment: .leading, spacing: 8) {
+                if let exportError { StatusBanner(kind: .error, message: exportError, chinese: chinese) }
+                HStack {
+                    Spacer()
+                    Button(text("导出报告…", "Export report…")) { exporting = true }
+                        .toolPrimaryAction().accessibilityIdentifier("mosaic.seams.export")
+                        .help(text("导出完整审计报告（Return）", "Export the complete audit report (Return)"))
+                }
+            }
         }
-        .padding(20).frame(width: 760, height: 680)
         .fileExporter(isPresented: $exporting, document: SeamJSONDocument(report: report), contentType: .json,
                       defaultFilename: "mosaic-overlap-report") { result in
             if case let .failure(error) = result { exportError = error.localizedDescription }

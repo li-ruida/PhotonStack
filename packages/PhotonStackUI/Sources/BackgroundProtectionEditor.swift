@@ -26,13 +26,11 @@ struct BackgroundProtectionEditor: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(chinese ? "背景保护区" : "Background protection").font(.title2)
-            Text(chinese ? "覆盖星云、星系及外围光晕，留出足够天空估计背景。这里显示上次成片；保存范围后，点击“从母片重新显影”生成新结果。"
-                 : "Cover the target and faint outskirts, leaving enough sky for background estimation. This is the previous result. Save regions, then reprocess the master.")
-                .font(.callout).foregroundStyle(.secondary)
-            HStack(alignment: .top, spacing: 16) {
-                canvas.frame(minWidth: 600, minHeight: 460)
+        ToolSheetShell(id: "background-protection", title: chinese ? "背景保护区" : "Background protection",
+                       chinese: chinese, onClose: { dismiss() }, header: { EmptyView() }) {
+            ToolSheetColumns {
+                canvas
+            } parameters: {
                 VStack(alignment: .leading, spacing: 10) {
                     Toggle(chinese ? "拖动绘制新椭圆" : "Drag to draw an ellipse", isOn: $drawing)
                         .toggleStyle(.button).accessibilityIdentifier("background-protection.draw")
@@ -55,17 +53,23 @@ struct BackgroundProtectionEditor: View {
                             ellipses.remove(at: i); selected = ellipses.isEmpty ? nil : min(i, ellipses.count - 1)
                         }.accessibilityIdentifier("background-protection.remove")
                     }
-                    Spacer()
-                }.frame(width: 250).disabled(image == nil || failure != nil)
+                    DisclosureGroup(chinese ? "关于此方法" : "About this method") {
+            Text(chinese ? "覆盖星云、星系及外围光晕，留出足够天空估计背景。这里显示上次成片；保存范围后，点击“从母片重新显影”生成新结果。"
+                 : "Cover the target and faint outskirts, leaving enough sky for background estimation. This is the previous result. Save regions, then reprocess the master.")
+                .font(.callout).foregroundStyle(.secondary)
+                    }
+                }.disabled(image == nil || failure != nil)
+                    .help(image == nil || failure != nil ? (chinese ? "请先读取有效成片" : "Load a valid result first") : "")
             }
-            if let failure { Text(failure).foregroundStyle(PhotonStackTheme.error).font(.caption) }
+        } footer: {
+            VStack(alignment: .leading, spacing: 8) {
+            if let failure { StatusBanner(kind: .error, message: failure, chinese: chinese) }
             if !ellipses.allSatisfy(\.valid) {
                 Text(chinese ? "坐标必须是有效数值，两个半轴必须大于 0。" : "Use finite coordinates and positive semiaxes.").foregroundStyle(PhotonStackTheme.error).font(.caption)
             }
             HStack {
                 Text(chinese ? "\(ellipses.count) 个保护区 · 原始参考坐标" : "\(ellipses.count) regions · reference coordinates").foregroundStyle(.secondary)
                 Spacer()
-                Button(chinese ? "取消" : "Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(chinese ? "保存保护区" : "Save regions") {
                     guard canApply else { return }
                     let text = BackgroundProtectionEllipse.parse(original) == ellipses ? original : BackgroundProtectionEllipse.recipe(ellipses)
@@ -73,8 +77,10 @@ struct BackgroundProtectionEditor: View {
                     dismiss()
                 }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                     .disabled(!canApply).accessibilityIdentifier("background-protection.save")
+                    .help(canApply ? (chinese ? "保存保护区（Return）" : "Save regions (Return)") : (chinese ? "需有效坐标、可读取的成片且分析未变化" : "Requires valid coordinates, a readable result and unchanged analysis"))
             }
-        }.padding(18).frame(width: 920, height: 640)
+            }
+        }
             .task { await load() }
     }
 

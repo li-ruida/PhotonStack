@@ -7,7 +7,8 @@ struct SkyAnnotationControl: View {
     @State private var presented = false
     var body: some View {
         Button(model.language == .simplifiedChinese ? "天体标注与星表…" : "Deep-sky annotations…") { presented = true }
-            .disabled(model.currentInputURL == nil || model.hasActiveProcessing).accessibilityIdentifier("sky-annotation.open")
+            .disabled(model.currentInputURL == nil || model.hasActiveProcessing)
+                .help(model.language == .simplifiedChinese ? "请先选择图像，并等待当前任务结束" : "Select an image and wait for the current task to finish").accessibilityIdentifier("sky-annotation.open")
             .sheet(isPresented: $presented) { if let source = model.currentInputURL { SkyAnnotationView(source: source, chinese: model.language == .simplifiedChinese) } }
     }
 }
@@ -20,17 +21,17 @@ struct SkyAnnotationView: View {
     @State private var operation: Task<Void, Never>?
     @State private var savedURL: URL?
     init(source: URL, chinese: Bool) { self.chinese = chinese; _session = StateObject(wrappedValue: SkyAnnotationSession(source: source)) }
+    private var locked: Bool { session.busy || operation != nil }
     private func text(_ zh: String, _ en: String) -> String { chinese ? zh : en }
     var body: some View {
-        VStack(spacing: 12) {
+        ToolSheetShell(id: "sky-annotation", title: text("天体标注", "Deep-sky annotations"), size: .review, chinese: chinese, onClose: { dismiss() }) {
             HStack {
-                Text(text("天体标注", "Deep-sky annotations")).font(.headline)
                 Spacer()
-                Button(text("选择带坐标母片…", "Choose solved master…")) { choose() }.disabled(session.busy || operation != nil)
-                Button(text("打开结果…", "Open result…")) { open() }.disabled(session.busy || operation != nil).accessibilityIdentifier("sky-annotation.reopen")
-                Button(text("关闭", "Close")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(text("选择带坐标母片…", "Choose solved master…")) { choose() }.disabled(session.busy || operation != nil).help(locked ? text("任务进行中，请等待或取消任务", "A task is running; wait or cancel it") : "")
+                Button(text("打开结果…", "Open result…")) { open() }.disabled(session.busy || operation != nil).help(locked ? text("任务进行中，请等待或取消任务", "A task is running; wait or cancel it") : "").accessibilityIdentifier("sky-annotation.reopen")
             }
-            HStack(alignment: .top, spacing: 14) {
+        } content: {
+            ToolSheetColumns {
                 VStack {
                     GeometryReader { geometry in
                         if let report = session.report, let image = session.image {
@@ -45,8 +46,9 @@ struct SkyAnnotationView: View {
                     }
                     HStack { Toggle(text("100% 查看", "View at 100%"), isOn: $actualSize).toggleStyle(.button); Spacer(); Text(session.source.lastPathComponent).font(.caption).lineLimit(1) }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } parameters: {
                 VStack(alignment: .leading, spacing: 10) {
-                    filters.disabled(session.busy || operation != nil)
+                    filters.disabled(session.busy || operation != nil).help(locked ? text("任务进行中，请等待或取消任务", "A task is running; wait or cancel it") : "")
                     if let r = session.report {
                         Text(text("显示 \(r.objects.count) / \(r.matched) 个目标", "Showing \(r.objects.count) of \(r.matched) objects")).font(.caption)
                         if r.showLabels && r.objects.filter(\.labelVisible).count < r.objects.count {
@@ -54,25 +56,35 @@ struct SkyAnnotationView: View {
                         }
                         List(r.objects, selection: $selected) { object in
                             VStack(alignment: .leading) { Text(object.label); if !object.commonNames.isEmpty { Text(object.commonNames).font(.caption).foregroundStyle(.secondary).lineLimit(1) } }.tag(object.id)
-                        }.listStyle(.bordered).accessibilityIdentifier("sky-annotation.objects")
+                        }.listStyle(.bordered).frame(height: 220).accessibilityIdentifier("sky-annotation.objects")
                         if let object = r.objects.first(where: { $0.id == selected }) { detail(object) }
                         Text(r.linearDisplayPreview ? text("线性母片使用显示拉伸预览；未改原像素。", "Linear master shown with a display stretch; source pixels are unchanged.") : text("保留母片已有的显示色彩。", "Preserves the master's display colors.")).font(.caption2).foregroundStyle(.secondary)
                     }
+                    DisclosureGroup(text("关于此方法", "About this method")) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(text("OpenNGC · 离线星表 · CC BY-SA 4.0", "OpenNGC · offline catalog · CC BY-SA 4.0"))
+                            Text(text("轮廓与尺寸仅作定位示意，不代表从照片测得的星云边界。", "Catalog outlines and sizes are approximate, not boundaries measured in this image."))
+                        }.font(.caption).foregroundStyle(.secondary)
+                    }.font(.caption)
                     if !session.isCurrent, session.report != nil { Text(text("筛选或显示设置已变更，请更新标注后导出。", "Settings changed; update annotations before export.")).font(.caption).foregroundStyle(PhotonStackTheme.warning) }
-                    if let error = session.error { ProcessingErrorNotice(message:error,chinese:chinese) }
-                }.frame(width: 320)
-            }
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(text("OpenNGC · 离线星表 · CC BY-SA 4.0", "OpenNGC · offline catalog · CC BY-SA 4.0")).font(.caption)
-                    Text(text("轮廓与尺寸仅作定位示意，不代表从照片测得的星云边界。", "Catalog outlines and sizes are approximate, not boundaries measured in this image.")).font(.caption2).foregroundStyle(.secondary)
                 }
+            }
+        } footer: {
+            VStack(alignment: .leading, spacing: 8) {
+                if let error = session.error { StatusBanner(kind: .error, message: error, chinese: chinese) }
+                HStack(spacing: 10) {
                 Spacer()
                 if session.busy { ProgressView().controlSize(.small); Button(text("取消", "Cancel")) { session.cancel(); operation?.cancel() } }
                 if let savedURL { Button(text("查看导出", "Show export")) { NSWorkspace.shared.activateFileViewerSelecting([savedURL]) } }
-                Button(text("导出标注…", "Export annotations…")) { save() }.disabled(session.busy || !session.isCurrent || operation != nil).buttonStyle(.borderedProminent).accessibilityIdentifier("sky-annotation.save")
+                Button(text("生成 / 更新标注", "Generate / update annotations")) { session.begin() }
+                    .disabled(locked || !session.settings.valid).toolPrimaryAction(when: !session.isCurrent)
+                    .help((text("检查筛选参数，任务结束后更新标注", "Check filter settings and wait for the current task before updating")) + ((!session.isCurrent && !locked) ? (chinese ? "（Return）" : " (Return)") : ""))
+                    .accessibilityIdentifier("sky-annotation.run")
+                Button(text("导出标注…", "Export annotations…")) { save() }.disabled(session.busy || !session.isCurrent || operation != nil).toolPrimaryAction(when: session.isCurrent).accessibilityIdentifier("sky-annotation.save")
+                    .help((text("先生成与当前设置一致的标注", "Generate annotations matching current settings before export")) + ((session.isCurrent && !locked) ? (chinese ? "（Return）" : " (Return)") : ""))
+                }
             }
-        }.padding(18).frame(width: 1100, height: 750)
+        }
         .onDisappear { let pending = operation; pending?.cancel(); Task { await pending?.value; session.close() } }
         .onChange(of: session.report?.sourceSHA) { _, _ in selected = nil }
     }
@@ -86,7 +98,6 @@ struct SkyAnnotationView: View {
             Toggle(text("包含无星等记录的目标", "Include unknown magnitudes"), isOn: $session.settings.includeUnknownMagnitude).font(.caption)
             Stepper(text("最多 \(session.settings.maxObjects) 个", "Up to \(session.settings.maxObjects) objects"), value: $session.settings.maxObjects, in: 1...1000, step: 25).font(.caption)
             HStack { Toggle(text("轮廓", "Outlines"), isOn: $session.settings.showOutlines); Toggle(text("名称", "Labels"), isOn: $session.settings.showLabels) }.font(.caption)
-            Button(text("生成 / 更新标注", "Generate / update annotations")) { session.begin() }.disabled(!session.settings.valid).accessibilityIdentifier("sky-annotation.run")
         }
     }
     private func detail(_ o: SkyAnnotationReport.Object) -> some View {

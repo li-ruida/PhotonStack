@@ -188,7 +188,9 @@ final class CanvasKeyboardView: NSView {
               let controller, controller.acceptsCommands,
               event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return event }
         switch event.keyCode {
-        case 49: // Space — temporarily inspect native pixels at the pointer.
+        case 49: // A focused button owns its Space press/release.
+            if window?.firstResponder is NSButton { return event }
+            // Otherwise temporarily inspect native pixels at the pointer.
             if !event.isARepeat { heldKeys.insert(49); controller.beginPeek() }
             return nil
         case 42: // Backslash — display comparison only, never change input.

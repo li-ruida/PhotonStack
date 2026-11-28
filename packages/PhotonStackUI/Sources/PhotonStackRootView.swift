@@ -112,6 +112,12 @@ public struct PhotonStackRootView: View {
     @State private var finishingRequested = false
     @State private var sidebarVisibility: NavigationSplitViewVisibility = .all
     @SceneStorage("workspace.inspector.visible") private var inspectorPresented = true
+    @SceneStorage("workspace.inspector.width") private var storedInspectorWidth = 340.0
+    @State private var consoleRequest: UUID?
+    @State private var comparingFromInspector = false
+    @State private var comparisonAvailable = false
+    @State private var isExportSettingsPresented = false
+    @State private var pendingExportFormat: WorkspaceExportFormat?
     @State private var focusMode = false
     @State private var sidebarBeforeFocus: NavigationSplitViewVisibility = .all
     @State private var inspectorBeforeFocus = true
@@ -165,17 +171,25 @@ public struct PhotonStackRootView: View {
                         onOpenRecentProject: { model.openRecentProject($0) })
                 } else {
                     HStack(spacing: 0) {
-                        PhotonStackPreview(model: model)
-                        if inspectorPresented && !focusMode {
-                            Divider()
-                            VStack(spacing: 0) {
-                                InspectorPanel(model: model, page: $inspectorPage,
-                                    isFinishing: finishingRequested || (!model.usesMosaicWorkflow && model.journeyResultIsCurrent))
-                                Divider()
-                                WorkspaceHistoryActions(model: model)
-                            }
-                            .frame(width: 320)
-                        }
+                        PhotonStackPreview(model: model, externallyComparing: comparingFromInspector,
+                                           onComparisonAvailabilityChanged: { comparisonAvailable = $0 })
+                        WorkspaceInspectorDivider(width: $storedInspectorWidth, chinese: model.language == .simplifiedChinese)
+                            .frame(width: inspectorVisible ? 6 : 0)
+                            .clipped().opacity(inspectorVisible ? 1 : 0)
+                            .allowsHitTesting(inspectorVisible).accessibilityHidden(!inspectorVisible)
+                            .zIndex(1)
+                        // Stable identity preserves console drafts and detached-window
+                        // ownership while focus mode temporarily hides this panel.
+                        InspectorPanel(model: model, page: $inspectorPage,
+                            isFinishing: finishingRequested || (!model.usesMosaicWorkflow && model.journeyResultIsCurrent),
+                            consoleRequest: consoleRequest, comparisonAvailable: comparisonAvailable,
+                            onComparisonHoldChanged: { comparingFromInspector = $0 })
+                            .frame(width: inspectorWidth)
+                            .frame(width: inspectorVisible ? inspectorWidth : 0, alignment: .trailing)
+                            .contentShape(Rectangle())
+                            .clipped().opacity(inspectorVisible ? 1 : 0)
+                            .disabled(!inspectorVisible).allowsHitTesting(inspectorVisible)
+                            .accessibilityHidden(!inspectorVisible)
                     }
                 }
             }
@@ -220,6 +234,7 @@ public struct PhotonStackRootView: View {
                 onImportFolder: startImportFolder,
                 onOpenProject: openProject,
                 onSaveProject: saveProject,
+                onExport: { navigateJourney(.export) },
                 onOpenWorkflows: { isWorkflowLibraryPresented = true },
                 onOpenCalibrationLibrary: { isCalibrationLibraryPresented = true },
                 onSelectWorkflow: selectWorkflow,
@@ -247,6 +262,9 @@ public struct PhotonStackRootView: View {
                 exportToast = WorkspaceExportToast(id: job.id, url: output)
             }
         }
+        .onChange(of: inspectorVisible) { _, visible in
+            if !visible { comparingFromInspector = false }
+        }
         #if os(macOS)
         .focusedSceneValue(\.workspaceLayoutActions, layoutActions)
         .background(WorkspaceLayoutKeyboardBridge(controller: layoutKeyboard, actions: layoutActions))
@@ -259,13 +277,33 @@ public struct PhotonStackRootView: View {
         model.chooseMosaicWorkflow(mosaic)
     }
 
+    private var inspectorVisible: Bool { inspectorPresented && !focusMode }
+    private var inspectorWidth: Double { storedInspectorWidth.isFinite ? min(420, max(300, storedInspectorWidth)) : 340 }
+
+    private func showConsole() {
+        exitFocusMode()
+        inspectorPresented = true
+        inspectorPage = .history
+        consoleRequest = UUID()
+    }
+
     private func toggleFocusMode() {
         guard !model.project.assets.isEmpty else { return }
         if focusMode { exitFocusMode(); return }
+        releaseInspectorFocus()
         sidebarBeforeFocus = sidebarVisibility
         inspectorBeforeFocus = inspectorPresented
         focusMode = true
         sidebarVisibility = .detailOnly
+    }
+
+    private func releaseInspectorFocus() {
+        #if os(macOS)
+        // Do this before SwiftUI propagates disabled to a focused native
+        // button. AppKit otherwise searches SwiftUI's key loop mid-update.
+        layoutKeyboard.view?.window?.makeFirstResponder(nil)
+        #endif
+        comparingFromInspector = false
     }
 
     private func exitFocusMode() {
@@ -292,10 +330,12 @@ public struct PhotonStackRootView: View {
                 guard layoutKeyboard.acceptsCommands else { return }
                 let showInspector = !inspectorPresented || focusMode
                 exitFocusMode()
+                if !showInspector { releaseInspectorFocus() }
                 inspectorPresented = showInspector
             },
             toggleFocus: { if layoutKeyboard.acceptsCommands { toggleFocusMode() } },
-            exitFocus: exitFocusMode)
+            exitFocus: exitFocusMode,
+            showConsole: showConsole)
     }
     #endif
 
@@ -314,6 +354,12 @@ public struct PhotonStackRootView: View {
             DeepSkyRecipeSheet(model: model, presented: $isDeepSkyPresented, reviewFilter: $deepSkyReviewFilter, onImport: {
                 startImportFolder()
             })
+        }
+        .sheet(isPresented: $isExportSettingsPresented, onDismiss: chooseExportDestination) {
+            WorkspaceExportSheet(model: model) { format in
+                pendingExportFormat = format
+                isExportSettingsPresented = false
+            }
         }
         .sheet(isPresented: $isWorkflowLibraryPresented) {
             WorkflowLibrarySheet(model: model, batch: workflowBatch, presented: $isWorkflowLibraryPresented,
@@ -498,6 +544,9 @@ public struct PhotonStackRootView: View {
             isWorkflowLibraryPresented = false
             pendingProductManifestExport = false
             pendingLayerStackPreview = false
+            pendingExportFormat = nil
+            isExportSettingsPresented = false
+            comparingFromInspector = false
         }
     }
 
@@ -600,18 +649,29 @@ public struct PhotonStackRootView: View {
             }
             finishingRequested = true
             inspectorPage = .processing
+            exitFocusMode()
+            inspectorPresented = true
         case .export:
-            #if os(macOS)
-            if model.canExportCurrentImage,
-               let output = NativeFilePanels.exportImageURL(message: model.localized(.exportImageMessage)) {
-                if model.usesMosaicWorkflow {
-                    finishingRequested = true
-                    inspectorPage = .processing
-                }
-                model.startExportCurrentImage(to: output)
+            if model.canExportCurrentImage {
+                pendingExportFormat = nil
+                isExportSettingsPresented = true
             }
-            #endif
         }
+    }
+
+    private func chooseExportDestination() {
+        guard let format = pendingExportFormat else { return }
+        pendingExportFormat = nil
+        #if os(macOS)
+        guard model.canExportCurrentImage,
+              let output = NativeFilePanels.exportImageURL(message: model.localized(.exportImageMessage), format: format)
+        else { return }
+        if model.usesMosaicWorkflow {
+            finishingRequested = true
+            inspectorPage = .processing
+        }
+        model.startExportCurrentImage(to: output)
+        #endif
     }
 
     private func presentNewProjectSheet() {

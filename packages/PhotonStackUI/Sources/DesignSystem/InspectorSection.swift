@@ -102,15 +102,21 @@ struct CollapsibleInspectorContent<Content: View>: View {
     private var groupAnimation: Animation? { reduceMotion ? nil : .easeOut(duration: 0.15) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            content()
-        }
-        .padding(.top, 12)
-        .fixedSize(horizontal: false, vertical: true)
-        .background {
-            GeometryReader { proxy in
-                Color.clear
-                    .preference(key: InspectorContentHeightKey.self, value: proxy.size.height)
+        // The content remains mounted when collapsed, but its intrinsic width
+        // must not widen the entire inspector. Measure height using the actual
+        // column width while the GeometryReader owns horizontal sizing.
+        GeometryReader { column in
+            VStack(alignment: .leading, spacing: 16) {
+                content()
+            }
+            .padding(.top, 12)
+            .frame(width: column.size.width, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .preference(key: InspectorContentHeightKey.self, value: proxy.size.height)
+                }
             }
         }
         .onPreferenceChange(InspectorContentHeightKey.self) { height in

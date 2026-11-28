@@ -58,6 +58,7 @@ func activate() throws {
     guard let app = NSRunningApplication(processIdentifier: pid), app.bundleIdentifier == "dev.photonstack.qualityqa" else {
         throw DriverFailure(description: "Refusing input to an unverified QA process")
     }
+    if app.isActive && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { return }
     _ = app.activate(options: [])
     try wait("isolated QA to become active", timeout: 5) { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid }
 }
@@ -73,19 +74,22 @@ func click(_ node: AXUIElement) throws {
     }
     Thread.sleep(forTimeInterval: 0.15)
 }
-func event(_ code: CGKeyCode, down: Bool, flags: CGEventFlags = []) {
+func event(_ code: CGKeyCode, down: Bool, flags: CGEventFlags = []) throws {
+    // Key-up must still reach the original process after intentional focus loss.
+    if down { try activate() }
     let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
     event?.flags = flags
     event?.postToPid(pid)
     if down { heldKeys.insert(code) } else { heldKeys.remove(code) }
 }
-func key(_ code: CGKeyCode, flags: CGEventFlags = []) {
-    event(code, down: true, flags: flags)
+func key(_ code: CGKeyCode, flags: CGEventFlags = []) throws {
+    try event(code, down: true, flags: flags)
     Thread.sleep(forTimeInterval: 0.035)
-    event(code, down: false, flags: flags)
+    try event(code, down: false, flags: flags)
     Thread.sleep(forTimeInterval: 0.18)
 }
-func type(_ string: String) {
+func type(_ string: String) throws {
+    try activate()
     let utf16 = Array(string.utf16)
     for down in [true, false] {
         let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
@@ -98,6 +102,7 @@ func type(_ string: String) {
     Thread.sleep(forTimeInterval: 0.12)
 }
 func press(_ identifier: String) throws {
+    try activate()
     try wait("enabled \(identifier)") {
         guard let node = find(identifier), attribute(node, kAXEnabledAttribute) as? Bool == true else { return false }
         return AXUIElementPerformAction(node, kAXPressAction as CFString) == .success
@@ -153,7 +158,8 @@ func focusCanvas() throws {
     fputs("Focus canvas using \(method), center=(\(rect.midX), \(rect.midY))\n", stderr)
     try click(canvas)
 }
-func mouse(_ kind: CGEventType, at point: CGPoint, clickCount: Int64 = 1) {
+func mouse(_ kind: CGEventType, at point: CGPoint, clickCount: Int64 = 1) throws {
+    if kind != .leftMouseUp && kind != .rightMouseUp && kind != .otherMouseUp { try activate() }
     let event = CGEvent(mouseEventSource: nil, mouseType: kind, mouseCursorPosition: point, mouseButton: .left)
     event?.flags = []
     event?.setIntegerValueField(.mouseEventClickState, value: clickCount)
@@ -163,11 +169,11 @@ func doubleClickCanvas() throws {
     let (_, rect, method) = try canvasTarget()
     try activate()
     let point = CGPoint(x: rect.midX, y: rect.midY)
-    mouse(.mouseMoved, at: point)
+    try mouse(.mouseMoved, at: point)
     for count in Int64(1)...2 {
-        mouse(.leftMouseDown, at: point, clickCount: count)
+        try mouse(.leftMouseDown, at: point, clickCount: count)
         Thread.sleep(forTimeInterval: 0.035)
-        mouse(.leftMouseUp, at: point, clickCount: count)
+        try mouse(.leftMouseUp, at: point, clickCount: count)
         Thread.sleep(forTimeInterval: 0.06)
     }
     gestureEvidence.append(["gesture": "double-click", "target": method,
@@ -193,25 +199,25 @@ func dragCanvas(from report: Snapshot) throws {
     let start = CGPoint(x: rect.midX, y: rect.midY)
     let end = CGPoint(x: start.x + (right >= left ? -72 : 72), y: start.y + (top >= bottom ? 48 : -48))
     try activate()
-    mouse(.mouseMoved, at: start)
+    try mouse(.mouseMoved, at: start)
     Thread.sleep(forTimeInterval: 0.05)
-    mouse(.leftMouseDown, at: start)
+    try mouse(.leftMouseDown, at: start)
     Thread.sleep(forTimeInterval: 0.05)
     for step in 1...12 {
         let progress = Double(step) / 12
-        mouse(.leftMouseDragged, at: CGPoint(x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress))
+        try mouse(.leftMouseDragged, at: CGPoint(x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress))
         Thread.sleep(forTimeInterval: 0.02)
     }
-    mouse(.leftMouseUp, at: end)
+    try mouse(.leftMouseUp, at: end)
     gestureEvidence.append(["gesture": "pan", "target": method, "method": "CGEvent left-down, 12 left-dragged events, left-up",
                             "fromScreenPt": ["x": start.x, "y": start.y], "toScreenPt": ["x": end.x, "y": end.y]])
     Thread.sleep(forTimeInterval: 0.2)
 }
 func replaceExposure(_ value: String) throws {
     _ = try focusField()
-    key(0, flags: .maskCommand) // Select all in the numeric field, not the document.
-    type(value)
-    key(36) // Return commits the existing UI binding.
+    try key(0, flags: .maskCommand) // Select all in the numeric field, not the document.
+    try type(value)
+    try key(36) // Return commits the existing UI binding.
     try focusCanvas()
     Thread.sleep(forTimeInterval: 1)
 }
@@ -267,23 +273,23 @@ func perform() throws {
         throw DriverFailure(description: "Initial snapshot lacks required fields, native canvas, or main-window focus")
     }
 
-    key(29, flags: .maskCommand)
+    try key(29, flags: .maskCommand)
     let fit = try snapshot("command-fit")
-    key(18, flags: .maskCommand)
+    try key(18, flags: .maskCommand)
     let native = try snapshot("command-native")
     check("command-1", near(pixelZoom(native), 1), evidence: ["command-native"], "1:1 equals scroll magnification × backing scale = 1")
-    key(24, flags: [.maskCommand, .maskShift])
+    try key(24, flags: [.maskCommand, .maskShift])
     let plus = try snapshot("command-plus")
     check("command-plus", pixelZoom(plus) > pixelZoom(native) + 0.01, evidence: ["command-native", "command-plus"], "Cmd+ increases pixel magnification")
-    key(27, flags: .maskCommand)
+    try key(27, flags: .maskCommand)
     let minus = try snapshot("command-minus")
     check("command-minus", pixelZoom(minus) < pixelZoom(plus) - 0.01, evidence: ["command-plus", "command-minus"], "Cmd− decreases pixel magnification")
-    key(29, flags: .maskCommand)
+    try key(29, flags: .maskCommand)
     let refit = try snapshot("command-refit")
     check("command-0", near(pixelZoom(fit), pixelZoom(refit)), evidence: ["command-fit", "command-refit"], "Cmd0 restores fitted magnification after explicit zoom")
-    key(6)
+    try key(6)
     let zNative = try snapshot("z-native")
-    key(6)
+    try key(6)
     let zFit = try snapshot("z-fit")
     check("z-toggle", near(pixelZoom(zNative), 1) && near(pixelZoom(zFit), pixelZoom(fit)), evidence: ["z-native", "z-fit"], "Z alternates fitted and actual-pixel size")
 
@@ -294,8 +300,8 @@ func perform() throws {
     check("double-click-zoom", near(pixelZoom(doubleNative), 1) && near(pixelZoom(doubleFit), pixelZoom(zFit)) &&
           inputUnchanged(zFit, doubleNative) && inputUnchanged(zFit, doubleFit),
           evidence: ["z-fit", "double-click-native", "double-click-fit"], "Real double clicks alternate fit / 1:1 without changing the source")
-    key(18, flags: .maskCommand)
-    for _ in 0..<6 { key(24, flags: [.maskCommand, .maskShift]) }
+    try key(18, flags: .maskCommand)
+    for _ in 0..<6 { try key(24, flags: [.maskCommand, .maskShift]) }
     let panBefore = try snapshot("pan-before")
     try dragCanvas(from: panBefore)
     let panAfter = try snapshot("pan-after")
@@ -304,17 +310,17 @@ func perform() throws {
     check("native-canvas-pan", abs(number(clipBefore, "x") - number(clipAfter, "x")) > 0.5 &&
           abs(number(clipBefore, "y") - number(clipAfter, "y")) > 0.5 && unchanged(panBefore, panAfter),
           evidence: ["pan-before", "pan-after"], "Real canvas drag changes both clip-origin coordinates at high zoom while retaining zoom and source")
-    key(29, flags: .maskCommand)
+    try key(29, flags: .maskCommand)
     let panRefit = try snapshot("pan-refit")
     check("pan-command-0-restores-fit", near(pixelZoom(panRefit), pixelZoom(fit)) && inputUnchanged(fit, panRefit),
           evidence: ["command-fit", "pan-refit"], "Cmd0 restores fitted magnification after panning")
 
     // Explicit non-1:1 zoom makes restoration observable even if fit happens to be 1:1.
-    key(18, flags: .maskCommand); key(27, flags: .maskCommand)
+    try key(18, flags: .maskCommand); try key(27, flags: .maskCommand)
     let peekBefore = try snapshot("space-before")
-    event(49, down: true)
+    try event(49, down: true)
     let peekHeld = try snapshot("space-held")
-    event(49, down: false)
+    try event(49, down: false)
     let peekAfter = try snapshot("space-released")
     check("hold-space", near(pixelZoom(peekHeld), 1) && near(pixelZoom(peekAfter), pixelZoom(peekBefore)) &&
           inputUnchanged(peekBefore, peekHeld) && inputUnchanged(peekBefore, peekAfter),
@@ -331,45 +337,45 @@ func perform() throws {
     exposureChanged = true
     try replaceExposure("0.25")
     let compareBefore = try snapshot("compare-before")
-    event(42, down: true)
+    try event(42, down: true)
     let compareHeld = try snapshot("compare-held")
-    event(42, down: false)
+    try event(42, down: false)
     let compareAfter = try snapshot("compare-released")
     check("hold-backslash", !flag(compareBefore, "showingOriginal") && flag(compareHeld, "showingOriginal") && !flag(compareAfter, "showingOriginal") &&
           inputUnchanged(compareBefore, compareHeld) && inputUnchanged(compareBefore, compareAfter),
           evidence: ["compare-before", "compare-held", "compare-released"], "Backslash holds before display, restores after, never changes current input or preview URL")
 
-    key(48)
+    try key(48)
     let focused = try snapshot("focus-entered")
     check("tab-focus", flag(focused, "focusMode") && !flag(focused, "sidebarVisible") && !flag(focused, "inspectorVisible"),
           evidence: ["compare-released", "focus-entered"], "Tab hides both side panels and enters focus mode")
-    key(53)
+    try key(53)
     let restored = try snapshot("focus-restored")
     check("escape-focus", !flag(restored, "focusMode") && layoutUnchanged(compareAfter, restored),
           evidence: ["compare-released", "focus-restored"], "Escape restores the prior sidebar and inspector visibility")
-    key(1, flags: [.maskControl, .maskCommand])
+    try key(1, flags: [.maskControl, .maskCommand])
     let sidebar = try snapshot("sidebar-toggled")
-    key(1, flags: [.maskControl, .maskCommand])
+    try key(1, flags: [.maskControl, .maskCommand])
     let sidebarRestored = try snapshot("sidebar-restored")
     check("control-command-s", flag(sidebar, "sidebarVisible") != flag(restored, "sidebarVisible") && layoutUnchanged(restored, sidebarRestored),
           evidence: ["focus-restored", "sidebar-toggled", "sidebar-restored"], "Ctrl Cmd S toggles sidebar and toggles back")
-    key(34, flags: [.maskAlternate, .maskCommand])
+    try key(34, flags: [.maskAlternate, .maskCommand])
     let inspector = try snapshot("inspector-toggled")
-    key(34, flags: [.maskAlternate, .maskCommand])
+    try key(34, flags: [.maskAlternate, .maskCommand])
     let inspectorRestored = try snapshot("inspector-restored")
     check("option-command-i", flag(inspector, "inspectorVisible") != flag(sidebarRestored, "inspectorVisible") && layoutUnchanged(sidebarRestored, inspectorRestored),
           evidence: ["sidebar-restored", "inspector-toggled", "inspector-restored"], "Option Cmd I toggles inspector and toggles back")
 
-    key(48)
+    try key(48)
     let sidebarFocus = try snapshot("focus-sidebar-before")
-    key(1, flags: [.maskControl, .maskCommand])
+    try key(1, flags: [.maskControl, .maskCommand])
     let sidebarFocusExit = try snapshot("focus-sidebar-exited")
     check("focus-control-command-s", flag(sidebarFocus, "focusMode") && !flag(sidebarFocus, "sidebarVisible") &&
           !flag(sidebarFocusExit, "focusMode") && flag(sidebarFocusExit, "sidebarVisible") && layoutUnchanged(inspectorRestored, sidebarFocusExit),
           evidence: ["inspector-restored", "focus-sidebar-before", "focus-sidebar-exited"], "Ctrl Cmd S inside focus mode exits focus and shows the sidebar")
-    key(48)
+    try key(48)
     let inspectorFocus = try snapshot("focus-inspector-before")
-    key(34, flags: [.maskAlternate, .maskCommand])
+    try key(34, flags: [.maskAlternate, .maskCommand])
     let inspectorFocusExit = try snapshot("focus-inspector-exited")
     check("focus-option-command-i", flag(inspectorFocus, "focusMode") && !flag(inspectorFocus, "inspectorVisible") &&
           !flag(inspectorFocusExit, "focusMode") && flag(inspectorFocusExit, "inspectorVisible") && layoutUnchanged(inspectorRestored, inspectorFocusExit),
@@ -378,9 +384,9 @@ func perform() throws {
     for (name, code) in [("z", CGKeyCode(6)), ("space", 49), ("backslash", 42), ("tab", 48)] {
         _ = try focusField()
         let before = try snapshot("field-\(name)-before")
-        event(code, down: true)
+        try event(code, down: true)
         let during = try snapshot("field-\(name)-during")
-        event(code, down: false)
+        try event(code, down: false)
         check("field-\(name)-isolation", flag(before, "fieldEditing") && unchanged(before, during),
               evidence: ["field-\(name)-before", "field-\(name)-during"], "\(name) while editing numeric text does not invoke canvas or layout shortcuts")
         // Discard invalid text and preserve the valid draft for the next case.
@@ -388,7 +394,7 @@ func perform() throws {
     }
 
     try focusCanvas()
-    key(18, flags: .maskCommand); key(27, flags: .maskCommand)
+    try key(18, flags: .maskCommand); try key(27, flags: .maskCommand)
     try press("finish.tab.advanced")
     try press("ghs.open")
     try wait("real GHS sheet to finish its initial task", timeout: 30) {
@@ -402,13 +408,13 @@ func perform() throws {
         ("sidebar", 1, [.maskControl, .maskCommand]), ("inspector", 34, [.maskAlternate, .maskCommand])
     ]
     for (name, code, flags) in sheetKeys {
-        event(code, down: true, flags: flags)
+        try event(code, down: true, flags: flags)
         let during = try snapshot("sheet-\(name)")
-        event(code, down: false, flags: flags)
+        try event(code, down: false, flags: flags)
         check("sheet-\(name)-isolation", flag(during, "attachedSheet") && unchanged(sheet, during),
               evidence: ["sheet-open", "sheet-\(name)"], "\(name) with an attached tool sheet does not alter parent canvas, source, or panel visibility")
     }
-    key(53)
+    try key(53)
     try wait("GHS Escape dismissal") { !descendants(application).contains { attribute($0, kAXRoleAttribute) as? String == kAXSheetRole } }
     let dismissed = try snapshot("sheet-dismissed")
     check("sheet-escape", !flag(dismissed, "attachedSheet") && unchanged(sheet, dismissed), evidence: ["sheet-open", "sheet-dismissed"], "Escape dismisses tool while retaining parent state")
@@ -427,11 +433,11 @@ catch {
     checks.append(["name": "driver", "status": "fail", "expectation": String(describing: error)])
     fputs("FAIL driver: \(error)\n", stderr)
 }
-for code in Array(heldKeys) { event(code, down: false) }
+for code in Array(heldKeys) { try? event(code, down: false) }
 if exposureChanged, let originalExposure {
     // Best effort restoration is still restricted to the verified QA process.
     if NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "dev.photonstack.qualityqa" {
-        key(53)
+        try? key(53)
         try? press("finish.tab.basic")
         try? replaceExposure(originalExposure)
     }

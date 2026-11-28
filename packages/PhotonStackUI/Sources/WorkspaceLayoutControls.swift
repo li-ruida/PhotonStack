@@ -9,37 +9,6 @@ struct WorkspaceExportToast: Identifiable {
     let url: URL
 }
 
-/// This fixed footer replaces the old canvas action bar. Phase 3b adds the
-/// finishing actions here, keeping the toolbar's phase action as the primary.
-struct WorkspaceHistoryActions: View {
-    @ObservedObject var model: PhotonStackWorkspaceModel
-    private var chinese: Bool { model.language == .simplifiedChinese }
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Spacer(minLength: 0)
-            Button { model.stepBackPreview() } label: {
-                Label(model.localized(.backAction), systemImage: "arrow.uturn.backward")
-            }
-            .disabled(!model.canStepBack || model.isProcessing)
-            .help(model.isProcessing ? (chinese ? "任务进行中" : "Processing in progress")
-                  : !model.canStepBack ? (chinese ? "没有可撤销的调整" : "No adjustment to undo") : model.localized(.backAction))
-            .accessibilityIdentifier("workspace.undo")
-            Button { model.resetPreviewToOriginal() } label: {
-                Label(model.localized(.resetAction), systemImage: "arrow.counterclockwise")
-            }
-            .disabled(!model.canResetPreviewToOriginal || model.isProcessing)
-            .help(model.isProcessing ? (chinese ? "任务进行中" : "Processing in progress")
-                  : !model.canResetPreviewToOriginal ? (chinese ? "当前已是原始预览" : "Already showing the original preview") : model.localized(.resetAction))
-            .accessibilityIdentifier("workspace.reset")
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-        .padding(12)
-        .background(PhotonStackTheme.chrome)
-    }
-}
-
 #if os(macOS)
 struct WorkspaceLayoutActions {
     var canPerform: () -> Bool
@@ -50,6 +19,7 @@ struct WorkspaceLayoutActions {
     var toggleInspector: () -> Void
     var toggleFocus: () -> Void
     var exitFocus: () -> Void
+    var showConsole: () -> Void
     var isEnabled: Bool { canPerform() }
 }
 
@@ -85,6 +55,9 @@ public struct PhotonStackWorkspaceCommands: Commands {
             Button(text(layout?.focusMode == true ? "退出专注模式（Esc）" : "专注模式（Tab）",
                         layout?.focusMode == true ? "Exit Focus Mode (Esc)" : "Focus Mode (Tab)")) { layout?.toggleFocus() }
                 .disabled(layout?.isEnabled != true)
+            Button(text("显示日志控制台", "Show Log Console")) { layout?.showConsole() }
+                .keyboardShortcut("l", modifiers: [.option, .command])
+                .disabled(layout?.isEnabled != true)
             Divider()
             Button(text("适应窗口", "Fit to Window")) { canvas?.fit() }
                 .keyboardShortcut("0", modifiers: [.command])
@@ -111,9 +84,7 @@ final class WorkspaceLayoutKeyboardController: ObservableObject {
     weak var view: NSView?
     var acceptsCommands: Bool {
         guard let window = view?.window, window === NSApp.keyWindow,
-              window.attachedSheet == nil,
-              !(window.firstResponder is NSTextView),
-              !(window.firstResponder is NSTextField) else { return false }
+              window.attachedSheet == nil else { return false }
         return true
     }
 }
@@ -140,6 +111,8 @@ final class WorkspaceLayoutKeyboardView: NSView {
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, event.window === self.window,
                   let actions = self.actions, actions.isEnabled,
+                  !(self.window?.firstResponder is NSTextView),
+                  !(self.window?.firstResponder is NSTextField),
                   event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else { return event }
             if event.keyCode == 48 {
                 if !event.isARepeat { actions.toggleFocus() }

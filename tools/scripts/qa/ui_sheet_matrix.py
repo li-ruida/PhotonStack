@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise all 28 real ToolSheetShell views in the isolated DEBUG QA bundle.
+"""Exercise all registered real ToolSheetShell views in the isolated DEBUG QA bundle.
 
 Each case records initial, minimum, resized and reopened captures. Input comes
 from a separate AX/real mouse-event process; the app verifies native sheet geometry and Escape.
@@ -22,7 +22,7 @@ SHEETS = [
     "background-protection", "ghs", "background", "plate-solve", "spcc", "sky-annotation", "photometry",
     "spcc-library", "spcc-narrowband", "gaia-catalog", "ser-import", "xisf-exchange", "calibration-library",
     "calibration-import", "calibration-build", "calibration-construction", "calibration-review",
-    "calibration-declaration", "calibration-quality", "calibration-job", "calibration-stack", "calibration-batch",
+    "calibration-declaration", "calibration-quality", "calibration-job", "calibration-stack", "calibration-batch", "workspace-export",
 ]
 SIGNALS = [".ready", ".minimum-request.json", ".minimum-resized", ".resize-request.json", ".resized",
            ".minimum-evidence.json", ".resize-evidence.json", ".captured", ".dismissed", ".reopen-request", ".reopened", ".reopened-captured", ".final-dismissed"]
@@ -32,7 +32,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--sheet", choices=SHEETS, action="append", help="Repeat to choose a subset; default all 28")
+    parser.add_argument("--sheet", choices=SHEETS, action="append", help="Repeat to choose a subset; default all registered")
     parser.add_argument("--language", choices=["zh", "en"])
     parser.add_argument("--appearance", choices=["dark", "light"])
     parser.add_argument("--size", choices=["1120x720", "1440x900"], default="1440x900", help="Parent window; every sheet also exercises its exact shell minimum")

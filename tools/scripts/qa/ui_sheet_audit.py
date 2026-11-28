@@ -12,7 +12,7 @@ import sys
 sys.dont_write_bytecode = True
 from ui_sheet_matrix import SHEETS
 
-COMPACT = {"new-project", "ser-import", "xisf-exchange", "spcc-narrowband"}
+COMPACT = {"new-project", "ser-import", "xisf-exchange", "spcc-narrowband", "workspace-export"}
 REVIEW = {"deep-sky", "ghs", "background", "plate-solve", "spcc", "sky-annotation", "photometry",
           "calibration-library", "calibration-build", "calibration-job"}
 SIZES = {"compact": ((560, 420), (560, 420)), "standard": ((880, 620), (800, 540)),
@@ -37,11 +37,13 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--language", choices=["zh", "en"])
     parser.add_argument("--appearance", choices=["dark", "light"])
+    parser.add_argument("--sheet", action="append", choices=SHEETS, help="Audit only selected sheets; defaults to the complete inventory")
     args = parser.parse_args()
     root = args.directory.resolve()
     languages = [args.language] if args.language else ["zh", "en"]
     appearances = [args.appearance] if args.appearance else ["dark", "light"]
-    expected = set(itertools.product(languages, appearances, SHEETS))
+    selected_sheets = args.sheet or SHEETS
+    expected = set(itertools.product(languages, appearances, selected_sheets))
     require(not list(root.glob("*.failure.json")), "Failed lifecycle evidence remains")
     provenance = json.loads((root / "build-provenance.json").read_text())
     require(provenance.get("binarySHA256") and provenance.get("linkedBuild"), "Missing build provenance")
@@ -56,7 +58,7 @@ def main():
         name = data["case"]
         language, appearance, _, tool = name.split("-", 3)
         tool = tool.removeprefix("sheet-")
-        if language not in languages or appearance not in appearances:
+        if language not in languages or appearance not in appearances or tool not in selected_sheets:
             continue
         key = language, appearance, tool
         require(key not in observed, f"Duplicate lifecycle: {key}")
@@ -102,7 +104,7 @@ def main():
     (root / "sheet-audit.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     page = '''<!doctype html><meta charset="utf-8"><title>PhotonStack · Sheet lifecycle evidence</title>
 <style>body{background:#171719;color:#eee;font:14px system-ui;margin:24px}header{position:sticky;top:0;background:#202024;padding:12px;z-index:1}nav{display:flex;gap:16px}select{font:inherit}figure{margin:18px 0;padding:12px;background:#242428;border-radius:8px}img{display:block;max-width:100%;height:auto;margin-top:10px}a{color:#9cc8ff}[hidden]{display:none!important}</style>
-<header><h1>PhotonStack · Phase 2 sheet lifecycle evidence</h1><p>Real shipping views in an isolated QA host. Every case: open → exact minimum → real corner drag → Escape → reopen at actual recorded size → Escape.</p><nav><label>Tool <select data-key="tool"></select></label><label>Language <select data-key="language"></select></label><label>Appearance <select data-key="appearance"></select></label><label>Phase <select data-key="phase"></select></label><span id="count"></span></nav></header>
+<header><h1>PhotonStack · Sheet lifecycle evidence</h1><p>Real shipping views in an isolated QA host. Every case: open → exact minimum → real corner drag → Escape → reopen at actual recorded size → Escape.</p><nav><label>Tool <select data-key="tool"></select></label><label>Language <select data-key="language"></select></label><label>Appearance <select data-key="appearance"></select></label><label>Phase <select data-key="phase"></select></label><span id="count"></span></nav></header>
 BODY<script>const cards=[...document.querySelectorAll('figure')],filters=[...document.querySelectorAll('select')];for(const f of filters){for(const v of ['',...new Set(cards.map(c=>c.dataset[f.dataset.key]))].sort())f.add(new Option(v||'All',v));if(f.dataset.key==='phase')f.value='minimum';}function update(){let count=0;for(const c of cards){c.hidden=filters.some(f=>f.value&&c.dataset[f.dataset.key]!==f.value);if(!c.hidden)count++;}document.getElementById('count').textContent=count+' captures';}filters.forEach(f=>f.addEventListener('change',update));update();</script>'''
     (root / "index.html").write_text(page.replace("BODY", "\n".join(cards)))
     print(json.dumps({"status": "PASS", "lifecycles": len(records), "captures": len(hashes)}))

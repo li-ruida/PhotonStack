@@ -3,22 +3,18 @@ import SwiftUI
 
 struct AstroDevelopControl: View {
     @ObservedObject var model: PhotonStackWorkspaceModel
-    @State private var presented = false
+    @SceneStorage("finish.inline.develop.expanded") private var presented = false
     @State private var settings = AstroDevelopSettings()
     private var chinese: Bool { model.language == .simplifiedChinese }
 
     var body: some View {
-        Button {
-            presented = true
-        } label: {
-            Label(chinese ? "深空显影" : "Develop", systemImage: "sparkles.rectangle.stack")
-        }
-        .help(chinese ? "对线性 RGB 堆栈进行恒星白平衡与高亮压缩" : "Stellar balance and highlight compression for a linear RGB stack")
-        .popover(isPresented: $presented) {
+        DisclosureGroup(isExpanded: $presented) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(chinese ? "深空显影" : "Deep Sky Development").font(.headline)
-                Text(chinese ? "从线性 RGB 图像开始。先去除背景梯度，再显影。" : "Start with linear RGB data after background gradient removal.")
-                    .font(.caption).foregroundStyle(.secondary)
+                DisclosureGroup(chinese ? "关于此方法" : "About this method") {
+                    Text(chinese ? "从线性 RGB 图像开始。先去除背景梯度，再显影。" : "Start with linear RGB data after background gradient removal.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.font(.caption)
+
                 Picker(chinese ? "拉伸方式" : "Tone curve", selection: $settings.toneCurve) {
                     Text(chinese ? "保留高光层次" : "Preserve highlight detail").tag("asinh")
                     Text(chinese ? "增强中间调" : "Emphasize midtones").tag("rational")
@@ -50,12 +46,30 @@ struct AstroDevelopControl: View {
                     Button(chinese ? "重置" : "Reset") { settings = AstroDevelopSettings() }
                     Spacer()
                     Button(chinese ? "应用" : "Apply") {
-                        presented = false
                         model.startAstroDevelop(settings: settings)
                     }.buttonStyle(.bordered)
+                    .disabled(!canApply)
+                    .help(applyHelp)
                 }
-            }.controlSize(.small).padding(14).frame(width: 330)
+            }.controlSize(.small).padding(.top, 8)
+                .disabled(!canApply)
+        } label: {
+            Label(chinese ? "深空显影" : "Develop", systemImage: "sparkles.rectangle.stack")
+                .foregroundStyle(PhotonStackTheme.textSecondary)
         }
+        .accessibilityIdentifier("finish.inline.develop")
+        .monospacedDigit()
+        .help(applyHelp)
+    }
+
+
+    private var canApply: Bool {
+        model.canModifyProcessingConfiguration && model.canProcessCurrentInput
+    }
+    private var applyHelp: String {
+        if !model.canModifyProcessingConfiguration { return chinese ? "任务进行中" : "A task is running" }
+        if !model.canProcessCurrentInput { return chinese ? "请选择可读取的图像" : "Select an available image" }
+        return chinese ? "应用到当前图像；可在历史中撤销。" : "Apply to the current image; undo in History."
     }
 
     private func adjustment(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, resetValue: Double) -> some View {

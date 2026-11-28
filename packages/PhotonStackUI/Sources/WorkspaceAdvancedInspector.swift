@@ -73,14 +73,117 @@ struct AdvancedProcessingSection: View {
     private var chinese: Bool { model.language == .simplifiedChinese }
     @State private var backgroundReview = false
     @State private var showPhotometry = false
+    @State private var searchText = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Picker(model.language == .simplifiedChinese ? "工具" : "Tool", selection: $settings.tool) {
-                ForEach(AdvancedTool.allCases, id: \.self) { tool in
-                    Text(tool.title(chinese: model.language == .simplifiedChinese)).tag(tool)
+        VStack(alignment: .leading, spacing: 0) {
+            TextField(chinese ? "搜索工具" : "Search tools", text: $searchText)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("finish.advanced.search")
+                .padding(.bottom, 8)
+            if filteredTools.isEmpty {
+                Text(chinese ? "没有匹配的工具" : "No matching tools")
+                    .font(.caption).foregroundStyle(PhotonStackTheme.textSecondary)
+                    .padding(.bottom, 8)
+            }
+            // Search affects presentation only. Keep each group's and tool's
+            // identity so an inline editor's in-progress settings survive it.
+            ForEach(AdvancedToolGroup.allCases, id: \.self) { group in
+                let groupVisible = group.tools.contains { filteredTools.contains($0) }
+                InspectorSection(id: "finish.advanced." + group.rawValue,
+                                 title: group.title(chinese: chinese), chinese: chinese,
+                                 initiallyExpanded: group == .background,
+                                 collapsible: searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(group.tools, id: \.self) { tool in
+                            let toolVisible = filteredTools.contains(tool)
+                            VStack(alignment: .leading, spacing: 8) {
+                                toolEntry(tool)
+                                if settings.tool == tool {
+                                    selectedToolContent
+                                        .disabled(!model.canModifyProcessingConfiguration || !model.canProcessCurrentInput || model.editGraphNeedsReplay)
+                                        .help(toolAvailabilityHelp)
+                                }
+                            }
+                            .padding(.bottom, toolVisible ? 8 : 0)
+                            .frame(height: toolVisible ? nil : 0, alignment: .top)
+                            .clipped()
+                            .opacity(toolVisible ? 1 : 0)
+                            .disabled(!toolVisible)
+                            .allowsHitTesting(toolVisible)
+                            .accessibilityHidden(!toolVisible)
+                        }
+                    }
+                }
+                .frame(height: groupVisible ? nil : 0, alignment: .top)
+                .clipped()
+                .opacity(groupVisible ? 1 : 0)
+                .disabled(!groupVisible)
+                .allowsHitTesting(groupVisible)
+                .accessibilityHidden(!groupVisible)
+                .padding(.bottom, groupVisible ? 8 : 0)
+            }
+        }
+        .onChange(of: model.artifactTrailReport) { _, report in
+            settings.selectedArtifactIndices = Set(
+                report?.topItems
+                    .filter { $0.kind != "meteor" }
+                    .prefix(8)
+                    .map(\.index) ?? []
+            )
+            settings.removeSelectedMeteors = false
+            model.refreshArtifactMarkedPreview(selectedIndices: settings.selectedArtifactIndices)
+        }
+        .onChange(of: model.cloudRegionReport) { _, report in
+            settings.selectedCloudIndices.removeAll()
+            model.refreshCloudMarkedPreview(selectedIndices: settings.selectedCloudIndices)
+        }
+        .onChange(of: settings.starMaskRadius) { _, radius in
+            settings.largeStarMaskRadius = max(settings.largeStarMaskRadius, radius)
+        }
+    }
+
+    private var toolAvailabilityHelp: String {
+        if !model.canModifyProcessingConfiguration { return chinese ? "任务进行中" : "A task is running" }
+        if model.editGraphNeedsReplay { return chinese ? "请先重放编辑历史" : "Replay the edit history first" }
+        if !model.canProcessCurrentInput { return chinese ? "请选择可读取的图像" : "Select an available image" }
+        return settings.tool.title(chinese: chinese)
+    }
+
+    private var filteredTools: [AdvancedTool] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return AdvancedTool.allCases }
+        return AdvancedTool.allCases.filter { tool in
+            [tool.title(chinese: true), tool.title(chinese: false), tool.rawValue, tool.searchTerms]
+                .contains { $0.localizedCaseInsensitiveContains(query) }
+        }
+    }
+
+    private func toolEntry(_ tool: AdvancedTool) -> some View {
+        Button { settings.tool = tool } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(tool.title(chinese: chinese))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if settings.tool == tool {
+                    Image(systemName: "chevron.down").font(.caption)
+                        .accessibilityHidden(true)
                 }
             }
+            .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .font(.callout.weight(settings.tool == tool ? .semibold : .regular))
+        .foregroundStyle(settings.tool == tool ? PhotonStackTheme.textPrimary : PhotonStackTheme.textSecondary)
+        .accessibilityAddTraits(settings.tool == tool ? .isSelected : [])
+        .accessibilityIdentifier("finish.advanced.tool." + tool.rawValue)
+        .help(tool.title(chinese: chinese))
+    }
+
+    @ViewBuilder
+    private var selectedToolContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
             switch settings.tool {
             case .photometry:
                 Button(chinese ? "测量光变…":"Select stars & measure light curve…") {showPhotometry=true}
@@ -101,7 +204,6 @@ struct AdvancedProcessingSection: View {
                 VStack(alignment: .leading, spacing: 10) {
                     AstroDevelopControl(model: model)
                     GeneralizedStretchControl(model: model)
-                    GreenCastControl(model: model)
                     ContinuumToneControl(model: model)
                     DisplayGridControl(model: model)
                 }
@@ -110,6 +212,7 @@ struct AdvancedProcessingSection: View {
             case .background:
                 Button(chinese ? "手动背景校正…" : "Review background samples…") { backgroundReview = true }
                     .disabled(model.currentInputURL == nil || model.hasActiveProcessing)
+                    .help(toolAvailabilityHelp)
                     .accessibilityIdentifier("background.open-review")
                     .sheet(isPresented: $backgroundReview) {
                         if let input = model.currentInputURL {
@@ -162,6 +265,7 @@ struct AdvancedProcessingSection: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(model.canProcessCurrentInput == false || model.isProcessing)
+                .help(toolAvailabilityHelp)
 
             case .clouds:
                 let hasReferences = model.temporalCloudReferenceCount >= 2
@@ -179,6 +283,7 @@ struct AdvancedProcessingSection: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(model.canProcessCurrentInput == false || model.isProcessing)
+                .help(toolAvailabilityHelp)
 
                 Button {
                     model.startDetectCloudsTemporally()
@@ -188,6 +293,7 @@ struct AdvancedProcessingSection: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(!hasReferences || model.canProcessCurrentInput == false || model.isProcessing)
+                .help(!hasReferences ? (chinese ? "至少需要 3 张同尺寸亮场或参考帧" : "Requires at least 3 light or reference frames of the same size") : toolAvailabilityHelp)
 
                 if !hasReferences {
                     Text(chinese ? "至少需要 3 张尺寸相同的亮场或参考帧。" : "Add at least 3 light or reference frames of the same size.")
@@ -275,6 +381,7 @@ struct AdvancedProcessingSection: View {
                     }
                     .buttonStyle(.bordered)
                     .disabled(settings.selectedCloudIndices.isEmpty || model.canProcessCurrentInput == false || model.isProcessing)
+                    .help(settings.selectedCloudIndices.isEmpty ? (chinese ? "请先检测并选择云雾区域" : "Detect and select cloud regions first") : toolAvailabilityHelp)
                     if report.temporalFramesUsed > 0 {
                         Text(chinese ? "请保留同组的至少 3 帧，以便使用本次检测的蒙版去除云雾。"
                              : "Keep at least 3 frames from this group to remove clouds with the detected mask.")
@@ -294,6 +401,7 @@ struct AdvancedProcessingSection: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(model.canProcessCurrentInput == false || model.isProcessing)
+                .help(toolAvailabilityHelp)
             case .color:
                 SpectralCalibrationControl(model: model)
                 Text(model.localized(.colorSection))
@@ -320,6 +428,8 @@ struct AdvancedProcessingSection: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(model.canProcessCurrentInput == false || model.isProcessing)
+                .help(toolAvailabilityHelp)
+                GreenCastControl(model: model)
             case .trails:
                 Text(model.localized(.artifactTrailsSection))
                     .font(.subheadline)
@@ -342,6 +452,7 @@ struct AdvancedProcessingSection: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(model.canProcessCurrentInput == false || model.isProcessing)
+                .help(toolAvailabilityHelp)
 
                 Button {
                     model.startCleanTimelapseArtifactSequence()
@@ -351,6 +462,7 @@ struct AdvancedProcessingSection: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(model.canCleanTimelapseArtifactSequence == false || model.isProcessing)
+                .help(model.isProcessing ? toolAvailabilityHelp : (chinese ? "需要可读取的延时摄影序列" : "Requires an available timelapse sequence"))
 
                 HStack {
                     Button {
@@ -369,6 +481,7 @@ struct AdvancedProcessingSection: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(model.canRestoreMeteorsFromSelectedAsset == false || model.isProcessing)
+                .help(model.isProcessing ? toolAvailabilityHelp : (chinese ? "需要可用的源图与处理结果" : "Requires an available source image and processing result"))
 
                 if let report = model.artifactTrailReport {
                     Text("\(model.localized(.artifactTrailSummary)): \(report.trails)   \(model.localized(.protectedMeteors)): \(report.protectedMeteors)")
@@ -449,6 +562,7 @@ struct AdvancedProcessingSection: View {
                     }
                     .buttonStyle(.bordered)
                     .disabled(settings.selectedArtifactIndices.isEmpty || model.canProcessCurrentInput == false || model.isProcessing)
+                    .help(settings.selectedArtifactIndices.isEmpty ? (chinese ? "请先检测并选择航迹" : "Detect and select trails first") : toolAvailabilityHelp)
                 }
             case .stars:
                 Text(model.localized(.starToolsSection))
@@ -503,6 +617,7 @@ struct AdvancedProcessingSection: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(model.canProcessCurrentInput == false || model.isProcessing)
+                .help(toolAvailabilityHelp)
 
                 if let count = model.detectedStarCount {
                     Text("\(model.localized(.detectedStarsLabel)): \(count)")
@@ -539,6 +654,7 @@ struct AdvancedProcessingSection: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(model.canProcessCurrentInput == false || model.isProcessing)
+                .help(toolAvailabilityHelp)
             case .drizzle:
                 Text(model.localized(.drizzleSection))
                     .font(.subheadline)
@@ -569,24 +685,8 @@ struct AdvancedProcessingSection: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(model.canRunDrizzle == false || model.isProcessing)
+                .help(model.isProcessing ? toolAvailabilityHelp : (chinese ? "请先导入可用于 Drizzle 的图像序列" : "Import an image sequence eligible for Drizzle first"))
             }
-        }
-        .onChange(of: model.artifactTrailReport) { _, report in
-            settings.selectedArtifactIndices = Set(
-                report?.topItems
-                    .filter { $0.kind != "meteor" }
-                    .prefix(8)
-                    .map(\.index) ?? []
-            )
-            settings.removeSelectedMeteors = false
-            model.refreshArtifactMarkedPreview(selectedIndices: settings.selectedArtifactIndices)
-        }
-        .onChange(of: model.cloudRegionReport) { _, report in
-            settings.selectedCloudIndices.removeAll()
-            model.refreshCloudMarkedPreview(selectedIndices: settings.selectedCloudIndices)
-        }
-        .onChange(of: settings.starMaskRadius) { _, radius in
-            settings.largeStarMaskRadius = max(settings.largeStarMaskRadius, radius)
         }
     }
 
@@ -680,6 +780,42 @@ struct AdvancedProcessingSection: View {
             return .cyan
         default:
             return .blue
+        }
+    }
+}
+
+private enum AdvancedToolGroup: String, CaseIterable {
+    case color, background, stars, composition
+
+    var tools: [AdvancedTool] {
+        switch self {
+        case .color: [.color, .astrometry, .photometry]
+        case .background: [.finishing, .background, .clouds, .normalize]
+        case .stars: [.starLayers, .stars, .deconvolve, .trails]
+        case .composition: [.channels, .narrowband, .drizzle, .plugins]
+        }
+    }
+
+    func title(chinese: Bool) -> String {
+        switch self {
+        case .color: chinese ? "色彩与校准" : "Color & calibration"
+        case .background: chinese ? "背景与拉伸" : "Background & stretch"
+        case .stars: chinese ? "星点与 PSF" : "Stars & PSF"
+        case .composition: chinese ? "合成与通道" : "Composition & channels"
+        }
+    }
+}
+
+private extension AdvancedTool {
+    var searchTerms: String {
+        switch self {
+        case .color: "SPCC spectral calibration green cast 色偏 光谱校准"
+        case .astrometry: "WCS plate solve annotation 星图 解算 天体测量 标注"
+        case .photometry: "light curve 光变 测光"
+        case .finishing: "GHS generalized stretch develop diffuse tone grid 深空显影 广义双曲拉伸 星系层次 细纹"
+        case .deconvolve: "PSF 反卷积"
+        case .plugins: "plugin extension 插件"
+        default: ""
         }
     }
 }

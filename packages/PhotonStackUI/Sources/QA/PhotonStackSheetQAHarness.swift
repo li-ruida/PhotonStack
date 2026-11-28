@@ -12,7 +12,7 @@ public struct PhotonStackSheetQAHarness: View {
         "background-protection", "ghs", "background", "plate-solve", "spcc", "sky-annotation", "photometry",
         "spcc-library", "spcc-narrowband", "gaia-catalog", "ser-import", "xisf-exchange", "calibration-library",
         "calibration-import", "calibration-build", "calibration-construction", "calibration-review",
-        "calibration-declaration", "calibration-quality", "calibration-job", "calibration-stack", "calibration-batch"
+        "calibration-declaration", "calibration-quality", "calibration-job", "calibration-stack", "calibration-batch", "workspace-export"
     ]
     @ObservedObject private var model: PhotonStackWorkspaceModel
     private let repository: WorkflowRepository
@@ -62,6 +62,8 @@ public struct PhotonStackSheetQAHarness: View {
 
     @ViewBuilder private func sheet(_ f: SheetQAFixture) -> some View {
         switch tool {
+        case "workspace-export":
+            WorkspaceExportSheet(model: model, onChooseDestination: { _ in presented = false })
         case "new-project":
             NewProjectSheet(model: model, draft: $draft, onCancel: { presented = false }, onCreate: { presented = false })
         case "workflow-library":

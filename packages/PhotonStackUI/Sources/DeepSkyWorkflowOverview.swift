@@ -2,14 +2,25 @@ import PhotonStackAppCore
 import SwiftUI
 
 enum WorkspaceInspectorPage: String, CaseIterable {
-    case processing, assets, tools, project
+    // Keep the original cases/raw values so old callers and persisted choices
+    // remain readable. Only canonical pages appear in the segmented control.
+    case processing, assets, tools, project, information, history
+
+    static let visiblePages: [Self] = [.processing, .information, .history]
+
+    var canonical: Self {
+        switch self {
+        case .assets, .project: .information
+        case .tools: .processing
+        case .processing, .information, .history: self
+        }
+    }
 
     func title(chinese: Bool) -> String {
-        switch self {
-        case .processing: chinese ? "处理" : "Process"
-        case .assets: chinese ? "素材" : "Assets"
-        case .tools: chinese ? "工具" : "Tools"
-        case .project: chinese ? "项目" : "Project"
+        switch canonical {
+        case .processing, .tools: chinese ? "处理" : "Process"
+        case .information, .assets, .project: chinese ? "信息" : "Info"
+        case .history: chinese ? "历史" : "History"
         }
     }
 }

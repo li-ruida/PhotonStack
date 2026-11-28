@@ -23,6 +23,8 @@ extension QAAutomation {
                 report["currentInputURL"] = model.currentInputURL?.path ?? NSNull()
                 report["previewURL"] = model.previewURL?.path ?? NSNull()
                 report["fieldEditing"] = active.firstResponder is NSTextView || active.firstResponder is NSTextField
+                report["firstResponderClass"] = active.firstResponder.map { String(describing: type(of: $0)) } ?? NSNull()
+                report["firstResponderIdentifier"] = active.firstResponder.flatMap { identifier($0) } ?? NSNull()
                 report["attachedSheet"] = window.attachedSheet != nil
                 #if DEBUG
                 report.merge(PhotonStackWorkspaceUIInspection.snapshot(in: window)) { _, new in new }

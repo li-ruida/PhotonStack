@@ -10,7 +10,19 @@ import UniformTypeIdentifiers
 
 struct StatusConsole: View {
     @ObservedObject var model: PhotonStackWorkspaceModel
+    var isVisible = true
+    var consoleRequest: UUID? = nil
     @State private var commandInput = ""
+    @FocusState private var commandFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var consoleEnabled
+    private var animation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.18) }
+    private var chinese: Bool { model.language == .simplifiedChinese }
+    private var runHelp: String {
+        model.isProcessing ? (chinese ? "任务进行中" : "A task is running")
+            : commandInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (chinese ? "先输入命令" : "Enter a command first") : model.localized(.consoleRunCommand)
+    }
     @AppStorage("PhotonStackStatusConsole.isCollapsed") private var isCollapsed = true
     @AppStorage("PhotonStackStatusConsole.isExpanded") private var isExpanded = false
     #if os(macOS)
@@ -35,7 +47,7 @@ struct StatusConsole: View {
                 if let errorMessage = model.errorMessage {
                     let localizedError = model.localizedMessage(errorMessage)
                     Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
+                        withAnimation(animation) {
                             isCollapsed = false
                         }
                     } label: {
@@ -49,7 +61,7 @@ struct StatusConsole: View {
                 }
 
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
+                    withAnimation(animation) {
                         isCollapsed.toggle()
                         if isCollapsed {
                             isExpanded = false
@@ -65,10 +77,11 @@ struct StatusConsole: View {
                 .buttonStyle(.borderless)
                 .frame(width: 28, height: 24)
                 .help(isCollapsed ? model.localized(.consoleExpand) : model.localized(.consoleCollapse))
+                .accessibilityIdentifier("workspace.console.toggle")
 
                 if isCollapsed == false {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
+                        withAnimation(animation) {
                             isExpanded.toggle()
                         }
                     } label: {
@@ -81,6 +94,7 @@ struct StatusConsole: View {
                     .buttonStyle(.borderless)
                     .frame(width: 28, height: 24)
                     .help(isExpanded ? model.localized(.consoleZoomOut) : model.localized(.consoleZoomIn))
+                    .accessibilityIdentifier("workspace.console.resize")
                 }
 
                 #if os(macOS)
@@ -93,6 +107,7 @@ struct StatusConsole: View {
                 .buttonStyle(.borderless)
                 .frame(width: 28, height: 24)
                 .help(model.localized(.consolePopOut))
+                .accessibilityIdentifier("workspace.console.pop-out")
                 #endif
             }
 
@@ -117,6 +132,9 @@ struct StatusConsole: View {
                         .textFieldStyle(.roundedBorder)
                         .font(.system(.caption, design: .monospaced))
                         .disabled(model.isProcessing)
+                        .focused($commandFocused)
+                        .help(model.isProcessing ? (chinese ? "任务进行中" : "A task is running") : model.localized(.consoleInputPlaceholder))
+                        .accessibilityIdentifier("workspace.console.input")
                         .onSubmit {
                             submitCommand()
                         }
@@ -126,30 +144,38 @@ struct StatusConsole: View {
                     } label: {
                         Label(model.localized(.consoleRunCommand), systemImage: "terminal")
                     }
-                    .help(model.localized(.consoleRunCommand))
+                    .help(runHelp)
                     .disabled(model.isProcessing || commandInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("workspace.console.run")
                 }
 
-                if let errorMessage = model.errorMessage {
-                    Text(model.localizedMessage(errorMessage))
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(PhotonStackTheme.error)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    ScrollView {
-                        Text(model.commandOutput.isEmpty ? model.localized(.readyStatus) : model.commandOutput)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(model.commandOutput.isEmpty ? .secondary : .primary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
+                ConsoleOutputView(model: model)
+                    .accessibilityIdentifier("workspace.console.output")
             }
         }
         .padding(12)
-        .frame(height: consoleHeight, alignment: .top)
+        .frame(height: isVisible ? consoleHeight : 0, alignment: .top)
+        .opacity(isVisible ? 1 : 0)
         .clipped()
+        .disabled(!isVisible)
+        .allowsHitTesting(isVisible)
+        .accessibilityHidden(!isVisible)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("workspace.console")
+        .onChange(of: consoleRequest, initial: true) { _, request in
+            guard request != nil, isVisible, consoleEnabled else { return }
+            isCollapsed = false
+            commandFocused = !model.isProcessing
+        }
+        .onChange(of: isVisible) { _, visible in
+            if !visible { commandFocused = false }
+        }
+        .onChange(of: consoleEnabled) { _, enabled in
+            if !enabled { commandFocused = false }
+        }
+        .onChange(of: isCollapsed) { _, collapsed in
+            if collapsed { commandFocused = false }
+        }
     }
 
     private var consoleHeight: CGFloat {

@@ -13,6 +13,7 @@ struct WorkspaceToolbar: ToolbarContent {
     let onImportFolder: () -> Void
     let onOpenProject: () -> Void
     let onSaveProject: () -> Void
+    let onExport: () -> Void
     let onOpenWorkflows: () -> Void
     let onOpenCalibrationLibrary: () -> Void
     let onSelectWorkflow: (Bool) -> Void
@@ -107,6 +108,16 @@ struct WorkspaceToolbar: ToolbarContent {
             .keyboardShortcut("s", modifiers: [.command])
             .disabled(model.hasActiveProcessing)
             .help(taskHelp(model.localized(.saveAction) + " (⌘S)"))
+
+            Button(action: onExport) {
+                Label(chinese ? "导出…" : "Export…", systemImage: "square.and.arrow.up")
+            }
+            .accessibilityIdentifier("finish.tab.export")
+            .disabled(!model.canExportCurrentImage)
+            .help(model.canExportCurrentImage
+                  ? (chinese ? "设置格式与导出选项" : "Choose format and export options")
+                  : model.hasActiveProcessing ? (chinese ? "任务进行中" : "A task is running")
+                  : (chinese ? "请先应用当前调整，并确认图像与编辑历史可用" : "Apply current adjustments and check the image and edit history"))
 
             Divider()
             Button(action: onOpenWorkflows) {

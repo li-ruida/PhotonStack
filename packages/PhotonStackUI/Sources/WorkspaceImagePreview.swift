@@ -6,6 +6,15 @@ import SwiftUI
 
 struct PhotonStackPreview: View {
     @ObservedObject var model: PhotonStackWorkspaceModel
+    let externallyComparing: Bool
+    let onComparisonAvailabilityChanged: (Bool) -> Void
+
+    init(model: PhotonStackWorkspaceModel, externallyComparing: Bool = false,
+         onComparisonAvailabilityChanged: @escaping (Bool) -> Void = { _ in }) {
+        self.model = model
+        self.externallyComparing = externallyComparing
+        self.onComparisonAvailabilityChanged = onComparisonAvailabilityChanged
+    }
     @StateObject private var scientificPreviews = DeepSkyReviewPreviewStore()
     @StateObject private var interaction = CanvasInteractionController()
     @State private var magnification = 1.0
@@ -36,7 +45,7 @@ struct PhotonStackPreview: View {
     var body: some View {
         CanvasHUD(info: info, chinese: chinese, zoomPercent: magnification * 100,
                   isActualSize: !fitToWindow && abs(magnification - 1) < 0.001,
-                  isComparing: $comparing,
+                  isComparing: Binding(get: { isComparing }, set: { comparing = $0 }),
                   background: Binding(get: { model.canvasBackground }, set: { model.setCanvasBackground($0) }),
                   onFit: fit, onActualSize: actualSize, onZoomOut: zoomOut, onZoomIn: zoomIn,
                   canCompare: comparisonURL != nil,
@@ -94,6 +103,9 @@ struct PhotonStackPreview: View {
             guard !Task.isCancelled else { return }
             comparisonLookup = ComparisonLookup(key: key, url: reference)
         }
+        .onChange(of: comparisonURL != nil, initial: true) { _, available in
+            onComparisonAvailabilityChanged(available)
+        }
         .onReceive(model.photoDraft.$picking) { if $0 { showArtifactMarkedPreview = false } }
         .onReceive(model.photoPreview.$frame) { hasDraft = $0 != nil && $0?.input == model.currentInputURL }
         .onReceive(model.interactiveCurve.$frame) { hasCurve = $0 != nil && $0?.input == model.currentInputURL }
@@ -112,7 +124,10 @@ struct PhotonStackPreview: View {
             interaction.pixel = nil
         }
         .onChange(of: model.artifactMarkedPreviewURL) { _, url in showArtifactMarkedPreview = url != nil }
-        .onDisappear { interaction.releaseTemporaryActions() }
+        .onDisappear {
+            interaction.releaseTemporaryActions()
+            onComparisonAvailabilityChanged(false)
+        }
         .accessibilityIdentifier("workspace.canvas")
     }
 
@@ -134,7 +149,7 @@ struct PhotonStackPreview: View {
                             currentURL: currentURL, inputURL: model.currentInputURL,
                             operations: model.project.editGraph.operations)
     }
-    private var isComparing: Bool { (comparing || heldComparison) && comparisonURL != nil }
+    private var isComparing: Bool { (comparing || heldComparison || externallyComparing) && comparisonURL != nil }
     private var displayedURL: URL? { isComparing ? comparisonURL : currentURL }
     private func isScientific(_ url: URL?) -> Bool { ["fit", "fits", "fts"].contains(url?.pathExtension.lowercased() ?? "") }
 

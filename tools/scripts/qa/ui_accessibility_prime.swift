@@ -1,4 +1,5 @@
 import ApplicationServices
+import AppKit
 import Foundation
 
 // SwiftUI constructs its accessibility tree lazily when an external client
@@ -57,6 +58,12 @@ for _ in 0..<100 {
     Thread.sleep(forTimeInterval: 0.1)
 }
 guard ready else { fputs("QA accessibility tree did not become ready\n", stderr); exit(1) }
+// Select the real Finish entry after scene restoration. Repeated QA launches
+// may restore a hidden inspector before the scenario notification is delivered.
+if ["basic", "advanced", "tool", "curves"].contains(scene),
+   find(application, identifier: "journey.step.3", depth: 0) != nil {
+    guard press("journey.step.3") else { exit(1) }
+}
 if scene == "advanced" || scene == "tool" {
     guard press("finish.tab.advanced") else { exit(1) }
     if scene == "tool" {
@@ -91,6 +98,24 @@ if scene == "sidebar-selection" {
 }
 if let primary = find(application, identifier: "journey.next", depth: 0) {
     fputs("Primary action AX enabled=\(String(describing: attribute(primary, kAXEnabledAttribute)))\n", stderr)
+}
+// Repeated short-lived launches may not acquire key status from an in-app
+// activation request alone. The external driver raises only its verified QA pid.
+guard let running = NSRunningApplication(processIdentifier: pid),
+      running.bundleIdentifier == "dev.photonstack.qualityqa" else { exit(1) }
+_ = running.activate(options: [])
+if let windows = attribute(application, kAXWindowsAttribute) as? [AXUIElement], let window = windows.first {
+    _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+}
+// Matrix cases use the specified ideal width, independent of a prior isolated
+// resize test's scene restoration. Older baselines have no adjustable divider.
+for _ in 0..<8 {
+    guard let divider = find(application, identifier: "workspace.inspector.resize", depth: 0),
+          let width = (attribute(divider, kAXValueAttribute) as? NSNumber)?.doubleValue,
+          abs(width - 340) > 0.5 else { break }
+    let action = width < 340 ? kAXIncrementAction : kAXDecrementAction
+    guard AXUIElementPerformAction(divider, action as CFString) == .success else { break }
+    Thread.sleep(forTimeInterval: 0.15)
 }
 try "ready\n".write(toFile: CommandLine.arguments[3], atomically: true, encoding: .utf8)
 if CommandLine.arguments.contains("--verify-dismissal") {

@@ -13,6 +13,9 @@ struct RegisteredFrame {
 };
 StackResult writeRegisteredFrame(const std::filesystem::path& path, const ImageBuffer& image, bool measureBackground,
                                  RegisteredFrame& metadata, bool retainInMemory = false);
+// Transfers the pixel allocation only when retention succeeds.
+StackResult writeRegisteredFrame(const std::filesystem::path& path, ImageBuffer&& image, bool measureBackground,
+                                 RegisteredFrame& metadata, bool retainInMemory);
 StackResult combineRegisteredFrames(const std::vector<std::filesystem::path>& paths,
                                     const std::vector<RegisteredFrame>& frames, const StackOptions& options);
 } // namespace photonstack::detail

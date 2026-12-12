@@ -121,11 +121,19 @@ struct ToolSheetColumns<Preview: View, Parameters: View>: View {
 /// SwiftUI sheets expose no per-tool size restoration API on macOS 14. This
 /// zero-size bridge configures only its own sheet window and observes resizing;
 /// the per-scene values remain owned by SwiftUI above.
-private struct ToolSheetWindowSizing: NSViewRepresentable {
+struct ToolSheetWindowSizing: NSViewRepresentable {
     let initialSize: CGSize
     let minimumSize: CGSize
     let onResize: (CGSize) -> Void
-    func makeNSView(context: Context) -> SheetSizingView { SheetSizingView() }
+    func makeNSView(context: Context) -> SheetSizingView {
+        let view = SheetSizingView()
+        // Attachment can precede updateNSView on some SwiftUI render paths.
+        // Never let that first attachment configure a zero-sized minimum.
+        view.initialSize = initialSize
+        view.minimumSize = minimumSize
+        view.onResize = onResize
+        return view
+    }
     func updateNSView(_ view: SheetSizingView, context: Context) {
         view.initialSize = initialSize
         view.minimumSize = minimumSize
@@ -151,6 +159,11 @@ private struct ToolSheetWindowSizing: NSViewRepresentable {
             configureWhenAttached()
         }
 
+        override func layout() {
+            super.layout()
+            configureWhenAttached()
+        }
+
         func configureWhenAttached() {
             guard let window else {
                 stopObserving()
@@ -165,8 +178,15 @@ private struct ToolSheetWindowSizing: NSViewRepresentable {
                                                        name: NSWindow.willBeginSheetNotification, object: nil)
                 NotificationCenter.default.addObserver(self, selector: #selector(didResize(_:)),
                                                        name: NSWindow.didResizeNotification, object: window)
+                NotificationCenter.default.addObserver(self, selector: #selector(sheetDidBecomeKey(_:)),
+                                                       name: NSWindow.didBecomeKeyNotification, object: window)
             }
-            guard configuredWindow !== window, !configurationScheduled else { return }
+            // SwiftUI can replace its window constraints after attachment.
+            // Reassert only a missing constraint; restoring the preferred size
+            // again would fight a user's resize and reproduce the delta loop.
+            guard configuredWindow !== window || window.contentMinSize != minimumSize ||
+                    !window.styleMask.contains(.resizable) else { return }
+            guard !configurationScheduled else { return }
             configurationScheduled = true
             let generation = attachmentGeneration
             DispatchQueue.main.async { [weak self] in
@@ -174,10 +194,19 @@ private struct ToolSheetWindowSizing: NSViewRepresentable {
                 self.configurationScheduled = false
                 // In #Preview this can be a normal host window: leave it alone.
                 guard let window = self.window, window.sheetParent != nil,
-                      self.configuredWindow !== window else { return }
+                      self.minimumSize.width > 0, self.minimumSize.height > 0 else { return }
+                let firstAttachment = self.configuredWindow !== window
                 self.configuredWindow = window
                 window.styleMask.insert(.resizable)
                 window.contentMinSize = self.minimumSize
+                guard firstAttachment else {
+                    if let current = window.contentView?.bounds.size,
+                       current.width < self.minimumSize.width || current.height < self.minimumSize.height {
+                        window.setContentSize(CGSize(width: max(current.width, self.minimumSize.width),
+                                                     height: max(current.height, self.minimumSize.height)))
+                    }
+                    return
+                }
                 let screen = window.screen?.visibleFrame.size ?? self.initialSize
                 let width = self.initialSize.width.isFinite ? self.initialSize.width : self.minimumSize.width
                 let height = self.initialSize.height.isFinite ? self.initialSize.height : self.minimumSize.height
@@ -191,7 +220,12 @@ private struct ToolSheetWindowSizing: NSViewRepresentable {
             configureWhenAttached()
         }
 
+        @objc private func sheetDidBecomeKey(_ notification: Notification) {
+            configureWhenAttached()
+        }
+
         @objc private func didResize(_ notification: Notification) {
+            configureWhenAttached()
             guard let window = configuredWindow, window === self.window,
                   window.sheetParent != nil, let contentView = window.contentView else { return }
             let size = contentView.bounds.size

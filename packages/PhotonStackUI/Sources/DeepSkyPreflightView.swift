@@ -1,36 +1,76 @@
 import Foundation
+import PhotonStackAppCore
 import PhotonStackProcessing
 import SwiftUI
 
 struct DeepSkyPreflightView: View {
     @ObservedObject var model: PhotonStackWorkspaceModel
     @State private var expanded = false
-    @State private var plan: DeepSkyResourcePlan?
+    @State private var inspection: DeepSkyResourcePlan?
     @State private var completedRequest: Request?
+    @State private var lastAttempt: Request?
     @State private var refresh = 0
     @State private var checking = false
     @State private var error: String?
+    @State private var viewportHeight: CGFloat = 128
     private var chinese: Bool { model.language == .simplifiedChinese }
-    struct Request: Equatable {
-        let recipe: String?
+    struct Request: Equatable, Sendable {
+        let projectID: UUID
+        let schema: DeepSkySchema?
+        let assets: [PhotonStackAsset]
+        let settings: DeepSkySettings
         let destination: URL
         let refresh: Int
 
-        init?(expanded: Bool, destination: URL, refresh: Int, recipe: @autoclosure () -> String?) {
-            guard expanded else { return nil }
+        init(project: PhotonStackProject, schema: DeepSkySchema?, destination: URL, refresh: Int) {
+            projectID = project.id
+            self.schema = schema
+            assets = project.assets
+            var parameters = project.deepSkySettings ?? DeepSkySettings()
+            parameters.lastReport = nil
+            settings = parameters
             self.destination = destination
             self.refresh = refresh
-            self.recipe = recipe()
+        }
+
+        func debouncesChanges(after previous: Self?) -> Bool {
+            guard let previous else { return false }
+            return previous != self && previous.projectID == projectID && previous.refresh == refresh && previous.schema != nil
+        }
+
+        // Run fresh path resolution on the generic executor. The main actor
+        // only takes a value snapshot, even for projects on external volumes.
+        nonisolated func prepareRecipe() async throws -> String {
+            try Task.checkCancellation()
+            guard let schema else { throw DeepSkyRecipeError.unsupportedVersion }
+            let lights = assets.compactMap { $0.role == .light ? $0.originalURL : nil }
+            let recipe = try settings.includingCalibrationAssets(assets).recipe(schema: schema, inputs: lights)
+            try Task.checkCancellation()
+            return recipe
+        }
+
+        @MainActor
+        func inspect(after previous: Self?, using check: (String, URL) async throws -> DeepSkyResourcePlan) async throws -> DeepSkyResourcePlan {
+            // Coalesce automatic edits. Opening and explicitly refreshing
+            // the popover should start the header check immediately.
+            if debouncesChanges(after: previous) { try await Task.sleep(for: .milliseconds(350)) }
+            let recipe = try await prepareRecipe()
+            try Task.checkCancellation()
+            let plan = try await check(recipe, destination)
+            try Task.checkCancellation()
+            return plan
         }
     }
     var body: some View {
         // The full-workflow estimate opens every input header. The closed
         // popover must not construct a recipe or start any of that I/O.
         let destination = model.deepSkyWorkingDirectory
-        let request = Request(expanded: expanded && !model.isProcessing, destination: destination,
-                              refresh: refresh, recipe: try? model.deepSkyRecipeText())
-        let currentPlan = expanded ? (completedRequest == request ? plan : nil) : plan
-        let issues = currentPlan.map { $0.issues.count + ($0.diskSpaceNeedsAttention ? 1 : 0) } ?? (error == nil ? 0 : 1)
+        let configuration = Request(project: model.project, schema: model.deepSkySchema, destination: destination, refresh: refresh)
+        let request = expanded && !model.isProcessing ? configuration : nil
+        let currentPlan = completedRequest == configuration ? inspection : nil
+        let issues = currentPlan.map { $0.issues.count + ($0.diskSpaceNeedsAttention ? 1 : 0) }
+            ?? (completedRequest == configuration && error != nil ? 1 : 0)
+        let hasLights = model.project.assets.contains { $0.role == .light }
         Button { expanded.toggle() } label: {
             HStack(spacing: 5) {
                 Label(chinese ? "预检" : "Preflight", systemImage: issues > 0 ? "exclamationmark.triangle" : "checklist")
@@ -38,9 +78,9 @@ struct DeepSkyPreflightView: View {
             }
             .foregroundStyle(issues > 0 ? PhotonStackTheme.warning : PhotonStackTheme.textPrimary)
         }
-        .disabled(model.isProcessing || model.lightAssets.isEmpty)
+        .disabled(model.isProcessing || !hasLights)
         .help(model.isProcessing ? (chinese ? "任务进行中" : "A task is running") :
-              model.lightAssets.isEmpty ? (chinese ? "请先导入亮场" : "Import light frames first") :
+              !hasLights ? (chinese ? "请先导入亮场" : "Import light frames first") :
               (chinese ? "检查文件头与磁盘空间；徽标为最近检查的快照" : "Check headers and disk space; the badge reflects the last check"))
         .accessibilityIdentifier("deep-sky.preflight")
         .popover(isPresented: $expanded, arrowEdge: .bottom) {
@@ -98,11 +138,13 @@ struct DeepSkyPreflightView: View {
                             Text(summary(plan: nil, request: request)).foregroundStyle(.secondary)
                         }
                     }.font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+                        .onGeometryChange(for: CGFloat.self) { geometry in
+                            min(240, max(128, ceil(geometry.size.height)))
+                        } action: { viewportHeight = $0 }
                 }
-                // Keep the viewport stable while the short loading message is
-                // replaced by the estimate. A maxHeight alone lets the popover
-                // retain its initial one-line viewport and clip the statistics.
-                .frame(height: 240)
+                // Reserve space for the metrics before the header check finishes.
+                // A maximum alone lets AppKit retain the one-line loading height.
+                .frame(height: viewportHeight)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("deep-sky.preflight.content")
                 Divider()
@@ -112,9 +154,9 @@ struct DeepSkyPreflightView: View {
                         .lineLimit(2).truncationMode(.middle).help(destination.path)
                     Spacer(minLength: 8)
                     Button(chinese ? "重新检查" : "Check again") { refresh += 1 }
-                        .disabled(checking || request?.recipe == nil)
+                        .disabled(checking || request?.schema == nil)
                         .help(checking ? (chinese ? "正在读取文件头" : "Reading headers") :
-                              request?.recipe == nil ? (chinese ? "处理参数尚未就绪或需要修正" : "Settings are not ready or need correction") :
+                              request?.schema == nil ? (chinese ? "处理参数尚未就绪或需要修正" : "Settings are not ready or need correction") :
                               (chinese ? "重新读取文件头与可用空间" : "Read headers and available space again"))
                         .accessibilityIdentifier("deep-sky.preflight-refresh")
                 }
@@ -123,14 +165,15 @@ struct DeepSkyPreflightView: View {
         }
         .background { ReviewPopoverEscapeGuard(isPresented: $expanded).frame(width: 0, height: 0) }
         .task(id: request) {
-            guard let request, let recipe = request.recipe else { checking = false; return }
+            guard let request, request.schema != nil else { lastAttempt = nil; checking = false; return }
+            let previous = lastAttempt
+            lastAttempt = request
             guard completedRequest != request else { checking = false; return }
-            checking = true; completedRequest = nil; plan = nil; error = nil
+            checking = true; completedRequest = nil; inspection = nil; error = nil
             do {
-                try await Task.sleep(for: .milliseconds(350))
-                let value = try await model.inspectDeepSkyResources(recipe: recipe, destination: request.destination)
+                let value = try await request.inspect(after: previous, using: model.inspectDeepSkyResources)
                 try Task.checkCancellation()
-                plan = value; completedRequest = request; checking = false
+                inspection = value; completedRequest = request; checking = false
             } catch is CancellationError {
                 // A replacement task owns loading; closing retains only completed snapshots.
             } catch {
@@ -139,18 +182,12 @@ struct DeepSkyPreflightView: View {
                 completedRequest = request; checking = false
             }
         }
-        .onChange(of: model.project.id) { _, _ in invalidate() }
-        .onChange(of: model.project.assets) { _, _ in invalidate() }
-        .onChange(of: model.project.deepSkySettings?.values) { _, _ in invalidate() }
-        .onChange(of: model.project.deepSkySettings?.overrides) { _, _ in invalidate() }
-        .onChange(of: destination) { _, _ in invalidate() }
+        .onChange(of: configuration) { _, updated in
+            if let completedRequest, completedRequest != updated {
+                self.completedRequest = nil; inspection = nil; error = nil
+            }
+        }
         .onChange(of: model.isProcessing) { _, busy in if busy { expanded = false } }
-    }
-
-    private func invalidate() {
-        plan = nil; completedRequest = nil; error = nil
-        // If open, restart even when a changed asset does not alter the recipe text.
-        refresh += 1
     }
 
     private func summary(plan: DeepSkyResourcePlan?, request: Request?) -> String {
@@ -161,7 +198,7 @@ struct DeepSkyPreflightView: View {
                 : "Plan ≈ \(bytes(plan.plannedDiskBytes)) · \(bytes(plan.availableBytes)) available"
         }
         if checking { return chinese ? "正在读取文件头…" : "Reading headers…" }
-        if request.recipe == nil { return chinese ? "处理参数尚未就绪或需要修正" : "Settings are not ready or need correction" }
+        if request.schema == nil { return chinese ? "处理参数尚未就绪或需要修正" : "Settings are not ready or need correction" }
         return chinese ? "资源估算待检查" : "Resource estimate pending"
     }
 

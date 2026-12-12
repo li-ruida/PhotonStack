@@ -14,6 +14,13 @@ final class InteractiveCurvePreview: ObservableObject {
     @Published var frame: Frame?
 }
 
+protocol PhotoAdjustmentPreviewRendering: Sendable {
+    func preview(input: URL, adjustments: PhotoAdjustments, warnings: PhotoClippingWarnings,
+                 preciseWarnings: Bool) async throws -> (image: CGImage, sourceSize: CGSize)
+}
+
+extension PhotoAdjustmentRenderer: PhotoAdjustmentPreviewRendering {}
+
 @MainActor
 final class PhotoAdjustmentPreview: ObservableObject {
     struct Frame {
@@ -24,11 +31,15 @@ final class PhotoAdjustmentPreview: ObservableObject {
     }
     @Published private(set) var frame: Frame?
     @Published private(set) var errorMessage: String?
-    private var pending: (URL, PhotoAdjustments, PhotoClippingWarnings)?
+    private var pending: (input: URL, settings: PhotoAdjustments, warnings: PhotoClippingWarnings)?
     private var task: Task<Void, Never>?
-    private var renderer: PhotoAdjustmentRenderer?
+    private var renderer: (any PhotoAdjustmentPreviewRendering)?
     private var refinement: Task<Void, Never>?
     private var generation = 0
+
+    init(renderer: (any PhotoAdjustmentPreviewRendering)? = nil) {
+        self.renderer = renderer
+    }
 
     func schedule(input: URL, settings: PhotoAdjustments, warnings: PhotoClippingWarnings = []) {
         generation += 1
@@ -41,23 +52,25 @@ final class PhotoAdjustmentPreview: ObservableObject {
         task = Task {
             // Consume the most recent slider state per frame. Only one render
             // is active even when pointer events arrive faster than the GPU.
-            while !Task.isCancelled, pending != nil {
+            while !Task.isCancelled, let (source, values, warnings) = pending {
+                pending = nil
+                let revision = generation
                 do {
-                    guard let (source, values, warnings) = pending else { break }
-                    pending = nil
-                    let revision = generation
                     let preview = try await renderer.preview(input: source, adjustments: values, warnings: warnings,
                                                              preciseWarnings: false)
                     try Task.checkCancellation()
-                    guard revision == generation else { continue }
+                    // While dragging, completed frames for this source and
+                    // overlay remain useful even when a newer value is queued.
+                    if let pending, pending.input != source || pending.warnings != warnings { continue }
                     frame = Frame(input: source, settings: values, image: preview.image, sourceSize: preview.sourceSize)
                     if errorMessage != nil { errorMessage = nil }
-                    if !warnings.isEmpty {
+                    if !warnings.isEmpty, revision == generation {
                         refinement = Task {
                             defer { if revision == generation { refinement = nil } }
                             do {
                                 try await Task.sleep(for: .milliseconds(200))
-                                let precise = try await renderer.preview(input: source, adjustments: values, warnings: warnings)
+                                let precise = try await renderer.preview(input: source, adjustments: values, warnings: warnings,
+                                                                        preciseWarnings: true)
                                 try Task.checkCancellation()
                                 guard revision == generation else { return }
                                 frame = Frame(input: source, settings: values, image: precise.image, sourceSize: precise.sourceSize)
@@ -69,6 +82,7 @@ final class PhotoAdjustmentPreview: ObservableObject {
                     }
                 } catch {
                     guard !Task.isCancelled else { return }
+                    guard revision == generation else { continue }
                     frame = nil
                     errorMessage = error.localizedDescription
                 }

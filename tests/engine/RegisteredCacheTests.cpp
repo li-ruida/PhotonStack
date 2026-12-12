@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
+#include <utility>
 using namespace photonstack;
 namespace fs = std::filesystem;
 void require(bool ok) { if (!ok) throw std::runtime_error("Registered RAM cache regression"); }
@@ -27,8 +28,10 @@ int main() {
         diskPaths.push_back(root/("disk"+std::to_string(f)));
         mixedPaths.push_back(root/("mixed"+std::to_string(f)));
         require(detail::writeRegisteredFrame(diskPaths.back(),image,true,a).ok);
-        require(detail::writeRegisteredFrame(mixedPaths.back(),image,true,b,f%2==0).ok);
+        const auto* allocation = image.pixels.data();
+        require(detail::writeRegisteredFrame(mixedPaths.back(),std::move(image),true,b,f%2==0).ok);
         require(bool(b.resident)==(f%2==0));
+        require((b.resident ? b.resident->data() : image.pixels.data()) == allocation);
         require(fs::exists(mixedPaths.back())==(f%2!=0));
         disk.push_back(a);mixed.push_back(b);
     }

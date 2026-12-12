@@ -114,6 +114,7 @@ public struct PhotonStackRootView: View {
     @SceneStorage("workspace.inspector.visible") private var inspectorPresented = true
     @SceneStorage("workspace.inspector.width") private var storedInspectorWidth = 340.0
     @State private var consoleRequest: UUID?
+    @State private var assetSearchRequested = false
     @State private var comparingFromInspector = false
     @State private var comparisonAvailable = false
     @State private var isExportSettingsPresented = false
@@ -149,7 +150,8 @@ public struct PhotonStackRootView: View {
 
     private var workspaceLayout: some View {
         NavigationSplitView(columnVisibility: $sidebarVisibility) {
-            AssetSidebar(model: model, onImportFiles: startImportFiles, onImportFolder: startImportFolder)
+            AssetSidebar(model: model, onImportFiles: startImportFiles, onImportFolder: startImportFolder,
+                         searchRequested: $assetSearchRequested)
         } detail: {
             VStack(spacing: 0) {
                 if let error = model.errorMessage, !error.isEmpty {
@@ -316,10 +318,16 @@ public struct PhotonStackRootView: View {
     #if os(macOS)
     private var layoutActions: WorkspaceLayoutActions {
         WorkspaceLayoutActions(
-            canPerform: { !model.project.assets.isEmpty && layoutKeyboard.acceptsCommands },
+            isEnabled: !model.project.assets.isEmpty && layoutKeyboard.windowAcceptsCommands,
             focusMode: focusMode,
             sidebarVisible: sidebarVisibility != .detailOnly,
             inspectorVisible: inspectorPresented && !focusMode,
+            searchAssets: {
+                guard layoutKeyboard.acceptsCommands, !model.project.assets.isEmpty else { return }
+                exitFocusMode()
+                sidebarVisibility = .all
+                assetSearchRequested = true
+            },
             toggleSidebar: {
                 guard layoutKeyboard.acceptsCommands else { return }
                 let showSidebar = sidebarVisibility == .detailOnly
@@ -335,7 +343,7 @@ public struct PhotonStackRootView: View {
             },
             toggleFocus: { if layoutKeyboard.acceptsCommands { toggleFocusMode() } },
             exitFocus: exitFocusMode,
-            showConsole: showConsole)
+            showConsole: { if layoutKeyboard.acceptsCommands { showConsole() } })
     }
     #endif
 

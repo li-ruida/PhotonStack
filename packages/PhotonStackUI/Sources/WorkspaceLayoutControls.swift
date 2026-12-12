@@ -2,6 +2,7 @@ import PhotonStackAppCore
 import SwiftUI
 #if os(macOS)
 import AppKit
+import Combine
 #endif
 
 struct WorkspaceExportToast: Identifiable {
@@ -11,16 +12,16 @@ struct WorkspaceExportToast: Identifiable {
 
 #if os(macOS)
 struct WorkspaceLayoutActions {
-    var canPerform: () -> Bool
+    var isEnabled: Bool
     var focusMode: Bool
     var sidebarVisible: Bool
     var inspectorVisible: Bool
+    var searchAssets: () -> Void
     var toggleSidebar: () -> Void
     var toggleInspector: () -> Void
     var toggleFocus: () -> Void
     var exitFocus: () -> Void
     var showConsole: () -> Void
-    var isEnabled: Bool { canPerform() }
 }
 
 private struct WorkspaceLayoutActionsKey: FocusedValueKey { typealias Value = WorkspaceLayoutActions }
@@ -46,6 +47,11 @@ public struct PhotonStackWorkspaceCommands: Commands {
     }
 
     public var body: some Commands {
+        CommandGroup(after: .textEditing) {
+            Button(text("搜索素材", "Search Assets")) { layout?.searchAssets() }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(layout?.isEnabled != true)
+        }
         CommandGroup(after: .sidebar) {
             Button(text("切换侧边栏", "Toggle Sidebar")) { layout?.toggleSidebar() }
                 .keyboardShortcut("s", modifiers: [.control, .command])
@@ -99,35 +105,56 @@ public struct PhotonStackWorkspaceCommands: Commands {
 @MainActor
 final class WorkspaceLayoutKeyboardController: ObservableObject {
     weak var view: NSView?
+    @Published private(set) var windowAcceptsCommands = false
+
     var acceptsCommands: Bool {
         guard let window = view?.window, window === NSApp.keyWindow,
               window.attachedSheet == nil else { return false }
         return true
+    }
+
+    func refreshWindowState() {
+        let enabled = acceptsCommands
+        if enabled != windowAcceptsCommands { windowAcceptsCommands = enabled }
     }
 }
 
 struct WorkspaceLayoutKeyboardBridge: NSViewRepresentable {
     let controller: WorkspaceLayoutKeyboardController
     let actions: WorkspaceLayoutActions
-    func makeNSView(context: Context) -> WorkspaceLayoutKeyboardView { WorkspaceLayoutKeyboardView() }
-    func updateNSView(_ view: WorkspaceLayoutKeyboardView, context: Context) {
+    func makeNSView(context: Context) -> WorkspaceLayoutKeyboardView {
+        let view = WorkspaceLayoutKeyboardView()
+        view.controller = controller
         controller.view = view
+        return view
+    }
+    func updateNSView(_ view: WorkspaceLayoutKeyboardView, context: Context) {
         view.actions = actions
     }
     static func dismantleNSView(_ view: WorkspaceLayoutKeyboardView, coordinator: ()) { view.stop() }
 }
 
 final class WorkspaceLayoutKeyboardView: NSView {
+    weak var controller: WorkspaceLayoutKeyboardController?
     var actions: WorkspaceLayoutActions?
     private var monitor: Any?
+    private var windowChanges: AnyCancellable?
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         stop()
-        guard window != nil else { return }
+        Task { @MainActor [weak controller] in controller?.refreshWindowState() }
+        guard let window else { return }
+        // A sheet can close without any document change. Revalidate the
+        // menu once AppKit has finished changing the key window and sheet.
+        let names = [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                     NSWindow.willBeginSheetNotification, NSWindow.didEndSheetNotification]
+        windowChanges = Publishers.MergeMany(names.map { NotificationCenter.default.publisher(for: $0, object: window) })
+            .receive(on: DispatchQueue.main)
+            .sink { [weak controller] _ in controller?.refreshWindowState() }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, event.window === self.window,
-                  let actions = self.actions, actions.isEnabled,
+                  let actions = self.actions, actions.isEnabled, self.controller?.acceptsCommands == true,
                   !(self.window?.firstResponder is NSTextView),
                   !(self.window?.firstResponder is NSTextField),
                   event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else { return event }
@@ -143,6 +170,7 @@ final class WorkspaceLayoutKeyboardView: NSView {
         }
     }
     func stop() {
+        windowChanges = nil
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
     }

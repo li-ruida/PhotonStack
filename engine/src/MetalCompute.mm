@@ -332,15 +332,16 @@ kernel void calibration(device const float4* light [[buffer(0)]], device float4*
     if (p.clampNegative && all(isfinite(v.rgb))) v.rgb = max(v.rgb, 0.f);
     storeFinite(output, i, a > 1.e-6f ? float4(v.rgb,a) : float4(0), invalid);
 }
-// One SIMD group per pixel/channel. Keep at most eight frame samples per
-// lane in registers; frame-major reads keep the CPU tile layout unchanged.
+// One SIMD group per pixel/channel. Specialize the samples per lane to
+// avoid scanning empty slots on every median and MAD search iteration.
 // Q24 represents the near-unit binary32 coverage weights exactly.
 uint warpSum(uint x) { return simd_sum(x); }
-// Four exact 16-bit partial sums avoid overflow in SIMD collectives on
-// hardware that only implements native 32-bit SIMD reductions.
+// The kernels require 32 lanes. Each 27-bit limb can therefore be summed
+// exactly with a native 32-bit collective (32 * (2^27 - 1) < 2^32).
 ulong warpSum(ulong x) {
-    return ulong(simd_sum(uint(x & 65535ul))) + (ulong(simd_sum(uint((x >> 16) & 65535ul))) << 16)
-         + (ulong(simd_sum(uint((x >> 32) & 65535ul))) << 32) + (ulong(simd_sum(uint(x >> 48))) << 48);
+    constexpr ulong mask = (1ul << 27) - 1;
+    return ulong(simd_sum(uint(x & mask))) + (ulong(simd_sum(uint((x >> 27) & mask))) << 27)
+         + (ulong(simd_sum(uint(x >> 54))) << 54);
 }
 uint warpMax(uint x) { return simd_max(x); }
 ulong warpMax(ulong x) {
@@ -453,16 +454,22 @@ void winsorCenters(device const float4* input, device float2* output, constant u
 kernel void winsor(device const float4* input [[buffer(0)]], device float2* output [[buffer(1)]],
                    constant uint4& shape [[buffer(2)]], device const float* weights [[buffer(3)]],
                    uint tid [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
-    winsorCenters<uint,8>(input, output, shape, weights, tid, lane, 16777216.f);
+    const float scale = 16777216.f;
+    if (shape.y <= 32) winsorCenters<uint,1>(input,output,shape,weights,tid,lane,scale);
+    else if (shape.y <= 64) winsorCenters<uint,2>(input,output,shape,weights,tid,lane,scale);
+    else if (shape.y <= 128) winsorCenters<uint,4>(input,output,shape,weights,tid,lane,scale);
+    else winsorCenters<uint,8>(input,output,shape,weights,tid,lane,scale);
 }
 kernel void winsorWide(device const float4* input [[buffer(0)]], device float2* output [[buffer(1)]],
                        constant uint4& shape [[buffer(2)]], device const float* weights [[buffer(3)]],
                        uint tid [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
     const float scale = 1099511627776.f;
     if (shape.y <= 32) winsorCenters<ulong,1>(input,output,shape,weights,tid,lane,scale);
+    else if (shape.y <= 64) winsorCenters<ulong,2>(input,output,shape,weights,tid,lane,scale);
     else if (shape.y <= 128) winsorCenters<ulong,4>(input,output,shape,weights,tid,lane,scale);
     else if (shape.y <= 256) winsorCenters<ulong,8>(input,output,shape,weights,tid,lane,scale);
     else if (shape.y <= 512) winsorCenters<ulong,16>(input,output,shape,weights,tid,lane,scale);
+    else if (shape.y <= 768) winsorCenters<ulong,24>(input,output,shape,weights,tid,lane,scale);
     else winsorCenters<ulong,32>(input,output,shape,weights,tid,lane,scale);
 }
 // Large stacks scan the resident tile instead of retaining one register per

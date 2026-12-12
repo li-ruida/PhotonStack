@@ -20,6 +20,7 @@ var checkpoints: [String] = []
 var canvasFocusEvidence: [[String: Any]] = []
 var gestureEvidence: [[String: Any]] = []
 var heldKeys: Set<CGKeyCode> = []
+var heldMousePoint: CGPoint?
 
 struct DriverFailure: Error, CustomStringConvertible { let description: String }
 typealias Snapshot = [String: Any]
@@ -103,10 +104,26 @@ func activate() throws {
     _ = app.activate(options: [])
     try wait("isolated QA to become active", timeout: 5) { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid }
 }
+// A system overlay can cover part of an AX frame while the QA app is active.
+func visiblePoint(in rect: CGRect) throws -> CGPoint {
+    let system = AXUIElementCreateSystemWide()
+    for y in [0.5, 0.85, 0.15] {
+        for x in [0.5, 0.85, 0.15] {
+            let point = CGPoint(x: rect.minX + rect.width * x, y: rect.minY + rect.height * y)
+            var hit: AXUIElement?
+            var owner: pid_t = 0
+            if AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
+               let hit, AXUIElementGetPid(hit, &owner) == .success, owner == pid {
+                return point
+            }
+        }
+    }
+    throw DriverFailure(description: "No exposed QA click point in \(rect)")
+}
 func click(_ node: AXUIElement) throws {
     guard let rect = frame(node) else { throw DriverFailure(description: "AX target has no visible frame") }
     try activate()
-    let point = CGPoint(x: rect.midX, y: rect.midY)
+    let point = try visiblePoint(in: rect)
     let evidence: [String: Any] = [
         "kind": "click", "identifier": attribute(node, kAXIdentifierAttribute) as? String ?? "",
         "role": attribute(node, kAXRoleAttribute) as? String ?? "", "labels": labels(node),
@@ -209,6 +226,8 @@ func mouse(_ kind: CGEventType, at point: CGPoint) throws {
     let event = CGEvent(mouseEventSource: nil, mouseType: kind, mouseCursorPosition: point, mouseButton: .left)
     event?.flags = []
     event?.post(tap: .cghidEventTap)
+    if kind == .leftMouseDown || kind == .leftMouseDragged { heldMousePoint = point }
+    if kind == .leftMouseUp { heldMousePoint = nil }
 }
 func snapshot(_ name: String) throws -> Snapshot {
     let output = URL(fileURLWithPath: base + "-" + name + ".json")
@@ -350,23 +369,37 @@ func mark(_ code: CGKeyCode, named name: String, expected: String, baseline: Sna
           "Table command changes only the intended path to \(expected), retaining its selection and processing input")
     return after
 }
-func awaitPreflight(_ phase: String, expectedHeaders: Int) throws {
-    try wait("preflight \(phase) checking transition", timeout: 5) {
-        find("deep-sky.preflight-refresh").map { attribute($0, kAXEnabledAttribute) as? Bool == false } ?? false
+func awaitPreflight(_ phase: String, expectedHeaders: Int, total: Int) throws {
+    var completed: String?
+    try wait("preflight \(phase) completed \(expectedHeaders) / \(total) headers", timeout: 45) {
+        guard let refresh = find("deep-sky.preflight-refresh"),
+              attribute(refresh, kAXEnabledAttribute) as? Bool == true,
+              let result = find("deep-sky.preflight.completed") else { return false }
+        completed = (labels(result) + [value(result)]).first { $0.contains("\(expectedHeaders) / \(total)") }
+        return completed != nil
     }
-    try wait("preflight \(phase) finished", timeout: 45) {
-        find("deep-sky.preflight-refresh").map { attribute($0, kAXEnabledAttribute) as? Bool == true } ?? false
+    preflightEvidence.append(["phase": phase, "completedHeaderText": completed ?? ""])
+}
+
+// Only move a generated source inside this QA bundle's private fixture root.
+// A changed header count proves a fresh CLI check even when all seven headers
+// were read before the first accessibility poll.
+func withUnavailableReviewFixture(_ input: String, action: () throws -> Void) throws {
+    let source = URL(fileURLWithPath: input).resolvingSymlinksInPath()
+    guard let app = NSRunningApplication(processIdentifier: pid), app.bundleIdentifier == "dev.photonstack.qualityqa",
+          let bundleURL = app.bundleURL, let bundle = Bundle(url: bundleURL),
+          let root = bundle.object(forInfoDictionaryKey: "PhotonStackQADataRoot") as? String,
+          source.path.hasPrefix(URL(fileURLWithPath: root).resolvingSymlinksInPath().path + "/"),
+          source.lastPathComponent.hasPrefix("Synthetic-Nebula-Session-"), source.pathExtension.lowercased() == "fits" else {
+        throw DriverFailure(description: "Unexpected QA preflight fixture")
     }
-    let strings = descendants(application).flatMap { labels($0) + [value($0)] }
-    if let failure = strings.first(where: { $0.contains("Resource estimate unavailable:") || $0.contains("暂时无法估算资源：") }) {
-        throw DriverFailure(description: "Preflight failed instead of completing: " + failure)
+    let offline = source.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+    try files.moveItem(at: source, to: offline)
+    do { try action() } catch {
+        try files.moveItem(at: offline, to: source)
+        throw error
     }
-    guard let completed = strings.first(where: {
-        ($0.contains("Read ") && $0.contains(" headers; capacity")) || ($0.contains("已读取 ") && $0.contains("个文件头"))
-    }), completed.contains("\(expectedHeaders) / \(expectedHeaders)") else {
-        throw DriverFailure(description: "Preflight enabled Refresh without the expected completed header-count evidence")
-    }
-    preflightEvidence.append(["phase": phase, "observedDisabledThenEnabled": true, "completedHeaderText": completed])
+    try files.moveItem(at: offline, to: source)
 }
 func preflightGeometry(_ phase: String) throws -> Bool {
     let ids = ["source", "temporary", "output", "available"].map { "deep-sky.preflight.metric." + $0 }
@@ -669,7 +702,7 @@ func perform() throws {
           ["reference-space-before", "reference-space-held", "reference-space-released"],
           "Focused Space displays different actual reference pixels, restores current pixels on release, and preserves zoom/decisions/input")
     guard let rect = frame(try nativeReferenceControl()) else { throw DriverFailure(description: "Reference button has no frame") }
-    let point = CGPoint(x: rect.midX, y: rect.midY)
+    let point = try visiblePoint(in: rect)
     try mouse(.mouseMoved, at: point); Thread.sleep(forTimeInterval: 0.05)
     try mouse(.leftMouseDown, at: point); Thread.sleep(forTimeInterval: 0.05)
     let pointerHeld = try imageReady("reference-pointer-held")
@@ -754,7 +787,8 @@ func perform() throws {
     check("stack-popover-escape", quickPicker && flag(stackPopover, "attachedSheet") && flag(stackClosed, "attachedSheet") && find("stack-mode.quick-picker") == nil,
           ["stack-mode-popover", "stack-mode-popover-closed"], "Stack mode opens a popover; Escape closes only that popover")
     try press("deep-sky.preflight")
-    try awaitPreflight("open", expectedHeaders: frames(initial).count)
+    let totalHeaders = frames(initial).count
+    try awaitPreflight("open", expectedHeaders: totalHeaders, total: totalHeaders)
     let preflightVisible = try preflightGeometry("open")
     _ = try snapshot("preflight-completed")
     check("preflight-statistics-visible", preflightVisible, ["preflight-completed"],
@@ -762,8 +796,15 @@ func perform() throws {
     let methodWorks = try exercisePreflightMethod()
     check("preflight-method-disclosure", methodWorks, ["preflight-method-expanded", "preflight-method-collapsed"],
           "The correctly labelled native disclosure supports AXPress and actually expands then collapses without changing processing input or decisions")
+    try key(53)
+    try withUnavailableReviewFixture(chosenPath) {
+        try press("deep-sky.preflight")
+        try awaitPreflight("cached-reopen", expectedHeaders: totalHeaders, total: totalHeaders)
+        try press("deep-sky.preflight-refresh")
+        try awaitPreflight("refresh-missing", expectedHeaders: totalHeaders - 1, total: totalHeaders)
+    }
     try press("deep-sky.preflight-refresh")
-    try awaitPreflight("refresh", expectedHeaders: frames(initial).count)
+    try awaitPreflight("refresh", expectedHeaders: totalHeaders, total: totalHeaders)
     let refreshedVisible = try preflightGeometry("refresh")
     _ = try snapshot("preflight-refreshed")
     check("preflight-refreshed-statistics-visible", refreshedVisible, ["preflight-refreshed"],
@@ -786,7 +827,7 @@ func perform() throws {
 do { try perform() }
 catch { checks.append(["name": "driver", "status": "fail", "expectation": String(describing: error)]); fputs("FAIL driver: \(error)\n", stderr) }
 for code in Array(heldKeys) { try? event(code, down: false) }
-if let node = find("review.compare-reference"), let rect = frame(node) { try? mouse(.leftMouseUp, at: CGPoint(x: rect.midX, y: rect.midY)) }
+if let heldMousePoint { try? mouse(.leftMouseUp, at: heldMousePoint) }
 // Mutations touch only the isolated QA fixture. Restore by actual Undo actions;
 // never inject a model state just to make the final comparison pass.
 if mutationUndoCount > 0 {

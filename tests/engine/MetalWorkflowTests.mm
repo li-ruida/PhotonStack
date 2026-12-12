@@ -228,6 +228,31 @@ void automaticCalibratedFITS() {
     check(cpuMaster.ok && autoMaster.ok, "workflow master decoding");
     compare(cpuMaster.image, autoMaster.image, 2.e-5F);
 }
+void winsorLaneBoundaries() {
+    // Check both Q24 and Q40 near each specialization cut. Dropping the
+    // final frame in a partially filled lane would shift the median.
+    for (unsigned frames : {31, 32, 33, 64, 65, 128, 129, 240, 241, 512, 513, 768, 769, 1024}) {
+        constexpr unsigned pixels = 17;
+        PixelStorage tile(frames * pixels * 4);
+        for (unsigned f = 0; f < frames; ++f) for (unsigned p = 0; p < pixels; ++p) {
+            auto* sample = tile.data() + (f * pixels + p) * 4;
+            for (unsigned c = 0; c < 3; ++c) sample[c] = float(p + 50 * c + f);
+            sample[3] = 1;
+        }
+        for (bool weighted : {false, true}) {
+            std::vector<float> weights(weighted ? frames : 0, 1.F), centers;
+            check(detail::metalWinsorCenters(tile, pixels, frames, weights, centers), "Metal centers unavailable");
+            check(centers.size() == pixels * 6, "Metal center shape");
+            for (unsigned p = 0; p < pixels; ++p) for (unsigned c = 0; c < 3; ++c) {
+                const auto i = 2 * (3 * p + c);
+                check(centers[i] == p + 50 * c + .5F * (frames - 1), "lane boundary median");
+                check(centers[i + 1] == (frames % 2 ? float((frames + 1) / 4) : frames * .25F),
+                      "lane boundary MAD");
+            }
+        }
+    }
+}
+
 void curves(detail::StageProfile& profile) {
     ImageBuffer image;
     image.width = 2049; image.height = 1025;
@@ -281,6 +306,7 @@ int main() {
         detail::StageProfile profile;
         calibrationAndRegistration(profile);
         curves(profile);
+        winsorLaneBoundaries();
         weightedSequence(profile, 711);
         weightedSequence(profile, 1297);
         automaticCalibratedFITS();

@@ -51,6 +51,8 @@ int main(int argc, char**) {
                     (f == 0 && p % 11 == 0 ? 1000 : 0) - (f == 3 && p % 13 == 0 ? 500 : 0);
             // Fully absent pixels, sparse edges and fractional coverage.
             a.pixels[p * 4 + 3] = p % 137 == 0 ? 0 : p % 19 == 0 && f > 3 ? 0 : f % 3 == 0 ? .5F : 1;
+            // Force scattered Q24 fallbacks mixed with GPU-resolved pixels.
+            if (!benchmark && f == 2 && p % 5 == 1) a.pixels[p * 4 + 3] = .1F;
         }
         paths.push_back(root / (std::to_string(f) + ".fits"));
         require(FitsCodec().write(a, paths.back()).ok);

@@ -74,6 +74,7 @@ Options:
   --recipe                Load processing settings and optional input paths.
   --output-dir            Write results to a new or empty directory.
   --analyze-only          Measure and select frames without stacking or finishing.
+  --analysis-cache        Reuse a previous analysis-cache.bin (with .sha256 sidecar); invalid caches recompute.
   --analysis-workers      Concurrent frame analysis; 0 is memory-aware automatic (default).
   --stack-workers         Robust stack-combine workers; 0 is automatic (default).
   --gpu-acceleration      Select Metal or CPU when no compute backend is specified.
@@ -115,6 +116,10 @@ void schema() {
 std::string report(const DeepSkyWorkflowResult& r, const DeepSkyRecipe& recipe, bool analysisOnly) {
     std::ostringstream out; out << std::setprecision(10);
     out << "{\"type\":" << json(r.ok ? "complete" : "error") << ",\"command\":\"deep-sky\",\"version\":1,\"success\":" << boolean(r.ok)
+        << ",\"analysisReused\":" << boolean(r.analysisReused)
+        << ",\"analysisCache\":" << json(r.analysisCache.string())
+        << ",\"analysisCacheStatus\":" << json(r.analysisCacheStatus)
+        << ",\"analysisCacheMessage\":" << json(r.analysisCacheMessage)
         << ",\"masterReused\":" << boolean(r.masterReused) << ",\"analysisOnly\":" << boolean(analysisOnly) << ",\"inputCount\":" << recipe.inputs.size()
         << ",\"selectedCount\":" << r.selectedCount << ",\"referenceIndex\":" << r.referenceIndex
         << ",\"recipe\":" << json(recipe.serialize()) << ",\"errorCode\":" << json(r.errorCode) << ",\"message\":" << json(r.message)
@@ -288,7 +293,7 @@ int runDeepSkyCommand(const std::vector<std::string>& args) {
             std::cout << "],\"recipe\":" << json(recipe.serialize()) << "}\n";
             return 0;
         }
-        fs::path recipePath, output, inputDirectory, defaultPath, fromMaster;
+        fs::path recipePath, output, inputDirectory, defaultPath, fromMaster, analysisCache;
         bool analysisOnly = false, preflight = false;
         std::optional<std::size_t> analysisWorkers, stackWorkers;
         std::optional<bool> gpuAcceleration;
@@ -303,6 +308,7 @@ int runDeepSkyCommand(const std::vector<std::string>& args) {
             const auto value = args[++i];
             if (key == "--recipe") recipePath = value;
             else if (key == "--from-master") fromMaster = value;
+            else if (key == "--analysis-cache") analysisCache = fs::absolute(value).lexically_normal();
             else if (key == "--output-dir") output = value;
             else if (key == "--input") inputDirectory = value;
             else if (key == "--write-default-recipe") defaultPath = value;
@@ -329,7 +335,7 @@ int runDeepSkyCommand(const std::vector<std::string>& args) {
             recipe.inputs = directoryInputs(inputDirectory);
         }
         if (!defaultPath.empty()) {
-            if (!recipePath.empty() || !output.empty() || analysisOnly || preflight || !fromMaster.empty() ||
+            if (!recipePath.empty() || !output.empty() || analysisOnly || preflight || !fromMaster.empty() || !analysisCache.empty() ||
                 analysisWorkers.has_value() || stackWorkers.has_value() || (gpuAcceleration.has_value() || computeBackend.has_value()))
                 throw std::invalid_argument("Default recipe writing cannot be combined with a run");
             saveNew(defaultPath, recipe.serialize());
@@ -342,7 +348,7 @@ int runDeepSkyCommand(const std::vector<std::string>& args) {
         recipe = DeepSkyRecipe::parse(recipe.serialize(), fs::current_path());
         output = fs::absolute(output).lexically_normal();
         if (preflight) {
-            if (analysisOnly || !fromMaster.empty() || analysisWorkers.has_value() || stackWorkers.has_value() ||
+            if (analysisOnly || !fromMaster.empty() || !analysisCache.empty() || analysisWorkers.has_value() || stackWorkers.has_value() ||
                 (gpuAcceleration.has_value() || computeBackend.has_value()))
                 throw std::invalid_argument("--preflight estimates the full light workflow and cannot be combined with run worker overrides");
             std::cout << inspectDeepSkyPlan(recipe, output).json();
@@ -350,12 +356,13 @@ int runDeepSkyCommand(const std::vector<std::string>& args) {
         }
         if (fs::exists(output) && (!fs::is_directory(output) || !fs::is_empty(output))) throw std::invalid_argument("Output directory must be new or empty");
         recipe.options.analysisOnly = analysisOnly;
+        recipe.options.analysisCache = analysisCache;
         recipe.options.analysisWorkers = analysisWorkers.value_or(0);
         recipe.options.stack.combineWorkers = stackWorkers.value_or(0);
         recipe.options.computeBackend = computeBackend.value_or(gpuAcceleration.has_value()
             ? (*gpuAcceleration ? ComputeBackend::Metal : ComputeBackend::CPU) : ComputeBackend::Automatic);
         recipe.options.gpuAcceleration = recipe.options.computeBackend != ComputeBackend::CPU && gpuAcceleration.value_or(true);
-        if (!fromMaster.empty() && (analysisOnly || !inputDirectory.empty() || recipePath.empty()))
+        if (!fromMaster.empty() && (analysisOnly || !inputDirectory.empty() || recipePath.empty() || !analysisCache.empty()))
             throw std::invalid_argument("--from-master requires a recipe and cannot analyze or import lights");
         const auto progress = [](const std::string& stage, double fraction, std::size_t frame, std::size_t total) {
                 std::cout << "{\"type\":\"progress\",\"task\":\"deep-sky\",\"command\":\"deep-sky\",\"stage\":" << json(stage)

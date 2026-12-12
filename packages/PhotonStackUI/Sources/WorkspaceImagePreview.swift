@@ -26,6 +26,7 @@ struct PhotonStackPreview: View {
     @State private var hasDraft = false
     @State private var hasCurve = false
     @State private var showResultComparison = false
+    @State private var reload = 0
     @State private var comparisonLookup: ComparisonLookup?
     private var chinese: Bool { model.language == .simplifiedChinese }
 
@@ -43,7 +44,7 @@ struct PhotonStackPreview: View {
     }
 
     var body: some View {
-        CanvasHUD(info: info, chinese: chinese, zoomPercent: magnification * 100,
+        CanvasHUD(info: info, chinese: chinese, zoomPercent: magnification * 100, isFitting: fitToWindow,
                   isActualSize: !fitToWindow && abs(magnification - 1) < 0.001,
                   isComparing: Binding(get: { isComparing }, set: { comparing = $0 }),
                   background: Binding(get: { model.canvasBackground }, set: { model.setCanvasBackground($0) }),
@@ -52,7 +53,8 @@ struct PhotonStackPreview: View {
                   sourceMenu: AnyView(sourceMenu),
                   onCompareResults: model.isProcessing ? nil : { showResultComparison = true },
                   provenanceIdentifier: isScientific(displayedURL) ? "workspace.single-frame-preview" : nil,
-                  pixelReading: pixelReading, loadingLabel: loadingLabel, progress: model.progressFraction) {
+                  pixelReadout: AnyView(CanvasPixelReadout(pixels: interaction.pixels, chinese: chinese)),
+                  loadingLabel: loadingLabel, progress: model.progressFraction) {
             overlayMenu
         } content: {
             ZStack {
@@ -78,12 +80,24 @@ struct PhotonStackPreview: View {
                         .environment(\.colorScheme, .dark)
                 }
                 if let failure = interaction.loadFailure {
-                    ContentUnavailableView(chinese ? "无法读取图像" : "Unable to load image",
-                                           systemImage: "exclamationmark.triangle", description: Text(failure))
-                        .environment(\.colorScheme, .dark)
+                    ContentUnavailableView {
+                        Label(chinese ? "无法读取图像" : "Unable to load image", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(failure)
+                    } actions: {
+                        Button(chinese ? "重试" : "Retry") {
+                            if let url = displayedURL, isScientific(url) {
+                                scientificPreviews.invalidate(url.path, model: model)
+                            }
+                            interaction.loadFailure = nil
+                            reload += 1
+                        }
+                        .accessibilityIdentifier("workspace.image.retry")
+                    }
+                    .environment(\.colorScheme, .dark)
                 }
             }
-            .id(contentIdentity)
+            .id(contentIdentity + ":" + String(reload))
             .environment(\.canvasInteraction, interaction)
             .environment(\.canvasProvenance, requestedInfo)
         }
@@ -170,6 +184,7 @@ struct PhotonStackPreview: View {
         else if validDraft || validCurve { source = chinese ? "调整预览" : "Adjustment preview" }
         else if model.isShowingMosaicResult { source = chinese ? "拼接成片" : "Mosaic result" }
         else if model.isShowingMosaicPreview { source = chinese ? "拼接预览" : "Mosaic preview" }
+        else if model.isShowingCurrentResult { source = chinese ? "当前成片" : "Current result" }
         else if model.isShowingLatestDeepSkyResult { source = chinese ? "堆栈成片" : "Stack result" }
         else if model.isShowingSelectedOriginal || currentURL == model.selectedAsset?.originalURL { source = chinese ? "单张原片" : "Single frame" }
         else { source = chinese ? "预览" : "Preview" }
@@ -179,11 +194,6 @@ struct PhotonStackPreview: View {
                              dimensions: "", source: source, domain: chinese ? "显示域" : "Display")
     }
 
-    private var pixelReading: String? {
-        guard let pixel = interaction.pixel else { return nil }
-        return "x \(pixel.x)  y \(pixel.y)  \(chinese ? "显示 RGB" : "Display RGB") \(pixel.red) / \(pixel.green) / \(pixel.blue)"
-    }
-
     private var loadingLabel: String? {
         if model.isProcessing { return model.progressMessage ?? (chinese ? "处理中…" : "Processing…") }
         if model.isRawPreviewUpdating || interaction.loading { return chinese ? "更新预览…" : "Updating preview…" }
@@ -191,6 +201,12 @@ struct PhotonStackPreview: View {
     }
 
     @ViewBuilder private var sourceMenu: some View {
+        if model.currentResultURL != nil {
+            Button(chinese ? "当前成片" : "Current result") { model.showCurrentResult() }
+                .disabled(!model.canModifyProcessingConfiguration)
+                .help(chinese ? "返回最近的编辑结果" : "Return to the latest edited result")
+                .accessibilityIdentifier("workspace.preview-source.current")
+        }
         if model.latestDeepSkyResultURL != nil {
             Button(chinese ? "堆栈成片" : "Stack result") { model.showLatestDeepSkyResult() }
                 .disabled(!model.canModifyProcessingConfiguration)
@@ -241,7 +257,11 @@ struct PhotonStackPreview: View {
 
     private func fit() { fitToWindow = true }
     private func actualSize() { fitToWindow = false; magnification = 1 }
-    private func zoomOut() { fitToWindow = false; magnification = max(0.1, magnification / 1.25) }
+    private func zoomOut() {
+        guard !fitToWindow || magnification > 0.1 else { return }
+        fitToWindow = false
+        magnification /= 1.25
+    }
     private func zoomIn() { fitToWindow = false; magnification = min(8, magnification * 1.25) }
     private func toggleZoom() { if fitToWindow { actualSize() } else { fit() } }
     private var commands: CanvasCommandActions {
@@ -274,6 +294,21 @@ struct PhotonStackPreview: View {
         }
         guard let a = report(current), let b = report(reference) else { return nil }
         return ResultComparisonSources(currentReport: a, referenceReport: b)
+    }
+}
+
+private struct CanvasPixelReadout: View {
+    @ObservedObject var pixels: CanvasPixelState
+    let chinese: Bool
+
+    var body: some View {
+        if let pixel = pixels.reading {
+            Text("x \(pixel.x)  y \(pixel.y)  \(chinese ? "显示 RGB" : "Display RGB") \(pixel.red) / \(pixel.green) / \(pixel.blue)")
+                .font(.system(.caption2, design: .monospaced))
+                .padding(.horizontal, 8).padding(.vertical, 4).photonStackHUDSurface()
+                .accessibilityIdentifier("workspace.pixel-reading")
+                .allowsHitTesting(false)
+        }
     }
 }
 

@@ -1,4 +1,5 @@
 #include "photonstack/FitsCodec.hpp"
+#include "photonstack/ParallelRanges.hpp"
 #include "../../engine/src/DemosaicStarGuard.hpp"
 #include <algorithm>
 #include <chrono>
@@ -41,7 +42,7 @@ bool samePixels(const ImageReadResult& lhs, const ImageReadResult& rhs) {
 
 void checkAnalysisReplay(const std::filesystem::path& path) {
     const FitsCodec codec;
-    const int width = 256;
+    const int width = 640;
     ImageBuffer raw;
     raw.width = raw.height = width;
     raw.channels = 1; raw.format = PixelFormat::Float32Gray;
@@ -62,10 +63,15 @@ void checkAnalysisReplay(const std::filesystem::path& path) {
     FitsDecodeOptions options{.mode = FitsDecodeMode::Scientific, .maskNonFinitePixels = true,
         .debayer = true, .demosaic = FitsDemosaic::MalvarGuarded, .cfaInterpolationGains = gains};
 
-    detail::GuardReplay replay(100);
-    const auto reference = codec.read(path, options);
+    // Enough independent stars for parallel sky measurements. Compare
+    // every float with a single-worker run before checking replay.
+    detail::GuardReplay replay(128);
+    const auto reference = [&] {
+        detail::ScopedRangeWorkerLimit serial(1);
+        return codec.read(path, options);
+    }();
     require(samePixels(reference, detail::readAnalysisFits(path, options, replay)));
-    require(replay.ready() && !replay.replayedLastRead() && replay.apertureCount() > 1);
+    require(replay.ready() && !replay.replayedLastRead() && replay.apertureCount() >= 64);
     require(samePixels(reference, detail::readAnalysisFits(path, options, replay)));
     require(replay.replayedLastRead());
     detail::GuardReplay moved(std::move(replay));

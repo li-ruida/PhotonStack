@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 
 struct EditGraphSection: View {
     @ObservedObject var model: PhotonStackWorkspaceModel
+    @State private var expandedOperations: Set<EditOperation.ID> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -120,31 +121,34 @@ struct EditGraphSection: View {
                         }
 
                         let editableParameters = model.editableEditOperationParameters(for: operation)
-                        if let curveParameters = model.curveParameters(for: operation) {
-                            CurveNodePreviewView(points: curveParameters.curveEditorPoints)
-                                .frame(height: 54)
-                                .padding(.leading, 26)
-
-                            if let presetName = curvePresetName(for: operation) {
-                                LabeledContent(model.localized(.curvePreset), value: presetName)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .padding(.leading, 26)
-                            }
-                        }
-
-                        if editableParameters.isEmpty == false {
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 6)], alignment: .leading, spacing: 6) {
-                                ForEach(editableParameters) { parameter in
-                                    EditOperationParameterControl(
-                                        model: model,
-                                        operation: operation,
-                                        parameter: parameter,
-                                        onCommit: replayIfNeeded
-                                    )
+                        if !editableParameters.isEmpty || model.curveParameters(for: operation) != nil {
+                            DisclosureGroup(model.language == .simplifiedChinese ? "参数" : "Parameters",
+                                            isExpanded: Binding(
+                                                get: { expandedOperations.contains(operation.id) },
+                                                set: { expanded in
+                                                    if expanded { expandedOperations.insert(operation.id) }
+                                                    else { expandedOperations.remove(operation.id) }
+                                                })) {
+                                if let curveParameters = model.curveParameters(for: operation) {
+                                    CurveNodePreviewView(points: curveParameters.curveEditorPoints)
+                                        .frame(height: 54)
+                                    if let presetName = curvePresetName(for: operation) {
+                                        LabeledContent(model.localized(.curvePreset), value: presetName)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 8)], alignment: .leading, spacing: 8) {
+                                    ForEach(editableParameters) { parameter in
+                                        EditOperationParameterControl(model: model, operation: operation,
+                                            parameter: parameter, onCommit: replayIfNeeded)
+                                    }
+                                }
+                                .padding(.top, 6)
                             }
+                            .font(.caption2)
                             .padding(.leading, 26)
+                            .accessibilityIdentifier("history.parameters.\(operation.id)")
                         }
                     }
                     .font(.caption)
@@ -166,7 +170,7 @@ struct EditGraphSection: View {
     }
 }
 
-private struct EditOperationParameterControl: View {
+struct EditOperationParameterControl: View {
     @ObservedObject var model: PhotonStackWorkspaceModel
     let operation: EditOperation
     let parameter: EditableEditOperationParameter
@@ -205,22 +209,45 @@ private struct EditOperationParameterControl: View {
             .pickerStyle(.menu)
             .font(.caption2)
         case .decimal, .integer, .text:
-            TextField(title, text: $draft)
-                .textFieldStyle(.roundedBorder)
-                .font(.caption2.monospacedDigit())
-                .focused($isFocused)
-                .onSubmit(commitDraft)
-                .onChange(of: isFocused) { wasFocused, isFocused in
-                    if wasFocused && isFocused == false {
-                        commitDraft()
+            let compactValue = isFocused ? nil : compactDisplayValue
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                // Keep the editor's value exact even while it is unfocused.
+                // AppKit can publish its current string during focus changes;
+                // rounding the Binding getter would turn that into an edit.
+                TextField(title, text: $draft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(compactValue == nil ? PhotonStackTheme.textPrimary : .clear)
+                    .focused($isFocused)
+                    .overlay(alignment: .leading) {
+                        if let compactValue {
+                            Text(compactValue)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(PhotonStackTheme.textPrimary)
+                                .lineLimit(1)
+                                .padding(.horizontal, 6)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
                     }
-                }
-                .onChange(of: parameter.value) { _, value in
-                    if isFocused == false {
-                        draft = value
+                    .onSubmit(commitDraft)
+                    .onChange(of: isFocused) { wasFocused, isFocused in
+                        if wasFocused && !isFocused { commitDraft() }
                     }
-                }
+                    .onChange(of: parameter.value) { _, value in
+                        if !isFocused { draft = value }
+                    }
+                    .accessibilityIdentifier("history.parameter.\(parameter.key)")
+            }
         }
+    }
+
+    private var compactDisplayValue: String? {
+        guard case .decimal = parameter.editor, let number = Double(draft), number.isFinite else { return nil }
+        return String(format: "%.5g", number)
     }
 
     private var toggleBinding: Binding<Bool> {

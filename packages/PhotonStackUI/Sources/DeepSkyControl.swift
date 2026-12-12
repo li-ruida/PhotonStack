@@ -38,7 +38,7 @@ struct DeepSkyRecipeSheet: View {
         _presented = presented
         _reviewFilter = reviewFilter
         self.onImport = onImport
-        _openingScope = State(initialValue: DeepSkyReviewOpeningScope(settings: model.deepSkySettings))
+        _openingScope = State(initialValue: DeepSkyReviewOpeningScope(settings: model.displayedDeepSkySettings))
     }
 
     private func selectTab(_ destination: Int) {
@@ -62,7 +62,10 @@ struct DeepSkyRecipeSheet: View {
         let settings = model.project.deepSkySettings ?? DeepSkySettings()
         let reportIsCurrent = model.journeyAnalysisIsCurrent
         let resultIsCurrent = model.journeyResultIsCurrent
-        let canReview = reportIsCurrent || DeepSkyReview.canRecoverSelection(report, recipe: model.displayedDeepSkyRecipe())
+        let canReview = reportIsCurrent || report.map {
+            !$0.success && $0.errorCode == "SelectionNeedsReview" && $0.frames.contains(where: \.usable) &&
+                model.deepSkyRecipeMatch(for: $0).analysis
+        } == true
         let plannedCount = canReview ? DeepSkyReview.keptCount(report?.frames ?? [], settings: settings) : lightCount
         let minimumKept = DeepSkyReview.minimumKept(settings: settings, count: lightCount)
         let tooFew = plannedCount < minimumKept
@@ -253,7 +256,7 @@ struct DeepSkyRecipeSheet: View {
                         Label(status, systemImage: "arrow.clockwise.circle")
                             .font(.caption).foregroundStyle(PhotonStackTheme.warning)
                     } else if report.success, !report.analysisOnly,
-                              !DeepSkyReview.sameResultRecipe(model.displayedDeepSkyRecipe(), report.recipe) {
+                              !model.deepSkyRecipeMatch(for: report).result {
                         Label(model.canRefinishDeepSkyMaster
                             ? (chinese ? "修整参数已变化；筛片仍有效。点击“从母片重新显影”生成新成片，当前显示仍是上次结果。" : "Finishing settings changed; frame review is still valid. Reprocess the master to update the displayed result.")
                             : (chinese ? "当前选择或参数尚未生成成片，显示的仍是上次结果。" : "Current decisions have not been rendered; the displayed image is the previous result."), systemImage: "photo.badge.arrow.down")

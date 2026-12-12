@@ -21,7 +21,9 @@ struct WorkspaceInspectorActions: View {
 
 private struct InspectorFinishingActions: View {
     @ObservedObject var model: PhotonStackWorkspaceModel
-    @ObservedObject var draft: PhotoAdjustmentDraft
+    // The model publishes when a draft becomes pending or clears. A slider's
+    // intermediate values do not change button availability.
+    let draft: PhotoAdjustmentDraft
     @ObservedObject var curves: InteractiveCurvePreview
     let comparisonAvailable: Bool
     let onComparisonHoldChanged: (Bool) -> Void

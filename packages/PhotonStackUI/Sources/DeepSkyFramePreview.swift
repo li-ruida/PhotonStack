@@ -5,34 +5,66 @@ import SwiftUI
 @MainActor
 final class DeepSkyReviewPreviewStore: ObservableObject {
     private let directory = FileManager.default.temporaryDirectory.appendingPathComponent("PhotonStackFrameReview-\(UUID().uuidString)")
-    private var cache: [String: URL] = [:]
-    private var order: [String] = []
+    private struct Key: Hashable {
+        let input: String
+        let version: PreviewFileVersion?
+        let decode: String
+    }
+    private var cache: [Key: URL] = [:]
+    private var order: [Key] = []
+    private var lastNavigation: ContinuousClock.Instant?
 
-    private func key(_ input: String, model: PhotonStackWorkspaceModel) -> String {
-        let attributes = try? FileManager.default.attributesOfItem(atPath: input)
-        let decode = model.deepSkyReviewDecodeKey(for: URL(fileURLWithPath: input))
-        return "\(input)|\((attributes?[.modificationDate] as? Date ?? .distantPast).timeIntervalSince1970)|\(attributes?[.size] ?? 0)|\(decode)"
+    private func key(_ input: String, model: PhotonStackWorkspaceModel) -> Key {
+        Key(input: input, version: PreviewFileVersion(input),
+            decode: model.deepSkyReviewDecodeKey(for: URL(fileURLWithPath: input)))
+    }
+
+    func invalidate(_ input: String, model: PhotonStackWorkspaceModel) {
+        let request = key(input, model: model)
+        order.removeAll { $0 == request }
+        if let url = cache.removeValue(forKey: request) { try? FileManager.default.removeItem(at: url) }
     }
 
     func cachedURL(_ input: String, model: PhotonStackWorkspaceModel) -> URL? {
-        let key = key(input, model: model)
-        guard let url = cache[key], FileManager.default.fileExists(atPath: url.path) else { return nil }
+        cachedURL(for: key(input, model: model))
+    }
+
+    private func cachedURL(for key: Key) -> URL? {
+        guard key.version != nil, let url = cache[key], FileManager.default.fileExists(atPath: url.path) else { return nil }
         order.removeAll { $0 == key }
         order.append(key)
         return url
     }
 
-    func load(_ input: String, model: PhotonStackWorkspaceModel) async throws -> URL {
+    func load(_ input: String, model: PhotonStackWorkspaceModel, browsing: Bool = false) async throws -> URL {
         try Task.checkCancellation()
-        if let url = cachedURL(input, model: model) { return url }
-        let key = key(input, model: model)
+        let now = ContinuousClock.now
+        let rapidNavigation = browsing && lastNavigation.map { now - $0 < .milliseconds(150) } == true
+        if browsing { lastNavigation = now }
+        var request = key(input, model: model)
+        if let url = cachedURL(for: request) { return url }
+        // SwiftUI cancels the old selection's task while the arrow key repeats.
+        // A single click or a cached frame can be shown immediately.
+        if rapidNavigation {
+            try await Task.sleep(for: .milliseconds(100))
+            request = key(input, model: model)
+            if let url = cachedURL(for: request) { return url }
+        }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let output = directory.appendingPathComponent(UUID().uuidString + ".tiff")
         do {
             try await model.makeDeepSkyReviewPreview(input: URL(fileURLWithPath: input), output: output)
             try Task.checkCancellation()
-            cache[key] = output
-            order.append(key)
+            guard request == key(input, model: model) else {
+                throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: input])
+            }
+            if let existing = cachedURL(for: request) {
+                try? FileManager.default.removeItem(at: output)
+                return existing
+            }
+            cache[request] = output
+            order.removeAll { $0 == request }
+            order.append(request)
             while order.count > 4 {
                 if let expired = cache.removeValue(forKey: order.removeFirst()) { try? FileManager.default.removeItem(at: expired) }
             }
@@ -60,6 +92,7 @@ struct DeepSkyFramePreview: View {
     @State private var magnification = 1.0
     @State private var fit = true
     @State private var releaseGeneration = 0
+    @State private var retry = 0
     private var chinese: Bool { model.language == .simplifiedChinese }
     private var canCompare: Bool { referenceURL != nil && !frame.reference && !loading && failure == nil }
     private var displayedURL: URL? { showingReference && canCompare ? referenceURL : currentURL }
@@ -83,6 +116,9 @@ struct DeepSkyFramePreview: View {
                         .foregroundStyle(PhotonStackTheme.error)
                     Text(failure).font(.caption).multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    Button(chinese ? "重试" : "Retry") { retry += 1 }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("review.preview.retry")
                     Button(chinese ? "在访达中显示原片" : "Show original in Finder") {
                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: frame.input)])
                     }
@@ -99,15 +135,12 @@ struct DeepSkyFramePreview: View {
         .clipShape(RoundedRectangle(cornerRadius: PhotonStackTheme.Radius.control))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("review.preview")
-        .task(id: requestKey) {
+        .task(id: requestKey + [String(retry)]) {
             releaseGeneration += 1
             referenceURL = nil; showingReference = false; failure = nil; loading = true
             referenceFailure = nil; referenceLoading = false
             do {
-                if previews.cachedURL(frame.input, model: model) == nil {
-                    try await Task.sleep(for: .milliseconds(100))
-                }
-                let current = try await previews.load(frame.input, model: model)
+                let current = try await previews.load(frame.input, model: model, browsing: true)
                 try Task.checkCancellation()
                 currentURL = current; loading = false
                 if let reference, reference.input != frame.input {

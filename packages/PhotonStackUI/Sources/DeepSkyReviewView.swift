@@ -48,29 +48,32 @@ struct DeepSkyReviewView: View {
     }
     @State private var notice: Notice?
     @State private var exclusionCode: String?
-    @State private var prepared: (report: DeepSkyReport, evidence: DeepSkyReviewEvidence)?
+    @State private var prepared: (report: DeepSkyReport, evidence: DeepSkyReviewEvidence,
+                                 identities: DeepSkyReviewIdentityPaths)?
     private struct Request: Equatable {
         let report: DeepSkyReport
-        let settings: DeepSkySettings
+        let selection: DeepSkyReviewSelection.Configuration
         let current: Bool
         let filter: DeepSkyReviewFilter
         let query: String
         let sort: DeepSkyReviewSort
         let sortReversed: Bool
         let reason: String?
+        let chinese: Bool
     }
     private struct Presentation {
         let selection: DeepSkyReviewSelection
         let listing: DeepSkyReview.Listing
         let visible: [DeepSkyReport.Frame]
         let paths: [String]
+        let exclusions: DeepSkyExclusionSummary
     }
     @State private var presentation: Presentation?
     private var chinese: Bool { model.language == .simplifiedChinese }
 
     var body: some View {
-        let request = Request(report: report, settings: settings, current: reportIsCurrent, filter: filter,
-                              query: query, sort: sort, sortReversed: sortReversed, reason: exclusionCode)
+        let request = Request(report: report, selection: .init(settings: settings), current: reportIsCurrent, filter: filter,
+                              query: query, sort: sort, sortReversed: sortReversed, reason: exclusionCode, chinese: chinese)
         Group {
             if let prepared, prepared.report == report, let presentation {
                 workbench(context: prepared.evidence, presentation: presentation)
@@ -82,21 +85,23 @@ struct DeepSkyReviewView: View {
         .onChange(of: request, initial: true) { old, new in
             let changed = prepared?.report != report
             if changed {
-                prepared = (report, DeepSkyReviewEvidence(report: report))
+                prepared = (report, DeepSkyReviewEvidence(report: report), DeepSkyReviewIdentityPaths())
                 undo = []
                 notice = nil
                 exclusionCode = nil
                 focus = DeepSkyReviewFocus()
             }
             guard let evidence = prepared?.evidence else { return }
-            let selection = DeepSkyReviewSelection(report: report, settings: settings, isCurrent: reportIsCurrent)
+            let selection = DeepSkyReviewSelection(report: report, settings: settings, isCurrent: reportIsCurrent,
+                                                  identities: prepared?.identities)
             let listing = DeepSkyReview.listing(report.frames, selection: selection, filter: filter, query: query,
                                                 sort: sort, reversed: sortReversed, index: evidence.searchTerms)
             let visible: [DeepSkyReport.Frame]
             if filter == .excluded, let exclusionCode {
                 visible = listing.frames.filter { DeepSkyReviewEvidence.exclusionCodes($0, selection: selection).contains(exclusionCode) }
             } else { visible = listing.frames }
-            presentation = Presentation(selection: selection, listing: listing, visible: visible, paths: visible.map(\.input))
+            presentation = Presentation(selection: selection, listing: listing, visible: visible, paths: visible.map(\.input),
+                                        exclusions: DeepSkyExclusionSummary(report: report, selection: selection, chinese: chinese))
             if changed || old.filter != new.filter || old.query != new.query || old.reason != new.reason {
                 focus.open(representative(in: visible, selection: selection))
             } else { focus.reconcile(with: visible.map(\.input)) }
@@ -120,7 +125,7 @@ struct DeepSkyReviewView: View {
                 }
             }
             if filter == .excluded {
-                exclusionReasons(DeepSkyExclusionSummary(report: report, selection: selection, chinese: chinese))
+                exclusionReasons(presentation.exclusions)
             }
             GeometryReader { geometry in
                 let previewHeight = max(240, min(440, geometry.size.height * 0.52))
@@ -286,11 +291,11 @@ struct DeepSkyReviewView: View {
                         return .init(index: frame.index, filename: URL(fileURLWithPath: frame.input).lastPathComponent,
                                      decision: description, symbol: !frame.usable ? "exclamationmark.octagon" :
                                         evidence.kept ? "checkmark.circle" : "minus.circle", kept: evidence.kept,
-                                     fwhm: metric(frame.starsMeasured && frame.fwhm > 0 ? frame.fwhm : nil,
+                                     fwhm: metric(frame.reviewFWHM,
                                                   places: 2, codes: ["broad-stars"], evidence: evidence),
-                                     eccentricity: metric(frame.starsMeasured && frame.fwhm > 0 ? frame.eccentricity : nil,
+                                     eccentricity: metric(frame.reviewEccentricity,
                                                          places: 3, codes: ["elongated-stars", "elongated-stars-absolute"], evidence: evidence),
-                                     noise: metric(frame.usable ? frame.noiseRatio : nil,
+                                     noise: metric(frame.reviewNoiseRatio,
                                                    places: 2, codes: ["high-noise"], evidence: evidence))
                     }, select: { focus.select($0, in: paths) }, sort: sort, sortReversed: sortReversed,
                     onSort: { sort = $0; sortReversed = $1 },

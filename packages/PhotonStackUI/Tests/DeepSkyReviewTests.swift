@@ -556,30 +556,84 @@ func deepSkyResultAssessmentReadsArchivedC28SourceEvidence() throws {
     }
 }
 
-@Test @MainActor func deepSkyReviewDefersRecipeAndFullResourceEstimateUntilNeeded() throws {
+@Test @MainActor func deepSkyReviewDefersRecipeUntilAnalysisNeedsIt() throws {
     var evaluations = 0
     func recipe() -> String {
         evaluations += 1
         return "PHOTONSTACK_DEEP_SKY_RECIPE 1\n"
     }
 
-    let directory = URL(fileURLWithPath: "/tmp/working")
-    let collapsed = DeepSkyPreflightView.Request(expanded: false, destination: directory, refresh: 0, recipe: recipe())
     let missing = DeepSkyReview.analysisIsCurrent(nil, recipe: recipe())
     var report = try resultReviewReport()
     report.success = false
     let failed = DeepSkyReview.analysisIsCurrent(report, recipe: recipe())
-    #expect(collapsed == nil && !missing && !failed)
+    #expect(!missing && !failed)
     #expect(evaluations == 0)
-
     report.success = true
-    let completed = DeepSkyReview.analysisIsCurrent(report, recipe: recipe())
-    let expanded = DeepSkyPreflightView.Request(expanded: true, destination: directory, refresh: 0, recipe: recipe())
-    #expect(completed)
-    let initial = try #require(expanded)
-    #expect(evaluations == 2)
-    #expect(initial != DeepSkyPreflightView.Request(expanded: true, destination: directory, refresh: 1, recipe: recipe()))
-    #expect(initial != DeepSkyPreflightView.Request(expanded: true, destination: directory, refresh: 0, recipe: "changed"))
-    #expect(initial != DeepSkyPreflightView.Request(expanded: true, destination: directory.appendingPathComponent("moved"),
-                                                  refresh: 0, recipe: recipe()))
+    #expect(DeepSkyReview.analysisIsCurrent(report, recipe: recipe()))
+    #expect(evaluations == 1)
+}
+
+@Test @MainActor func preflightRequestsTrackRecipeInputsAndResolvePathsAtExecution() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let source = directory.appendingPathComponent("light.fit")
+    let other = directory.appendingPathComponent("other.fit")
+    let alias = directory.appendingPathComponent("alias.fit")
+    let dark = directory.appendingPathComponent("dark \"1\".fit")
+    for file in [source, other, dark] { try Data().write(to: file) }
+    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: source)
+    let fields = ["calibration.darks", "calibration.flats", "selection.overrides"].map { key -> [String: Any] in
+        ["key": key, "label": key, "chineseLabel": key, "group": "test", "type": "text", "defaultValue": "",
+         "minimum": 0, "maximum": 0, "choices": []]
+    }
+    let schema = try JSONDecoder().decode(DeepSkySchema.self, from: JSONSerialization.data(withJSONObject: ["version": 1, "fields": fields]))
+    var settings = DeepSkySettings()
+    settings.values["calibration.flats"] = ""
+    settings.overrides[PhotonStackProject.assetIdentityPath(for: source)] = "reject"
+    var project = PhotonStackProject(assets: [
+        PhotonStackAsset(originalURL: alias, kind: .fits),
+        PhotonStackAsset(originalURL: dark, kind: .fits, role: .dark),
+        PhotonStackAsset(originalURL: other, kind: .fits, role: .flat)
+    ])
+    project.deepSkySettings = settings
+    typealias Request = DeepSkyPreflightView.Request
+    let initial = Request(project: project, schema: schema, destination: directory, refresh: 0)
+    #expect(!initial.debouncesChanges(after: nil))
+    var expected = settings
+    expected.values["calibration.darks"] = "\"" + PhotonStackProject.assetIdentityPath(for: dark)
+        .replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    #expect(try await initial.prepareRecipe() == expected.recipe(schema: schema, inputs: [source]))
+    // An explicit recheck reads today's symlink target from the same immutable input URLs.
+    try FileManager.default.removeItem(at: alias)
+    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: other)
+    let refresh = Request(project: project, schema: schema, destination: directory, refresh: 1)
+    #expect(initial != refresh && !refresh.debouncesChanges(after: initial))
+    #expect(try await refresh.prepareRecipe() == expected.recipe(schema: schema, inputs: [other]))
+    project.deepSkySettings?.lastReport = try resultReviewReport()
+    #expect(initial == Request(project: project, schema: schema, destination: directory, refresh: 0))
+    project.assets.reverse()
+    let changed = Request(project: project, schema: schema, destination: directory, refresh: 0)
+    #expect(initial != changed && changed.debouncesChanges(after: initial))
+    let plan = try JSONDecoder().decode(DeepSkyResourcePlan.self, from: Data(#"{"version":1,"lightCount":1,"calibrationCount":1,"inspectedCount":2,"width":4,"height":4,"sourceBytes":64,"destination":"/tmp","additionalSensorStorage":false,"issues":[]}"#.utf8))
+    var inspections = 0
+    let superseded = Task {
+        try await changed.inspect(after: initial) { _, _ in inspections += 1; return plan }
+    }
+    await Task.yield()
+    superseded.cancel()
+    await #expect(throws: CancellationError.self) { try await superseded.value }
+    #expect(inspections == 0)
+    // A header reader may finish just as a newer configuration cancels it.
+    // Such a result must never replace the current snapshot.
+    let late = Task {
+        try await refresh.inspect(after: initial) { _, _ in
+            inspections += 1
+            withUnsafeCurrentTask { $0?.cancel() }
+            return plan
+        }
+    }
+    await #expect(throws: CancellationError.self) { try await late.value }
+    #expect(inspections == 1)
 }

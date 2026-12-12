@@ -97,6 +97,30 @@ import Testing
     #expect(frames.allSatisfy { selection.decision($0) == "auto" && selection.kept($0) })
 }
 
+@Test func reviewMetricSortingKeepsUnavailableMeasurementsLastInBothDirections() throws {
+    var missing = try reviewTableFrame(0, fwhm: 10, eccentricity: 1, noise: 5)
+    missing.starsMeasured = false
+    missing.usable = false
+    missing.coverage = 1
+    var low = try reviewTableFrame(1, fwhm: 1, eccentricity: 0, noise: 0.2)
+    low.coverage = 0
+    var noFit = try reviewTableFrame(2, fwhm: 0, eccentricity: 0, noise: 0)
+    noFit.usable = false
+    noFit.coverage = 0
+    var high = try reviewTableFrame(3, fwhm: 4, eccentricity: 0.7, noise: 2)
+    high.coverage = 0.8
+    let frames = [high, noFit, missing, low]
+    let selection = DeepSkyReviewSelection(settings: DeepSkySettings())
+    for sort: DeepSkyReviewSort in [.fwhm, .eccentricity, .noise, .coverage] {
+        for reversed in [false, true] {
+            let listing = DeepSkyReview.listing(frames, selection: selection, filter: .all,
+                                                query: "", sort: sort, reversed: reversed)
+            let ascending = (sort == .coverage) != reversed
+            #expect(listing.frames.map(\.index) == (ascending ? [1, 3, 0, 2] : [3, 1, 0, 2]))
+        }
+    }
+}
+
 private func reviewTableFrame(_ index: Int, fwhm: Double, eccentricity: Double, noise: Double) throws -> DeepSkyReport.Frame {
     let object: [String: Any] = ["index": index, "input": "/tmp/review-table-\(index).fits", "bytes": 100, "modifiedTicks": 0,
         "reference": index == 0, "usable": true, "selected": true, "recommendedKeep": true,

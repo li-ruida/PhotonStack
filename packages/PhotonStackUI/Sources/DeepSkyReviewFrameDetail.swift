@@ -110,14 +110,14 @@ struct DeepSkyReviewFrameDetail: View {
 
     private var metrics: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), alignment: .leading)], alignment: .leading, spacing: 8) {
-            metric("FWHM", frame.starsMeasured && frame.fwhm > 0 && frame.fwhm.isFinite
-                   ? String(format: "%.2f", frame.fwhm) : "—", unit: "px", id: "fwhm", codes: ["broad-stars"])
-            metric(chinese ? "偏心率" : "Eccentricity", frame.starsMeasured && frame.fwhm > 0 && frame.eccentricity.isFinite
-                   ? String(format: "%.3f", frame.eccentricity) : "—", id: "eccentricity", codes: ["elongated-stars", "elongated-stars-absolute"])
-            metric(chinese ? "噪声倍率" : "Noise ratio", frame.usable && frame.noiseRatio.isFinite
-                   ? String(format: "%.2f", frame.noiseRatio) : "—", unit: "×", id: "noise", codes: ["high-noise"])
-            metric(chinese ? "有效覆盖" : "Coverage", frame.usable && frame.coverage.isFinite
-                   ? String(format: "%.1f", frame.coverage * 100) : "—", unit: "%", id: "coverage", codes: ["low-coverage"])
+            metric("FWHM", frame.reviewFWHM.map { String(format: "%.2f", $0) } ?? "—",
+                   unit: "px", id: "fwhm", codes: ["broad-stars"])
+            metric(chinese ? "偏心率" : "Eccentricity", frame.reviewEccentricity.map { String(format: "%.3f", $0) } ?? "—",
+                   id: "eccentricity", codes: ["elongated-stars", "elongated-stars-absolute"])
+            metric(chinese ? "噪声倍率" : "Noise ratio", frame.reviewNoiseRatio.map { String(format: "%.2f", $0) } ?? "—",
+                   unit: "×", id: "noise", codes: ["high-noise"])
+            metric(chinese ? "有效覆盖" : "Coverage", frame.reviewCoverage.map { String(format: "%.1f", $0 * 100) } ?? "—",
+                   unit: "%", id: "coverage", codes: ["low-coverage"])
             metric(chinese ? "星点检测" : "Star detections", DeepSkyReview.starCountText(frame), id: "stars", codes: ["few-stars"],
                    additionalHelp: DeepSkyReview.starCountHelp(frame, chinese: chinese))
             metric(chinese ? "匹配星对" : "Matched pairs", frame.reference ? "—" : "\(frame.matches)", id: "matches", codes: ["RegistrationRejected"])

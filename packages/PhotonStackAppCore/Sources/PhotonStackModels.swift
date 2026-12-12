@@ -5,6 +5,28 @@ public enum WorkspaceCanvasMode: String, Codable, Equatable, Sendable {
     case layerComposite
 }
 
+/// The edited canvas remains reachable while the user browses source frames.
+public struct WorkspaceResultBookmark: Codable, Equatable, Sendable {
+    public var previewURL: URL
+    public var operationID: UUID?
+    public var selectedAssetID: UUID?
+    public var activeLayerID: UUID?
+    public var canvasMode: WorkspaceCanvasMode
+    public var graphFingerprint: String
+    public var needsReplay: Bool
+
+    public init(previewURL: URL, operationID: UUID?, selectedAssetID: UUID?, activeLayerID: UUID?,
+                canvasMode: WorkspaceCanvasMode, graphFingerprint: String, needsReplay: Bool) {
+        self.previewURL = previewURL
+        self.operationID = operationID
+        self.selectedAssetID = selectedAssetID
+        self.activeLayerID = activeLayerID
+        self.canvasMode = canvasMode
+        self.graphFingerprint = graphFingerprint
+        self.needsReplay = needsReplay
+    }
+}
+
 public struct ProjectWorkspaceState: Codable, Equatable, Sendable {
     public var selectedAssetID: UUID?
     public var activeLayerID: UUID?
@@ -12,6 +34,7 @@ public struct ProjectWorkspaceState: Codable, Equatable, Sendable {
     public var previewOperationID: UUID?
     public var editGraphNeedsReplay: Bool?
     public var canvasMode: WorkspaceCanvasMode?
+    public var lastResult: WorkspaceResultBookmark?
 
     public init(
         selectedAssetID: UUID? = nil,
@@ -19,7 +42,8 @@ public struct ProjectWorkspaceState: Codable, Equatable, Sendable {
         previewURL: URL? = nil,
         previewOperationID: UUID? = nil,
         editGraphNeedsReplay: Bool? = nil,
-        canvasMode: WorkspaceCanvasMode? = nil
+        canvasMode: WorkspaceCanvasMode? = nil,
+        lastResult: WorkspaceResultBookmark? = nil
     ) {
         self.selectedAssetID = selectedAssetID
         self.activeLayerID = activeLayerID
@@ -27,6 +51,7 @@ public struct ProjectWorkspaceState: Codable, Equatable, Sendable {
         self.previewOperationID = previewOperationID
         self.editGraphNeedsReplay = editGraphNeedsReplay
         self.canvasMode = canvasMode
+        self.lastResult = lastResult
     }
 }
 

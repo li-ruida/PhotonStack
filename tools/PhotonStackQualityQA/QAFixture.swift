@@ -14,7 +14,9 @@ enum QAFixture {
             project.assets = [PhotonStackAsset(originalURL: fixtures.appendingPathComponent("missing-light-frame-0042.fits"), kind: .fits)]
             return project
         }
-        let count = configuration.mosaicWorkflow ? 2 : (["review", "imported", "sidebar-selection"].contains(scene) ? 7 : 1)
+        let multiple = ["review", "imported", "sidebar-selection"].contains(scene) ||
+            (scene == "basic" && configuration.workspaceInteractions)
+        let count = configuration.mosaicWorkflow ? 2 : (multiple ? 7 : 1)
         let scientific = scene == "review" || configuration.verifyFITSCurve
         let data = try starField()
         for index in 1...count {

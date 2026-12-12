@@ -31,11 +31,31 @@ struct CanvasPixelReading: Equatable {
     let blue: Int
 }
 
+/// Pointer samples have their own observation boundary: moving over an image
+/// must not invalidate the canvas, its source menu, or file availability checks.
+@MainActor
+final class CanvasPixelState: ObservableObject {
+    @Published private(set) var reading: CanvasPixelReading?
+
+    func update(_ reading: CanvasPixelReading?) {
+        guard self.reading != reading else { return }
+        self.reading = reading
+    }
+}
+
 @MainActor
 final class CanvasInteractionController: ObservableObject {
     @Published var imageSize: CGSize = .zero
     @Published var displayedInfo: CanvasHUDInfo?
-    @Published var pixel: CanvasPixelReading?
+    let pixels = CanvasPixelState()
+    var pixel: CanvasPixelReading? {
+        get { pixels.reading }
+        set { pixels.update(newValue) }
+    }
+    // The controller survives source changes, unlike the native view's
+    // coordinator. One loader bounds decoding and retains the same small cache
+    // while switching A → B → A, and is released with the workspace preview.
+    let imageLoader = NativePreviewImageLoader()
     @Published var loading = false
     @Published var loadFailure: String?
     weak var hostView: NSView?

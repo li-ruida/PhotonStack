@@ -19,6 +19,8 @@ struct WorkspaceExportSheet: View {
     private var chinese: Bool { model.language == .simplifiedChinese }
 
     var body: some View {
+        let canExport = model.canExportCurrentImage
+        let help = exportHelp(canExport: canExport)
         ToolSheetShell(id: "workspace-export", title: chinese ? "导出图像" : "Export image",
                        size: .compact, chinese: chinese, onClose: { dismiss() }) {
             if let input = model.currentInputURL {
@@ -57,7 +59,7 @@ struct WorkspaceExportSheet: View {
             }
         } footer: {
             HStack(spacing: 12) {
-                Text(exportHelp)
+                Text(help)
                     .font(.caption).foregroundStyle(PhotonStackTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
@@ -66,8 +68,8 @@ struct WorkspaceExportSheet: View {
                 }
                 .toolPrimaryAction()
                 .fixedSize()
-                .disabled(!model.canExportCurrentImage)
-                .help(exportHelp + (model.canExportCurrentImage ? " (Return)" : ""))
+                .disabled(!canExport)
+                .help(help + (canExport ? " (Return)" : ""))
                 .accessibilityIdentifier("export.choose-destination")
             }
         }
@@ -182,13 +184,13 @@ struct WorkspaceExportSheet: View {
         return bytes
     }
 
-    private var exportHelp: String {
+    private func exportHelp(canExport: Bool) -> String {
         if model.isProcessing { return chinese ? "任务进行中" : "A task is running" }
         if model.pendingPhotoInput != nil && model.pendingPhotoInput == model.currentInputURL {
             return chinese ? "请先应用或重置当前调整" : "Apply or reset the current adjustments first"
         }
         if model.editGraphNeedsReplay { return chinese ? "请先重放编辑历史" : "Replay the edit history first" }
-        if !model.canExportCurrentImage {
+        if !canExport {
             return chinese ? "请检查图像、图层来源与编辑历史是否可用" : "Check that image, layer sources and edit history are available"
         }
         return chinese ? "导出当前图像" : "Export the current image"

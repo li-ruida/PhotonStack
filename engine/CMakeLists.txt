@@ -44,6 +44,7 @@ add_library(photonstack_engine STATIC
   src/FrameQualityAnalyzer.cpp
   src/SequenceQualityAnalyzer.cpp
   src/SensorPatternBuilder.cpp
+  src/DeepSkyAnalysisCache.cpp
   src/DeepSkyWorkflow.cpp
   src/DeepSkyRecipe.cpp
   src/FrameNormalizer.cpp
@@ -125,3 +126,17 @@ if(MSVC)
 else()
   target_compile_options(photonstack_engine PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+
+# Bind disposable analysis caches to all engine implementation bytes and build
+# settings, including uncommitted changes. Reconfigure when any owner changes.
+file(GLOB_RECURSE PHOTONSTACK_ANALYSIS_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/*" "${CMAKE_CURRENT_SOURCE_DIR}/include/*")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PHOTONSTACK_ANALYSIS_SOURCES})
+set(PHOTONSTACK_ANALYSIS_ID "${CMAKE_SYSTEM_NAME};${CMAKE_SYSTEM_VERSION};${CMAKE_SYSTEM_PROCESSOR};${CMAKE_CXX_COMPILER_ID};${CMAKE_CXX_COMPILER_VERSION};${CMAKE_BUILD_TYPE};${CMAKE_CXX_FLAGS};${PHOTONSTACK_GIT_COMMIT};${PHOTONSTACK_BUILD_DATE}")
+foreach(PHOTONSTACK_ANALYSIS_SOURCE IN LISTS PHOTONSTACK_ANALYSIS_SOURCES)
+  file(SHA256 "${PHOTONSTACK_ANALYSIS_SOURCE}" PHOTONSTACK_ANALYSIS_SHA)
+  string(APPEND PHOTONSTACK_ANALYSIS_ID "${PHOTONSTACK_ANALYSIS_SHA}")
+endforeach()
+string(SHA256 PHOTONSTACK_ANALYSIS_ID "${PHOTONSTACK_ANALYSIS_ID}")
+set_source_files_properties(src/DeepSkyAnalysisCache.cpp PROPERTIES COMPILE_DEFINITIONS
+  "PHOTONSTACK_ANALYSIS_ID=\"${PHOTONSTACK_ANALYSIS_ID}\"")

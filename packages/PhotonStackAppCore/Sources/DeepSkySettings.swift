@@ -51,6 +51,22 @@ public struct DeepSkySettings: Codable, Equatable, Sendable {
         "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
+    /// For unspecified calibration lists, use project membership in import order.
+    public func includingCalibrationAssets(_ assets: [PhotonStackAsset]) -> Self {
+        var result = self
+        let groups: [(String, CalibrationFrameRole)] = [
+            ("calibration.darks", .dark), ("calibration.biases", .bias), ("calibration.flats", .flat)
+        ]
+        for (key, role) in groups where values[key] == nil {
+            let paths = assets.compactMap { asset -> String? in
+                guard asset.role == role else { return nil }
+                return Self.quoted(PhotonStackProject.assetIdentityPath(for: asset.originalURL))
+            }
+            if !paths.isEmpty { result.values[key] = paths.joined(separator: " ") }
+        }
+        return result
+    }
+
     public static func replacingPath(inRecipe recipe: String, oldPath: String, newPath: String) -> String {
         guard recipe.hasPrefix("PHOTONSTACK_DEEP_SKY_RECIPE 1\n") else { return recipe }
         return recipe.split(separator: "\n", omittingEmptySubsequences: false).map { line in
@@ -192,6 +208,16 @@ public struct DeepSkyRunPerformance: Codable, Equatable, Sendable {
 public struct DeepSkyReport: Codable, Equatable, Sendable {
     public var version: Int
     public var success, analysisOnly: Bool
+    /// Optional on historical runs. The engine verifies sources and parameters
+    /// before reusing measurements; this path alone never authorizes a hit.
+    public var analysisCache: String? = nil
+    public var analysisReused: Bool? = nil
+    public var analysisCacheStatus: String? = nil
+    public var analysisCacheMessage: String? = nil
+    public var analysisCachePaths: [String] {
+        guard let analysisCache, !analysisCache.isEmpty else { return [] }
+        return [analysisCache, analysisCache + ".sha256"]
+    }
     public var performance: DeepSkyRunPerformance? = nil
     public var masterReused: Bool? = nil
     public var inputCount, selectedCount, referenceIndex: Int

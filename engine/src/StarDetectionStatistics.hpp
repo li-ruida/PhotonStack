@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ExactSampleRanks.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -12,6 +13,7 @@ namespace photonstack::detail {
 // Input is nonempty and has no NaNs. MAD can contain positive infinity when
 // a finite signed stellar sample has a deviation outside the float range.
 inline double stellarMedian(std::span<float> samples) {
+    if (samples.size() >= ExactSampleRanks<float>::histogramThreshold) return ExactSampleRanks<float>(samples).median();
     auto candidates = samples;
     std::size_t upperRank = samples.size() / 2;
     const bool even = samples.size() % 2 == 0;

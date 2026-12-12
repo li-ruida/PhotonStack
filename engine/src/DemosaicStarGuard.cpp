@@ -18,7 +18,7 @@
 
 namespace photonstack::detail {
 namespace {
-double median(std::vector<double> values) {
+double median(std::vector<double>& values) {
     const auto mid = values.begin() + values.size() / 2;
     std::nth_element(values.begin(), mid, values.end());
     return *mid;
@@ -139,16 +139,18 @@ bool guardDemosaicStars(ImageBuffer& image, std::span<const float> mosaic,
     if (currentStage.preferMetal && image.pixelCount() >= 65536 && image.pixelCount() <= UINT32_MAX)
         gpuLuminance = metalGuardLuminance(image, gains, mono.pixels);
 #endif
-    for (std::size_t p = 0; p < image.pixelCount(); ++p) {
-        if (gpuLuminance && std::isfinite(mono.pixels[p])) {
-            if (!std::isfinite(mosaic[p])) mono.pixels[p] = 0;
-            continue;
+    parallelRanges(image.pixelCount(), 262144, [&](std::size_t first, std::size_t last) noexcept {
+        for (auto p = first; p < last; ++p) {
+            if (gpuLuminance && std::isfinite(mono.pixels[p])) {
+                if (!std::isfinite(mosaic[p])) mono.pixels[p] = 0;
+                continue;
+            }
+            const double value = .2126 * gains[0] * image.pixels[p * 4] +
+                .7152 * gains[1] * image.pixels[p * 4 + 1] + .0722 * gains[2] * image.pixels[p * 4 + 2];
+            mono.pixels[p] = std::isfinite(value) && std::isfinite(mosaic[p])
+                ? static_cast<float>(value) : 0;
         }
-        const double value = .2126 * gains[0] * image.pixels[p * 4] +
-            .7152 * gains[1] * image.pixels[p * 4 + 1] + .0722 * gains[2] * image.pixels[p * 4 + 2];
-        mono.pixels[p] = std::isfinite(value) && std::isfinite(mosaic[p])
-            ? static_cast<float>(value) : 0;
-    }
+    });
     StarDetectionOptions options;
     options.minPeak = std::numeric_limits<float>::lowest(); options.sigmaThreshold = 8; options.border = 22;
     options.maxStars = 5000; options.robustStatistics = true; options.countAllDetections = true;
@@ -209,24 +211,24 @@ bool guardDemosaicStars(ImageBuffer& image, std::span<const float> mosaic,
         metalGuardSky(mosaic, image.width, colors, apertures, gpuSky);
     }
 #endif
-    std::vector<unsigned char> occupied(image.pixelCount());
-    for (std::size_t j=0; j<candidates.size(); ++j) {
+    // Sky and noise depend only on the immutable mosaic. Measure them in
+    // parallel, but resolve overlaps and record repairs in detection order.
+    const auto measure = [&](std::size_t j) -> std::optional<GuardAperture> {
         const auto [i, radius, outer] = candidates[j];
         const auto& fit = fits[i];
-        const int x = std::lround(fit.x), y = std::lround(fit.y);
+        const int x = int(std::lround(fit.x)), y = int(std::lround(fit.y));
         const float* statistics = gpuSky.empty() ? nullptr : gpuSky.data() + 6*j;
         const bool measured = statistics && std::all_of(statistics, statistics+6, [](float v) { return std::isfinite(v); });
         std::array<std::vector<double>, 3> skySamples;
-        bool valid = true;
         for (int dy = -outer; dy <= outer; ++dy)
             for (int dx = -outer; dx <= outer; ++dx) {
                 const double distance = std::hypot(x + dx - fit.x, y + dy - fit.y);
                 if (distance > outer) continue;
                 const auto p = std::size_t(y + dy) * w + x + dx;
-                if (!std::isfinite(mosaic[p]) || occupied[p]) { valid = false; continue; }
+                if (!std::isfinite(mosaic[p])) return {};
                 if (!measured && distance > radius + 4) skySamples[color(x + dx, y + dy)].push_back(mosaic[p]);
             }
-        if (!valid || (!measured && std::any_of(skySamples.begin(), skySamples.end(), [](const auto& s) { return s.size() < 12; }))) continue;
+        if (!measured && std::any_of(skySamples.begin(), skySamples.end(), [](const auto& s) { return s.size() < 12; })) return {};
         std::array<double, 3> sky, noise;
         for (int c = 0; c < 3; ++c) {
             if (measured) {
@@ -241,8 +243,30 @@ bool guardDemosaicStars(ImageBuffer& image, std::span<const float> mosaic,
         const double skyL = .2126 * gains[0] * sky[0] + .7152 * gains[1] * sky[1] + .0722 * gains[2] * sky[2];
         const double noiseL = std::sqrt(std::pow(.2126 * gains[0] * noise[0], 2) +
             std::pow(.7152 * gains[1] * noise[1], 2) + std::pow(.0722 * gains[2] * noise[2], 2));
-        if (stars[i].peak - skyL < 50 * noiseL) continue;
-        const GuardAperture aperture{fit.x, fit.y, radius, sky, noise};
+        if (stars[i].peak - skyL < 50 * noiseL) return {};
+        return GuardAperture{fit.x, fit.y, radius, sky, noise};
+    };
+    std::vector<std::optional<GuardAperture>> measured(candidates.size());
+    parallelRanges(candidates.size(), 32, [&](std::size_t first, std::size_t last) {
+        for (auto j = first; j < last; ++j) measured[j] = measure(j);
+    });
+
+    std::vector<unsigned char> occupied(image.pixelCount());
+    for (std::size_t j = 0; j < candidates.size(); ++j) {
+        if (!measured[j]) continue;
+        const auto& aperture = *measured[j];
+        const auto [i, radius, outer] = candidates[j];
+        const auto& fit = fits[i];
+        const int x = int(std::lround(fit.x)), y = int(std::lround(fit.y));
+        bool overlaps = false;
+        for (int dy = -outer; dy <= outer && !overlaps; ++dy)
+            for (int dx = -outer; dx <= outer; ++dx)
+                if (occupied[std::size_t(y + dy) * w + x + dx] &&
+                    std::hypot(x + dx - fit.x, y + dy - fit.y) <= outer) {
+                    overlaps = true;
+                    break;
+                }
+        if (overlaps) continue;
         if (repairAperture(image, mosaic, colors, aperture)) {
             if (identity && !replay->append(aperture)) {
                 // Partial aperture lists can never be replayed.

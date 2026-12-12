@@ -4,8 +4,10 @@
 #include <cmath>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "ExactSampleRanks.hpp"
 #include "MaskedImageSampling.hpp"
 #include "photonstack/ParallelRanges.hpp"
 
@@ -145,36 +147,44 @@ struct AutoStatistics {
     bool valid = false;
 };
 
-AutoStatistics autoStatistics(const ImageBuffer& image, float clip) {
-    bool opaque = true;
+AutoStatistics autoStatistics(const ImageBuffer& image, float clip, bool coveredColorsValidated) {
+    // Binary masks have unit weight on every retained pixel. Avoid two
+    // full WeightedSample buffers for the common masked-border case.
+    bool opaque = true, fractional = false;
     if (image.channels == 4) {
         for (std::size_t p = 0; p < image.pixelCount(); ++p) {
-            if (image.pixels[p * 4 + 3] != 1.0F) { opaque = false; break; }
+            const auto coverage = detail::pixelCoverage(image, p);
+            if (coverage == 1.0F) continue;
+            opaque = false;
+            if (coverage > 1.0e-6F) { fractional = true; break; }
         }
     }
-    if (opaque) {
+    if (!fractional) {
         std::vector<double> values;
-        values.reserve(image.pixelCount());
-        for (std::size_t p = 0; p < image.pixelCount(); ++p) {
-            if (!detail::pixelHasValidColor(image, p)) continue;
-            const double value = luminanceAt(image, p);
-            if (std::isfinite(value)) values.push_back(value);
+        if (opaque && coveredColorsValidated) {
+            values.resize(image.pixelCount());
+            detail::parallelRanges(values.size(), 262144, [&](std::size_t begin, std::size_t end) {
+                for (std::size_t pixel = begin; pixel < end; ++pixel) {
+                    values[pixel] = luminanceAt(image, pixel);
+                }
+            });
+        } else {
+            values.reserve(image.pixelCount());
+            for (std::size_t pixel = 0; pixel < image.pixelCount(); ++pixel) {
+                if (detail::pixelHasValidColor(image, pixel)) values.push_back(luminanceAt(image, pixel));
+            }
         }
         if (values.empty()) return {};
-        const auto median = [](std::vector<double>& samples) {
-            auto mid = samples.begin() + samples.size() / 2;
-            std::nth_element(samples.begin(), mid, samples.end());
-            return samples.size() % 2 ? *mid : (*std::max_element(samples.begin(), mid) + *mid) * 0.5;
-        };
-        const auto [low, high] = std::minmax_element(values.begin(), values.end());
         AutoStatistics result;
-        result.minimum = *low; result.maximum = *high;
-        result.background = median(values);
-        auto white = values.begin() + static_cast<std::size_t>(static_cast<double>(clip) * (values.size() - 1));
-        std::nth_element(values.begin(), white, values.end());
-        result.white = *white;
-        for (auto& value : values) value = std::fabs(value - result.background);
-        result.mad = median(values) * 1.4826;
+        detail::ExactSampleRanks<double> ranks(values);
+        result.minimum = ranks.minimum();
+        result.maximum = ranks.maximum();
+        result.background = ranks.median();
+        result.white = ranks.select(static_cast<std::size_t>(static_cast<double>(clip) * (values.size() - 1)));
+        detail::parallelRanges(values.size(), 262144, [&](std::size_t first, std::size_t last) {
+            for (auto i = first; i < last; ++i) values[i] = std::fabs(values[i] - result.background);
+        });
+        result.mad = detail::ExactSampleRanks<double>(values).median() * 1.4826;
         result.valid = true;
         return result;
     }
@@ -193,138 +203,12 @@ AutoStatistics autoStatistics(const ImageBuffer& image, float clip) {
     return result;
 }
 
-bool hasInvalidCoveredSample(const ImageBuffer& image) {
-    for (std::size_t pixel = 0; pixel < image.pixelCount(); ++pixel) {
-        const auto offset = pixel * image.channels;
-        float coverage = 1.0F;
-        if (image.channels == 4) {
-            const float alpha = image.pixels[offset + 3];
-            if (!std::isfinite(alpha)) {
-                return true;
-            }
-            coverage = std::clamp(alpha, 0.0F, 1.0F);
-        }
-        if (coverage <= 1.0e-6F) {
-            continue;
-        }
-        for (std::uint16_t channel = 0; channel < detail::colorChannelCount(image); ++channel) {
-            if (!std::isfinite(image.pixels[offset + channel])) {
-                return true;
-            }
-        }
-        if (!std::isfinite(luminanceAt(image, pixel))) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool hasValidLuminanceSample(const ImageBuffer& image) {
-    for (std::size_t pixel = 0; pixel < image.pixelCount(); ++pixel) {
-        if (detail::pixelHasValidColor(image, pixel) && std::isfinite(luminanceAt(image, pixel))) {
-            return true;
-        }
-    }
-    return false;
-}
-
-} // namespace
-
-StretchResult Stretch::apply(const ImageBuffer& image, const StretchOptions& options) const {
-    if (image.empty() || image.channels == 0 || image.pixels.size() != image.sampleCount()) {
-        return stretchError("ImageBufferInvalid", "Input image must be a non-empty float image");
-    }
-    if (!std::isfinite(options.blackPoint) || !std::isfinite(options.midPoint) ||
-        !std::isfinite(options.whitePoint) || !std::isfinite(options.arcsinhStrength)) {
-        return stretchError("ArgumentInvalid", "Stretch options must be finite");
-    }
-    if (options.whitePoint <= options.blackPoint) {
-        return stretchError("ArgumentInvalid", "whitePoint must be greater than blackPoint");
-    }
-    if (options.midPoint <= 0.0F || options.midPoint >= 1.0F) {
-        return stretchError("ArgumentInvalid", "midPoint must be between 0 and 1");
-    }
-    if (options.arcsinhStrength < 0.0F) {
-        return stretchError("ArgumentInvalid", "arcsinhStrength must be greater than or equal to zero");
-    }
-    if (hasInvalidCoveredSample(image)) {
-        return stretchError("ImageBufferInvalid", "Covered image colors and alpha must be finite");
-    }
-
-    ImageBuffer output = image;
-    const double mid = std::clamp(static_cast<double>(options.midPoint), 0.001, 0.999);
-    const double gamma = std::log(0.5) / std::log(mid);
-    detail::parallelRanges(image.pixelCount(), 262144, [&](std::size_t begin, std::size_t end) noexcept {
-        for (std::size_t pixel = begin; pixel < end; ++pixel) {
-            const auto offset = pixel * image.channels;
-            if (!detail::pixelHasValidColor(image, pixel)) {
-                detail::clearMaskedPixel(output, pixel);
-                continue;
-            }
-            const auto colorChannels = std::min<std::uint16_t>(3, image.channels);
-            if (options.preserveColor && colorChannels >= 3) {
-                const double luminance = luminanceAt(image, pixel);
-                const float mapped = stretchSample(static_cast<float>(luminance), options, gamma);
-                // Measure color ratios from the selected black point. Background
-                // subtraction can leave signed samples with luminance near zero;
-                // dividing by that original luminance amplifies chroma without bound.
-                const double signal = luminance - options.blackPoint;
-                if (signal <= 1.0e-6) {
-                    output.pixels[offset] = mapped;
-                    output.pixels[offset + 1] = mapped;
-                    output.pixels[offset + 2] = mapped;
-                } else {
-                    const double ratio = mapped / signal;
-                    output.pixels[offset] =
-                        static_cast<float>(std::clamp((image.pixels[offset] - options.blackPoint) * ratio, 0.0, 1.0));
-                    output.pixels[offset + 1] =
-                        static_cast<float>(std::clamp((image.pixels[offset + 1] - options.blackPoint) * ratio, 0.0, 1.0));
-                    output.pixels[offset + 2] =
-                        static_cast<float>(std::clamp((image.pixels[offset + 2] - options.blackPoint) * ratio, 0.0, 1.0));
-                }
-            } else {
-                for (std::uint16_t channel = 0; channel < colorChannels; ++channel) {
-                    output.pixels[offset + channel] = stretchSample(image.pixels[offset + channel], options, gamma);
-                }
-            }
-        }
-    });
-    output.colorEncoding = ColorEncoding::SRGB;
-
-    StretchResult result;
-    result.ok = true;
-    result.image = std::move(output);
-    return result;
-}
-
-StretchOptions Stretch::estimateAuto(const ImageBuffer& image, const AutoStretchOptions& options) const {
-    if (image.empty() || image.channels == 0 || image.pixels.size() != image.sampleCount()) {
-        return {};
-    }
-    const AutoStretchOptions defaults;
-    const AutoStretchOptions safeOptions{
-        .shadowsSigma = std::isfinite(options.shadowsSigma) && options.shadowsSigma > 0.0F
-                            ? options.shadowsSigma
-                            : defaults.shadowsSigma,
-        .targetBackground = std::isfinite(options.targetBackground) && options.targetBackground > 0.0F &&
-                                    options.targetBackground < 1.0F
-                                ? options.targetBackground
-                                : defaults.targetBackground,
-        .highlightClip = std::isfinite(options.highlightClip) && options.highlightClip > 0.0F &&
-                                 options.highlightClip <= 1.0F
-                             ? options.highlightClip
-                             : defaults.highlightClip,
-        .arcsinhStrength = std::isfinite(options.arcsinhStrength) && options.arcsinhStrength >= 0.0F
-                               ? options.arcsinhStrength
-                               : defaults.arcsinhStrength,
-    };
-    const auto stats = autoStatistics(image, safeOptions.highlightClip);
-    if (!stats.valid) return {};
+StretchOptions autoParameters(const AutoStatistics& stats, const AutoStretchOptions& options) {
     const double background = stats.background;
     const double dataScale =
         std::max({1.0, std::fabs(background), std::fabs(stats.minimum), std::fabs(stats.maximum)});
     const double minimumSpan = dataScale * 1.0e-6;
-    double black = std::max(stats.minimum, background - static_cast<double>(safeOptions.shadowsSigma) * stats.mad);
+    double black = std::max(stats.minimum, background - static_cast<double>(options.shadowsSigma) * stats.mad);
     double white = stats.white;
     if (!std::isfinite(black) || !std::isfinite(white) || white - black <= minimumSpan) {
         black = background - minimumSpan;
@@ -351,7 +235,7 @@ StretchOptions Stretch::estimateAuto(const ImageBuffer& image, const AutoStretch
     const double normalizedBackground = std::clamp(
         (background - blackPoint) / (static_cast<double>(whitePoint) - blackPoint), 0.001, 0.999
     );
-    const double target = std::clamp(static_cast<double>(safeOptions.targetBackground), 0.001, 0.999);
+    const double target = std::clamp(static_cast<double>(options.targetBackground), 0.001, 0.999);
     const double gamma = std::log(target) / std::log(normalizedBackground);
     const float midPoint = static_cast<float>(std::clamp(std::pow(0.5, 1.0 / gamma), 0.001, 0.999));
 
@@ -359,11 +243,112 @@ StretchOptions Stretch::estimateAuto(const ImageBuffer& image, const AutoStretch
         .blackPoint = blackPoint,
         .midPoint = midPoint,
         .whitePoint = whitePoint,
-        .arcsinhStrength = safeOptions.arcsinhStrength,
+        .arcsinhStrength = options.arcsinhStrength,
     };
 }
 
-StretchResult Stretch::applyAuto(const ImageBuffer& image, const AutoStretchOptions& options) const {
+// Once finite covered channels and alpha have been checked, luminance (a
+// convex combination of float samples accumulated in double) is finite too.
+StretchResult stretchValidatedImage(ImageBuffer image, const StretchOptions& options) {
+    const double mid = std::clamp(static_cast<double>(options.midPoint), 0.001, 0.999);
+    const double gamma = std::log(0.5) / std::log(mid);
+    detail::parallelRanges(image.pixelCount(), 262144, [&](std::size_t begin, std::size_t end) noexcept {
+        for (std::size_t pixel = begin; pixel < end; ++pixel) {
+            const auto offset = pixel * image.channels;
+            if (detail::pixelCoverage(image, pixel) <= 1.0e-6F) {
+                detail::clearMaskedPixel(image, pixel);
+                continue;
+            }
+            const auto colorChannels = std::min<std::uint16_t>(3, image.channels);
+            if (options.preserveColor && colorChannels >= 3) {
+                const double luminance = luminanceAt(image, pixel);
+                const float mapped = stretchSample(static_cast<float>(luminance), options, gamma);
+                // Measure color ratios from the selected black point. Background
+                // subtraction can leave signed samples with luminance near zero;
+                // dividing by that original luminance amplifies chroma without bound.
+                const double signal = luminance - options.blackPoint;
+                if (signal <= 1.0e-6) {
+                    image.pixels[offset] = mapped;
+                    image.pixels[offset + 1] = mapped;
+                    image.pixels[offset + 2] = mapped;
+                } else {
+                    const double ratio = mapped / signal;
+                    image.pixels[offset] =
+                        static_cast<float>(std::clamp((image.pixels[offset] - options.blackPoint) * ratio, 0.0, 1.0));
+                    image.pixels[offset + 1] =
+                        static_cast<float>(std::clamp((image.pixels[offset + 1] - options.blackPoint) * ratio, 0.0, 1.0));
+                    image.pixels[offset + 2] =
+                        static_cast<float>(std::clamp((image.pixels[offset + 2] - options.blackPoint) * ratio, 0.0, 1.0));
+                }
+            } else {
+                for (std::uint16_t channel = 0; channel < colorChannels; ++channel) {
+                    image.pixels[offset + channel] = stretchSample(image.pixels[offset + channel], options, gamma);
+                }
+            }
+        }
+    });
+    image.colorEncoding = ColorEncoding::SRGB;
+
+    StretchResult result;
+    result.ok = true;
+    result.image = std::move(image);
+    return result;
+}
+
+} // namespace
+
+StretchResult Stretch::apply(const ImageBuffer& image, const StretchOptions& options) const {
+    if (image.empty() || image.channels == 0 || image.pixels.size() != image.sampleCount()) {
+        return stretchError("ImageBufferInvalid", "Input image must be a non-empty float image");
+    }
+    if (!std::isfinite(options.blackPoint) || !std::isfinite(options.midPoint) ||
+        !std::isfinite(options.whitePoint) || !std::isfinite(options.arcsinhStrength)) {
+        return stretchError("ArgumentInvalid", "Stretch options must be finite");
+    }
+    if (options.whitePoint <= options.blackPoint) {
+        return stretchError("ArgumentInvalid", "whitePoint must be greater than blackPoint");
+    }
+    if (options.midPoint <= 0.0F || options.midPoint >= 1.0F) {
+        return stretchError("ArgumentInvalid", "midPoint must be between 0 and 1");
+    }
+    if (options.arcsinhStrength < 0.0F) {
+        return stretchError("ArgumentInvalid", "arcsinhStrength must be greater than or equal to zero");
+    }
+    if (detail::imageHasInvalidCoveredColor(image)) {
+        return stretchError("ImageBufferInvalid", "Covered image colors and alpha must be finite");
+    }
+
+    return stretchValidatedImage(image, options);
+}
+
+StretchOptions Stretch::estimateAuto(const ImageBuffer& image, const AutoStretchOptions& options) const {
+    if (image.empty() || image.channels == 0 || image.pixels.size() != image.sampleCount()) {
+        return {};
+    }
+    const AutoStretchOptions defaults;
+    const AutoStretchOptions safeOptions{
+        .shadowsSigma = std::isfinite(options.shadowsSigma) && options.shadowsSigma > 0.0F
+                            ? options.shadowsSigma
+                            : defaults.shadowsSigma,
+        .targetBackground = std::isfinite(options.targetBackground) && options.targetBackground > 0.0F &&
+                                    options.targetBackground < 1.0F
+                                ? options.targetBackground
+                                : defaults.targetBackground,
+        .highlightClip = std::isfinite(options.highlightClip) && options.highlightClip > 0.0F &&
+                                 options.highlightClip <= 1.0F
+                             ? options.highlightClip
+                             : defaults.highlightClip,
+        .arcsinhStrength = std::isfinite(options.arcsinhStrength) && options.arcsinhStrength >= 0.0F
+                               ? options.arcsinhStrength
+                               : defaults.arcsinhStrength,
+    };
+    const auto stats = autoStatistics(image, safeOptions.highlightClip, false);
+    return stats.valid ? autoParameters(stats, safeOptions) : StretchOptions{};
+}
+
+namespace {
+template<class Buffer>
+StretchResult autoStretch(Buffer&& image, const AutoStretchOptions& options) {
     if (image.empty() || image.channels == 0 || image.pixels.size() != image.sampleCount()) {
         return stretchError("ImageBufferInvalid", "Input image must be a non-empty float image");
     }
@@ -374,15 +359,27 @@ StretchResult Stretch::applyAuto(const ImageBuffer& image, const AutoStretchOpti
         return stretchError("ArgumentInvalid", "Auto stretch options are outside valid ranges");
     }
 
-    if (hasInvalidCoveredSample(image)) {
+    if (detail::imageHasInvalidCoveredColor(image)) {
         return stretchError("ImageBufferInvalid", "Covered image colors and alpha must be finite");
     }
 
-    if (!hasValidLuminanceSample(image)) {
+    const auto stats = autoStatistics(image, options.highlightClip, true);
+    if (!stats.valid) {
         return stretchError("ImageCoverageEmpty", "Auto stretch requires at least one valid covered pixel");
     }
 
-    return apply(image, estimateAuto(image, options));
+    const auto parameters = autoParameters(stats, options);
+    return stretchValidatedImage(std::forward<Buffer>(image), parameters);
+}
+
+} // namespace
+
+StretchResult Stretch::applyAuto(const ImageBuffer& image, const AutoStretchOptions& options) const {
+    return autoStretch(image, options);
+}
+
+StretchResult Stretch::applyAuto(ImageBuffer&& image, const AutoStretchOptions& options) const {
+    return autoStretch(std::move(image), options);
 }
 
 } // namespace photonstack

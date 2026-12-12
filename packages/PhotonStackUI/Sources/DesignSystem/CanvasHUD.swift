@@ -10,12 +10,49 @@ struct CanvasHUDInfo: Equatable {
     var domain: String
 }
 
+@MainActor
+final class CanvasHUDActivity: ObservableObject {
+    @Published private(set) var idle = false
+    private let idleDelay: Duration
+    private var deadline = ContinuousClock.now
+    private var idleTask: Task<Void, Never>?
+
+    init(idleDelay: Duration = .seconds(2)) {
+        self.idleDelay = idleDelay
+    }
+
+    func wake() {
+        deadline = .now + idleDelay
+        if idle { idle = false }
+        guard idleTask == nil else { return }
+        // Pointer events only move the deadline. One sleeper checks it until
+        // movement stops, then publishes a single change to the HUD.
+        idleTask = Task { [weak self] in
+            while let next = self?.deadline {
+                do { try await Task.sleep(until: next, clock: .continuous) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                if self.deadline <= .now {
+                    self.idleTask = nil
+                    self.idle = true
+                    return
+                }
+            }
+        }
+    }
+
+    func stop() {
+        idleTask?.cancel()
+        idleTask = nil
+    }
+}
+
 /// Wrap the existing preview so pointer observation does not place an invisible
 /// hit-testing view over its pan, pinch and double-click gestures.
 struct CanvasHUD<Content: View, Overlays: View>: View {
     let info: CanvasHUDInfo
     let chinese: Bool
     let zoomPercent: Double
+    let isFitting: Bool
     var isActualSize = false
     @Binding var isComparing: Bool
     @Binding var background: PhotonStackCanvasBackground
@@ -28,31 +65,31 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
     private let sourceMenu: AnyView?
     private let onCompareResults: (() -> Void)?
     private let provenanceIdentifier: String?
-    private let pixelReading: String?
+    private let pixelReadout: AnyView?
     private let loadingLabel: String?
     private let progress: Double?
     private let overlays: Overlays
     private let content: Content
-    @State private var idle = false
-    @State private var activity = 0
+    @StateObject private var activity = CanvasHUDActivity()
     private enum Control: Hashable { case fit, actualSize, zoomOut, zoomIn, compare, source, overlays, background }
     @FocusState private var focusedControl: Control?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
 
-    init(info: CanvasHUDInfo, chinese: Bool, zoomPercent: Double, isActualSize: Bool = false,
+    init(info: CanvasHUDInfo, chinese: Bool, zoomPercent: Double, isFitting: Bool, isActualSize: Bool = false,
          isComparing: Binding<Bool>, background: Binding<PhotonStackCanvasBackground>,
          onFit: @escaping () -> Void, onActualSize: @escaping () -> Void,
          onZoomOut: @escaping () -> Void, onZoomIn: @escaping () -> Void,
          canCompare: Bool = true, compareUnavailableReason: String? = nil,
          sourceMenu: AnyView? = nil, onCompareResults: (() -> Void)? = nil,
-         provenanceIdentifier: String? = nil, pixelReading: String? = nil,
+         provenanceIdentifier: String? = nil, pixelReadout: AnyView? = nil,
          loadingLabel: String? = nil, progress: Double? = nil,
          @ViewBuilder overlays: () -> Overlays, @ViewBuilder content: () -> Content) {
         self.info = info
         self.chinese = chinese
         self.zoomPercent = zoomPercent
+        self.isFitting = isFitting
         self.isActualSize = isActualSize
         _isComparing = isComparing
         _background = background
@@ -65,7 +102,7 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
         self.sourceMenu = sourceMenu
         self.onCompareResults = onCompareResults
         self.provenanceIdentifier = provenanceIdentifier
-        self.pixelReading = pixelReading
+        self.pixelReadout = pixelReadout
         self.loadingLabel = loadingLabel
         self.progress = progress
         self.overlays = overlays()
@@ -74,7 +111,7 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
 
     private var opacity: Double {
         // Accessibility preferences keep the surface legible at all times.
-        idle && focusedControl == nil && !reduceTransparency && contrast != .increased ? 0.4 : 1
+        activity.idle && focusedControl == nil && !reduceTransparency && contrast != .increased ? 0.4 : 1
     }
 
     var body: some View {
@@ -101,12 +138,7 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
             }
             .overlay(alignment: .bottom) {
                 VStack(spacing: 6) {
-                    if let pixelReading {
-                        Text(pixelReading).font(.system(.caption2, design: .monospaced))
-                            .padding(.horizontal, 8).padding(.vertical, 4).photonStackHUDSurface()
-                            .accessibilityIdentifier("workspace.pixel-reading")
-                            .allowsHitTesting(false)
-                    }
+                    if let pixelReadout { pixelReadout }
                     controls
                 }
                     .padding(PhotonStackTheme.Spacing.medium)
@@ -115,12 +147,9 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
             .onContinuousHover { phase in
                 if case .active = phase { wake() }
             }
-            .task(id: activity) {
-                do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                guard !Task.isCancelled else { return }
-                idle = true
-            }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: idle)
+            .onAppear { wake() }
+            .onDisappear { activity.stop() }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: activity.idle)
             .onChange(of: focusedControl) { _, focused in if focused != nil { wake() } }
             .onChange(of: isComparing) { _, _ in wake() }
             .onChange(of: background) { _, _ in wake() }
@@ -182,8 +211,10 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
             Button(chinese ? "适应" : "Fit") { wake(); onFit() }
                 .frame(minWidth: 22, minHeight: 22)
                 .focused($focusedControl, equals: .fit)
+                .foregroundStyle(isFitting ? PhotonStackTheme.accent : PhotonStackTheme.textPrimary)
                 .help(chinese ? "适应窗口（⌘0 / Z）" : "Fit to window (⌘0 / Z)")
                 .accessibilityLabel(chinese ? "适应窗口" : "Fit to window")
+                .accessibilityAddTraits(isFitting ? .isSelected : [])
             Button("1:1") { wake(); onActualSize() }
                 .frame(minWidth: 22, minHeight: 22)
                 .focused($focusedControl, equals: .actualSize)
@@ -269,24 +300,25 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
     }
 
     private func wake() {
-        idle = false
-        activity &+= 1
+        activity.wake()
     }
 }
 
 private struct CanvasHUDPreview: View {
     let chinese: Bool
     @State private var zoom = 48.0
+    @State private var fit = true
     @State private var comparing = false
     @State private var background: PhotonStackCanvasBackground = .nearBlack
     @State private var showStars = false
     var body: some View {
         CanvasHUD(info: CanvasHUDInfo(fileName: "M31_Light_0042.fit", dimensions: "6248 × 4176",
                                       source: chinese ? "预览" : "Preview", domain: chinese ? "显示域" : "Display domain"),
-                  chinese: chinese, zoomPercent: zoom, isActualSize: zoom == 100,
+                  chinese: chinese, zoomPercent: zoom, isFitting: fit, isActualSize: !fit && zoom == 100,
                   isComparing: $comparing, background: $background,
-                  onFit: { zoom = 48 }, onActualSize: { zoom = 100 },
-                  onZoomOut: { zoom = max(5, zoom / 1.25) }, onZoomIn: { zoom = min(800, zoom * 1.25) }) {
+                  onFit: { fit = true; zoom = 48 }, onActualSize: { fit = false; zoom = 100 },
+                  onZoomOut: { fit = false; zoom = max(5, zoom / 1.25) },
+                  onZoomIn: { fit = false; zoom = min(800, zoom * 1.25) }) {
             Toggle(chinese ? "星点" : "Stars", isOn: $showStars)
         } content: {
             Rectangle().fill(PhotonStackTheme.scopeWell)

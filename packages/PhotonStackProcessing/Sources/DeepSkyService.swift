@@ -89,6 +89,7 @@ public extension ProcessingService {
         report.selectedCount = previous.selectedCount
         report.referenceIndex = previous.referenceIndex
         report.frames = previous.frames
+        report.analysisCache = previous.analysisCache
         report.rejectionLow = previous.rejectionLow
         report.rejectionHigh = previous.rejectionHigh
         report.sensorPatternReport = previous.sensorPatternReport
@@ -127,7 +128,8 @@ public extension ProcessingService {
         stackWorkers: Int = 0,
         gpuAcceleration: Bool? = nil,
         computeBackend: DeepSkyComputeBackend? = nil,
-        buildIdentity: String? = nil
+        buildIdentity: String? = nil,
+        analysisCache: URL? = nil
     ) async throws -> DeepSkyReport {
         guard !FileManager.default.fileExists(atPath: outputDirectory.path) else {
             throw ProcessingServiceError.outputCommitFailed(path: outputDirectory.path, reason: "Deep-sky runs require a new output directory.")
@@ -142,13 +144,13 @@ public extension ProcessingService {
             // explicitly owned intermediates; retain reports and final masters.
             try? FileManager.default.removeItem(at: outputDirectory.appendingPathComponent(".aligned-work"))
         }
-        var reuse = try await prepareDeepSkyReuse(recipe: recipe, buildIdentity: analyzeOnly ? nil : buildIdentity)
+        let pendingReuse = try await prepareDeepSkyRunReuse(recipe: recipe, buildIdentity: analyzeOnly ? nil : buildIdentity)
         var args = ["deep-sky", "--recipe", recipe.path, "--output-dir", outputDirectory.path]
+        if let analysisCache { args += ["--analysis-cache", analysisCache.path] }
         if analyzeOnly { args.append("--analyze-only") }
         if analysisWorkers > 0 { args += ["--analysis-workers", String(analysisWorkers)] }
         if stackWorkers > 0 { args += ["--stack-workers", String(stackWorkers)] }
         let backend = computeBackend ?? DeepSkyComputeBackend(gpuAcceleration: gpuAcceleration)
-        reuse?.computeBackend = backend
         args += ["--gpu-acceleration", backend == .cpu ? "off" : "on"]
         args += ["--compute-backend", backend.rawValue]
         var report: DeepSkyReport = try decodeDeepSkyOutput(await runCLI(arguments: args))
@@ -165,13 +167,9 @@ public extension ProcessingService {
             report.developedSHA256 = try deepSkySourceDigest(URL(fileURLWithPath: report.developed))
             let reportURL = outputDirectory.appendingPathComponent("app-report.json")
             try JSONEncoder().encode(report).write(to: reportURL, options: .atomic)
-            if var reuse {
-                if reuse.recipe != report.recipe {
-                    let paths = try DeepSkyResultReuse.sourcePaths(inRecipe: report.recipe)
-                    let identities = Set(paths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
-                    guard identities == Set(reuse.sources.map(\.path)) else { throw DeepSkyRecipeError.inputsChanged }
-                    reuse.recipe = report.recipe
-                }
+            if let pendingReuse {
+                var reuse = try await DeepSkyResultReuse.completeRun(pendingReuse, report: report)
+                reuse.computeBackend = backend
                 try await DeepSkyResultReuse.publish(reuse, report: report, reportURL: reportURL)
             }
         }
@@ -182,6 +180,25 @@ public extension ProcessingService {
         let data = try BoundedDocumentIO.read(from: url, maximumBytes: 4 * 1024 * 1024, fileManager: .default)
         guard let text = String(data: data, encoding: .utf8) else { throw DeepSkyRecipeError.invalidText }
         return text
+    }
+
+    private func prepareDeepSkyRunReuse(recipe: URL, buildIdentity: String?) async throws -> DeepSkyResultReuse.PendingRun? {
+        #if os(macOS)
+        guard let buildIdentity, let cli = self as? CLIProcessingService else { return nil }
+        let text = try readDeepSkyRecipeText(recipe)
+        if let paths = try? DeepSkyResultReuse.sourcePaths(inRecipe: text, requiringCanonicalLines: true), !paths.isEmpty,
+           paths.allSatisfy({ $0.hasPrefix("/") }), text.contains("\noutput.save-denoise-stages ") {
+            return try DeepSkyResultReuse.prepareRun(recipe: text, paths: paths,
+                inputs: DeepSkyResultReuse.inputPaths(inRecipe: text), buildIdentity: buildIdentity, engine: cli.executableURL)
+        }
+        let inspected = try await inspectDeepSkyRecipe(recipe)
+        var paths = inspected.inputs
+        paths += try DeepSkyResultReuse.calibrationSourcePaths(values: inspected.values)
+        return try DeepSkyResultReuse.prepareRun(recipe: inspected.recipe, paths: paths, inputs: inspected.inputs,
+                                                 buildIdentity: buildIdentity, engine: cli.executableURL)
+        #else
+        return nil
+        #endif
     }
 
     private func prepareDeepSkyReuse(recipe: URL, buildIdentity: String?,
@@ -203,11 +220,14 @@ public extension ProcessingService {
         #endif
     }
 
-    func reusableDeepSkyResult(reportURL: URL, recipe: String, output: URL, buildIdentity: String, computeBackend: DeepSkyComputeBackend? = nil) async throws -> URL? {
+    func reusableDeepSkyResult(reportURL: URL, recipe: String, output: URL, buildIdentity: String,
+                              computeBackend: DeepSkyComputeBackend? = nil,
+                              validationMode: DeepSkyResultReuse.ValidationMode = .currentEngine) async throws -> URL? {
         #if os(macOS)
         guard let cli = self as? CLIProcessingService else { return nil }
         return try await DeepSkyResultReuse.validatedOutput(reportURL: reportURL, recipe: recipe,
-            output: output, buildIdentity: buildIdentity, engine: cli.executableURL, computeBackend: computeBackend)
+            output: output, buildIdentity: buildIdentity, engine: cli.executableURL, computeBackend: computeBackend,
+            validationMode: validationMode)
         #else
         return nil
         #endif

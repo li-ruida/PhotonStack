@@ -73,6 +73,9 @@ struct DeepSkyReviewTable: NSViewRepresentable {
         var content: ContentKey?
         private var paths: [String] = []
         private var rowAt: ((Int) -> Row)?
+        // AppKit requests one view per column. A row's localized evidence and
+        // numeric formatting are shared by all four cells until data changes.
+        private var rows: [Int: Row] = [:]
         private var select: ((Set<String>) -> Void)?
         private var sortChanged: ((DeepSkyReviewSort, Bool) -> Void)?
         private var applying = false
@@ -122,7 +125,10 @@ struct DeepSkyReviewTable: NSViewRepresentable {
             paths = newPaths
             rowAt = row
             self.select = select
-            if changed || redraw { table.reloadData() }
+            if changed || redraw {
+                rows.removeAll(keepingCapacity: true)
+                table.reloadData()
+            }
             if applySelection {
                 let indexes = IndexSet(paths.indices.filter { selected.contains(paths[$0]) })
                 if table.selectedRowIndexes != indexes { table.selectRowIndexes(indexes, byExtendingSelection: false) }
@@ -171,7 +177,14 @@ struct DeepSkyReviewTable: NSViewRepresentable {
         }
 
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row index: Int) -> NSView? {
-            guard paths.indices.contains(index), let data = rowAt?(index), let column = tableColumn else { return nil }
+            guard paths.indices.contains(index), let column = tableColumn else { return nil }
+            let data: Row
+            if let cached = rows[index] { data = cached }
+            else {
+                guard let prepared = rowAt?(index) else { return nil }
+                rows[index] = prepared
+                data = prepared
+            }
             if column.identifier.rawValue == "exposure" {
                 let id = NSUserInterfaceItemIdentifier("review-frame")
                 let cell = tableView.makeView(withIdentifier: id, owner: nil) as? FrameCell ?? FrameCell(frame: .zero)

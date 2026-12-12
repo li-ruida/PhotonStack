@@ -405,7 +405,7 @@ func perform() throws {
     let sheetKeys: [(String, CGKeyCode, CGEventFlags)] = [
         ("command-1", 18, .maskCommand), ("command-plus", 24, [.maskCommand, .maskShift]),
         ("z", 6, []), ("space", 49, []), ("backslash", 42, []), ("tab", 48, []),
-        ("sidebar", 1, [.maskControl, .maskCommand]), ("inspector", 34, [.maskAlternate, .maskCommand])
+        ("search", 3, .maskCommand), ("sidebar", 1, [.maskControl, .maskCommand]), ("inspector", 34, [.maskAlternate, .maskCommand])
     ]
     for (name, code, flags) in sheetKeys {
         try event(code, down: true, flags: flags)
@@ -422,10 +422,36 @@ func perform() throws {
     try replaceExposure(originalExposure)
     exposureChanged = false
     let final = try snapshot("final-restored")
-    check("source-preserved", inputUnchanged(initial, final), evidence: ["initial", "final-restored"], "All interactions preserve model input and preview URLs")
+    check("source-preserved", inputUnchanged(initial, final), evidence: ["initial", "final-restored"], "Canvas and panel interactions preserve model input and preview URLs")
     let finalValue = numericField().flatMap { attribute($0, kAXValueAttribute) }
     let finalText = (finalValue as? String) ?? (finalValue as? NSNumber)?.stringValue ?? ""
     check("exposure-restored", finalText == originalExposure, evidence: ["final-restored"], "Exposure numeric field is restored to its original value \(originalExposure)")
+
+    try focusCanvas()
+    try key(48)
+    let hidden = try snapshot("search-hidden")
+    try key(3, flags: .maskCommand)
+    let search = try snapshot("search-focused")
+    check("command-f", flag(hidden, "focusMode") && !flag(search, "focusMode") &&
+          flag(search, "sidebarVisible") && flag(search, "fieldEditing") && find("sidebar.search") != nil,
+          evidence: ["search-hidden", "search-focused"], "Cmd F reveals and focuses asset search")
+    guard flag(search, "fieldEditing") else { throw DriverFailure(description: "Asset search did not receive focus") }
+    try type("not-present")
+    let empty = try snapshot("search-empty")
+    check("search-preserves-preview", find("sidebar.search.empty") != nil && inputUnchanged(final, empty),
+          evidence: ["search-empty"], "Filtering to an empty list preserves the preview")
+    try key(53)
+    let cleared = try snapshot("search-cleared")
+    check("search-escape", !flag(cleared, "fieldEditing") && find("sidebar.search.empty") == nil && inputUnchanged(final, cleared),
+          evidence: ["search-cleared"], "Escape clears the query and leaves the field")
+    try key(3, flags: .maskCommand)
+    try type("Light-0003")
+    try key(36)
+    let selected = try snapshot("search-submitted")
+    check("search-return", !flag(selected, "fieldEditing") &&
+          (selected["previewURL"] as? String)?.hasSuffix("Light-0003.png") == true,
+          evidence: ["search-submitted"], "Return selects the first matching original")
+
 }
 
 do { try perform() }

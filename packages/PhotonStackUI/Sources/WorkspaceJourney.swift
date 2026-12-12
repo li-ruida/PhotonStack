@@ -48,18 +48,19 @@ struct WorkspaceJourneyState {
 
 extension PhotonStackWorkspaceModel {
     var journeyAnalysisIsCurrent: Bool {
-        DeepSkyReview.analysisIsCurrent(project.deepSkySettings?.lastReport, recipe: displayedDeepSkyRecipe())
+        guard let report = project.deepSkySettings?.lastReport, report.success else { return false }
+        return deepSkyRecipeMatch(for: report).analysis
     }
 
     var journeyResultIsCurrent: Bool {
         guard let report = project.deepSkySettings?.lastReport,
               report.success, !report.analysisOnly, latestDeepSkyResultURL != nil else { return false }
-        return DeepSkyReview.sameResultRecipe(displayedDeepSkyRecipe(), report.recipe)
+        return deepSkyRecipeMatch(for: report).result
     }
 
     var journeyKeptCount: Int {
         guard journeyAnalysisIsCurrent, let report = project.deepSkySettings?.lastReport else { return lightAssets.count }
-        return DeepSkyReview.keptCount(report.frames, settings: deepSkySettings)
+        return DeepSkyReview.keptCount(report.frames, settings: displayedDeepSkySettings)
     }
 }
 
@@ -134,8 +135,8 @@ struct WorkspaceJourneyPresentation {
     }
 
     var excludedCount: Int {
-        guard state.step == .stack, let report = model.deepSkySettings.lastReport else { return 0 }
-        return report.frames.count - DeepSkyReview.keptCount(report.frames, settings: model.deepSkySettings)
+        guard state.step == .stack, let report = model.project.deepSkySettings?.lastReport else { return 0 }
+        return report.frames.count - DeepSkyReview.keptCount(report.frames, settings: model.displayedDeepSkySettings)
     }
 
     func help(_ step: WorkspaceJourneyStep) -> String {

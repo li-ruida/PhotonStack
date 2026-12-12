@@ -66,7 +66,8 @@ private func writeDeepSkyProductStub(_ root: URL, output: URL, master: URL? = ni
         analysisWorkers: 3,
         stackWorkers: 6,
         gpuAcceleration: false,
-        computeBackend: .cpu
+        computeBackend: .cpu,
+        analysisCache: root.appendingPathComponent("prior analysis/analysis-cache.bin")
     )
     let arguments = try String(contentsOf: root.appendingPathComponent("arguments.txt"), encoding: .utf8)
         .split(separator: "\n").map(String.init)
@@ -78,6 +79,8 @@ private func writeDeepSkyProductStub(_ root: URL, output: URL, master: URL? = ni
     #expect(arguments.contains("cpu"))
     #expect(arguments.contains("--gpu-acceleration"))
     #expect(arguments.contains("off"))
+    let cacheArgument = try #require(arguments.firstIndex(of: "--analysis-cache"))
+    #expect(arguments[cacheArgument + 1] == root.appendingPathComponent("prior analysis/analysis-cache.bin").path)
 }
 
 @Test(arguments: [false, true])

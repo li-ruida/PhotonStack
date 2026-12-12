@@ -22,9 +22,11 @@
 #include <limits>
 #include <numeric>
 #include <set>
+#include <span>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/resource.h>
@@ -1054,14 +1056,15 @@ void processRobustRange(const PixelStorage& tileData, std::size_t frameCount, st
                        std::uint16_t channels, std::size_t outputPixelOffset, const StackOptions& options,
                        const std::vector<std::size_t>& inputOrder, ImageBuffer& output,
                        StackResult* report, StackResult* counters, ImageBuffer* noise, StackResult* groups, ImageBuffer* acceptedWeights,
-                       std::size_t begin, std::size_t end, const float* centers) {
+                       std::size_t begin, std::size_t end, const float* centers,
+                       std::span<const std::size_t> fallbackPixels) {
     const auto tileSamples = tilePixels * channels;
     std::vector<WeightedValue> values;
     std::vector<WeightedValue> scratch;
     std::vector<WeightedValue> retained;
     std::vector<WeightedValue> halves[2];
     if (noise) for (auto& half : halves) half.reserve((frameCount + 1) / 2);
-    std::vector<float> coverages(frameCount, 0.0F);
+    std::vector<float> sampleWeights(frameCount);
     std::vector<float> unitSamples;
     std::vector<std::uint32_t> indices;
     values.reserve(frameCount);
@@ -1076,22 +1079,30 @@ void processRobustRange(const PixelStorage& tileData, std::size_t frameCount, st
     const auto blockSize = std::min({end - begin, std::size_t(64),
         std::max<std::size_t>(1, 32768 / frameSamples)});
     std::vector<float> transposed(blockSize * frameSamples);
+    const auto pixelAt = [&](std::size_t i) { return fallbackPixels.empty() ? i : fallbackPixels[i]; };
     for (auto first = begin; first < end; first += blockSize) {
         const auto last = std::min(end, first + blockSize);
         for (std::size_t frame = 0; frame < frameCount; ++frame) {
-            const auto* source = tileData.data() + frame * tileSamples + first * channels;
-            for (std::size_t p = 0; p < last - first; ++p)
-                std::copy_n(source + p * channels, channels, transposed.data() + p * frameSamples + frame * channels);
+            const auto* source = tileData.data() + frame * tileSamples;
+            for (auto i = first; i < last; ++i) {
+                auto* dest = transposed.data() + (i - first) * frameSamples + frame * channels;
+                if (channels == 4) std::copy_n(source + pixelAt(i) * 4, 4, dest);
+                else std::copy_n(source + i * channels, channels, dest);
+            }
         }
-        for (auto pixel = first; pixel < last; ++pixel) {
-            const float* pixelSamples = transposed.data() + (pixel - first) * frameSamples;
+        for (auto i = first; i < last; ++i) {
+            const auto pixel = pixelAt(i);
+            const float* pixelSamples = transposed.data() + (i - first) * frameSamples;
             bool noiseValid = noise != nullptr;
             const auto noiseOffset = (outputPixelOffset + pixel) * 4;
             double coverageSum = 0.0;
             for (std::size_t frame = 0; frame < frameCount; ++frame) {
                 const auto frameOffset = frame * channels;
-                coverages[frame] = rowPixelCoverage(pixelSamples, channels, frameOffset);
-                coverageSum += coverages[frame] * (options.frameWeights.empty() ? 1.0F : options.frameWeights[frame]);
+                const float coverage = rowPixelCoverage(pixelSamples, channels, frameOffset);
+                const float weight = coverage * (options.frameWeights.empty() ? 1.0F : options.frameWeights[frame]);
+                coverageSum += weight;
+                // Tiny coverage still contributes to alpha, but never to RGB.
+                sampleWeights[frame] = coverage > 1.0e-6F ? weight : 0.F;
             }
 
             const auto outputOffset = (outputPixelOffset + pixel) * channels;
@@ -1102,10 +1113,9 @@ void processRobustRange(const PixelStorage& tileData, std::size_t frameCount, st
                 values.clear();
                 for (std::size_t frame = 0; frame < frameCount; ++frame) {
                     const auto frameOffset = frame * channels;
-                    const float coverage = coverages[frame];
-                    const float weight = coverage * (options.frameWeights.empty() ? 1.0F : options.frameWeights[frame]);
+                    const float weight = sampleWeights[frame];
                     const float value = pixelSamples[frameOffset + channel];
-                    if (coverage <= 1.0e-6F || weight <= 0.0F || !std::isfinite(value)) {
+                    if (weight <= 0.0F || !std::isfinite(value)) {
                         continue;
                     }
                     values.push_back({value, weight, frame});
@@ -1180,8 +1190,7 @@ void processRobustTile(const PixelStorage& tileData, std::size_t frameCount, std
     const auto requested = options.combineWorkers == 0
         ? std::min(hardware, detail::hardwareWorkerLimit())
         : options.combineWorkers;
-    const auto workers = std::max<std::size_t>(1, std::min<std::size_t>({requested, hardware,
-                                                                         tilePixels / 256}));
+    std::vector<std::size_t> fallbackPixels;
     std::vector<float> centers;
     if (options.preferMetalCombine) {
 #ifdef __APPLE__
@@ -1198,13 +1207,13 @@ void processRobustTile(const PixelStorage& tileData, std::size_t frameCount, std
                         report->rejectedLowSamples[frame] += std::uint64_t(counters[1]);
                         report->rejectedHighSamples[frame] += std::uint64_t(counters[2]);
                     }
-                for (std::size_t pixel = 0; pixel < tilePixels;) {
+                for (std::size_t pixel = 0; pixel < tilePixels; ++pixel) {
                     const auto* samples = reduced.data() + 12 * pixel;
                     if (samples[3] < 0) {
-                        const auto first = pixel++;
-                        while (pixel < tilePixels && reduced[12 * pixel + 3] < 0) ++pixel;
-                        processRobustRange(tileData, frameCount, tilePixels, channels, outputPixelOffset, options,
-                                           inputOrder, output, report, report, nullptr, nullptr, nullptr, first, pixel, nullptr);
+                        // Batch ambiguous weighted ties and masked pixels. Their
+                        // counts were excluded by Metal. Reuse CPU scratch and
+                        // split the actual fallback work, even at one edge.
+                        fallbackPixels.push_back(pixel);
                         continue;
                     }
                     const auto offset = (outputPixelOffset + pixel) * 4;
@@ -1213,9 +1222,8 @@ void processRobustTile(const PixelStorage& tileData, std::size_t frameCount, std
                         std::copy_n(samples + 4, 4, report->rejectionLow.pixels.data() + offset);
                         std::copy_n(samples + 8, 4, report->rejectionHigh.pixels.data() + offset);
                     }
-                    ++pixel;
                 }
-                return;
+                if (fallbackPixels.empty()) return;
             }
         }
         else if (options.method == StackMethod::SigmaClip && options.sigma.medianMad &&
@@ -1229,10 +1237,12 @@ void processRobustTile(const PixelStorage& tileData, std::size_t frameCount, std
         detail::recordBackend("cpu", "Metal unavailable on this platform");
 #endif
     }
+    const auto count = fallbackPixels.empty() ? tilePixels : fallbackPixels.size();
+    const auto workers = std::max<std::size_t>(1, std::min({requested, hardware, count / 256}));
     const float* bounds = centers.empty() ? nullptr : centers.data();
     if (workers == 1) {
         processRobustRange(tileData, frameCount, tilePixels, channels, outputPixelOffset, options,
-                           inputOrder, output, report, report, noise, groups, acceptedWeights, 0, tilePixels, bounds);
+                           inputOrder, output, report, report, noise, groups, acceptedWeights, 0, count, bounds, fallbackPixels);
         return;
     }
     // Pixel ranges are disjoint; frame traversal and floating-point reduction
@@ -1250,7 +1260,7 @@ void processRobustTile(const PixelStorage& tileData, std::size_t frameCount, std
         try {
             processRobustRange(tileData, frameCount, tilePixels, channels, outputPixelOffset, options,
                                inputOrder, output, report, report ? &counters[worker] : nullptr, noise, groups, acceptedWeights,
-                               tilePixels * worker / workers, tilePixels * (worker + 1) / workers, bounds);
+                               count * worker / workers, count * (worker + 1) / workers, bounds, fallbackPixels);
         } catch (...) {
             failures[worker] = std::current_exception();
         }
@@ -1290,7 +1300,7 @@ StackResult stackCachedRobustFrames(const std::vector<std::filesystem::path>& pa
     // Large sequences interleave hundreds of independent reads per tile.
     // Keep several reads in flight, bounded by the same combine worker limit
     // as CPU reduction. Tiny or single-worker jobs retain buffered serial I/O.
-    const auto readerCount = frameCount >= 32 && bytesPerFrameTile >= 16384
+    const auto readerCount = frameCount >= 16 && bytesPerFrameTile >= 16384
         ? std::clamp<std::size_t>(options.combineWorkers ? options.combineWorkers : 8, 1, 8) : 1;
     constexpr std::size_t readBufferBudget = 64ULL * 1024ULL * 1024ULL;
     const auto proposedBuffer = std::min<std::size_t>(256 * 1024, readBufferBudget / frameCount) / 4096 * 4096;
@@ -1818,14 +1828,15 @@ StackResult Stacker::stack(const std::vector<std::filesystem::path>& inputs, con
     return stackInputs(inputs, options, {});
 }
 
-StackResult detail::writeRegisteredFrame(const std::filesystem::path& path, const ImageBuffer& image,
-                                          bool normalize, RegisteredFrame& metadata, bool retainInMemory) {
+template<class Image>
+static StackResult storeRegisteredFrame(const std::filesystem::path& path, Image&& image,
+                                        bool normalize, detail::RegisteredFrame& metadata, bool retainInMemory) {
     if (image.channels != 4 || image.colorEncoding != ColorEncoding::Linear || image.pixels.size() != image.sampleCount())
         return stackError("TemporaryStorageInvalid", "Expected registered linear RGBA samples");
     metadata = {image.width, image.height, normalize ? sampledBackground(image) : std::array<float,3>{}, {}};
     if (retainInMemory) {
         try {
-            metadata.resident = std::make_shared<const PixelStorage>(image.pixels);
+            metadata.resident = std::make_shared<const PixelStorage>(std::forward<Image>(image).pixels);
             StackResult result; result.ok = true;
             return result;
         } catch (const std::bad_alloc&) {
@@ -1833,6 +1844,16 @@ StackResult detail::writeRegisteredFrame(const std::filesystem::path& path, cons
         }
     }
     return writeCachedFrame(path, image);
+}
+
+StackResult detail::writeRegisteredFrame(const std::filesystem::path& path, const ImageBuffer& image,
+                                         bool normalize, RegisteredFrame& metadata, bool retainInMemory) {
+    return storeRegisteredFrame(path, image, normalize, metadata, retainInMemory);
+}
+
+StackResult detail::writeRegisteredFrame(const std::filesystem::path& path, ImageBuffer&& image,
+                                         bool normalize, RegisteredFrame& metadata, bool retainInMemory) {
+    return storeRegisteredFrame(path, std::move(image), normalize, metadata, retainInMemory);
 }
 
 StackResult detail::combineRegisteredFrames(const std::vector<std::filesystem::path>& inputs,

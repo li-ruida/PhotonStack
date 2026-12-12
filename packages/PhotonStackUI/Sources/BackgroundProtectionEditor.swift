@@ -21,8 +21,8 @@ struct BackgroundProtectionEditor: View {
     }
     private var canApply: Bool {
         image != nil && failure == nil && ellipses.allSatisfy(\.valid) && model.canRefinishDeepSkyMaster
-            && model.deepSkySettings.lastReport == report
-            && (model.deepSkySettings.values["background.exclusions"] ?? "") == original
+            && model.project.deepSkySettings?.lastReport == report
+            && (model.project.deepSkySettings?.values["background.exclusions"] ?? "") == original
     }
 
     var body: some View {

@@ -93,3 +93,8 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME photonstack_image_plugin_cli COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_image_plugin.py $<TARGET_FILE:photonstack>)
   add_test(NAME photonstack_time_series_cli COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_time_series.py $<TARGET_FILE:photonstack>)
 endif()
+
+if(Python3_Interpreter_FOUND)
+  add_test(NAME photonstack_deep_sky_analysis_cache_cli_tests COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_deep_sky_analysis_cache.py" "$<TARGET_FILE:photonstack>")
+endif()

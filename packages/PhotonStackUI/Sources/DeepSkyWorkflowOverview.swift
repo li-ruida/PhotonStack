@@ -60,7 +60,7 @@ struct DeepSkyWorkflowOverview: View {
         }
         if let report = model.project.deepSkySettings?.lastReport,
            report.success, !report.analysisOnly, model.latestDeepSkyResultURL != nil,
-           DeepSkyReview.sameResultRecipe(model.displayedDeepSkyRecipe(), report.recipe) {
+           model.deepSkyRecipeMatch(for: report).result {
             return chinese ? "已处理 \(report.selectedCount) 张亮场，请检查成片。" : "Result ready from \(report.selectedCount) lights. Review the image."
         }
         if reportIsCurrent, model.canRefinishDeepSkyMaster {

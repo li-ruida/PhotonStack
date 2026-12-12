@@ -23,7 +23,7 @@ struct NarrowbandControl: View {
                 linePicker("Hα", selection: $hydrogen)
                 linePicker("OⅢ", selection: $oxygen)
                 ParameterSlider(title: zh ? "绿色中 Hα 比例" : "Hα fraction in green",
-                                value: $greenHydrogen, range: 0...1)
+                                value: $greenHydrogen, range: 0...1, resetValue: 0, resetLabel: zh ? "重置" : "Reset")
                 Text(zh ? "红色使用 Hα，蓝色使用 OⅢ。" : "Red uses Hα and blue uses OⅢ.").font(.caption)
                 Button(zh ? "保存 HOO 母片…" : "Save HOO master…") {
                     guard let hydrogen, let oxygen, let dest = chooseOutput("HOO") else { return }
@@ -101,7 +101,7 @@ struct NarrowbandControl: View {
                 }
                 if report.operation == "compose" || report.outputs.contains("Ha.fits") {
                     ParameterSlider(title: zh ? "重配绿色中 Hα 比例" : "Remix Hα in green",
-                                    value: $session.greenHydrogen, range: 0...1)
+                                    value: $session.greenHydrogen, range: 0...1, resetValue: 0, resetLabel: zh ? "重置" : "Reset")
                     Button(zh ? "重配并另存 HOO…" : "Remix & save HOO…") {
                         guard let dest = chooseOutput("HOO-remix") else { return }
                         model.startNarrowbandJob { service in

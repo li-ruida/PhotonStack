@@ -27,14 +27,25 @@ struct SpectralCalibrationCanvas: View {
             let origin = CGPoint(x: (geometry.size.width-size.width)/2, y: (geometry.size.height-size.height)/2)
             Canvas { context, _ in
                 context.draw(Image(nsImage: image), in: CGRect(origin: origin, size: size))
+                context.stroke(Path(CGRect(origin: origin, size: size)), with: .color(PhotonStackTheme.canvasMatte), lineWidth: 1)
                 for star in report.stars where showStars || star.id == selected {
                     guard let (x,y) = star.position, x >= 0, y >= 0, x < Double(report.width), y < Double(report.height) else { continue }
                     let point = CGPoint(x: origin.x+(x+0.5)*scale, y: origin.y+(y+0.5)*scale)
                     let radius = star.id == selected ? 8.0 : 3.5
-                    context.stroke(Path(ellipseIn: CGRect(x: point.x-radius, y: point.y-radius, width: radius*2, height: radius*2)),
-                                   with: .color(star.id == selected ? .white : spectralStarColor(star)), lineWidth: star.id == selected ? 2 : 1)
+                    var mark = Path()
+                    if star.status == "validation" || star.status == "fit" {
+                        mark.addEllipse(in: CGRect(x: point.x-radius, y: point.y-radius, width: radius*2, height: radius*2))
+                    } else {
+                        mark.move(to: CGPoint(x: point.x-radius, y: point.y-radius))
+                        mark.addLine(to: CGPoint(x: point.x+radius, y: point.y+radius))
+                        mark.move(to: CGPoint(x: point.x+radius, y: point.y-radius))
+                        mark.addLine(to: CGPoint(x: point.x-radius, y: point.y+radius))
+                    }
+                    let dash: [CGFloat] = star.status == "fit" ? [3, 2] : []
+                    context.stroke(mark, with: .color(Color(.sRGB, white: 0, opacity: 0.5)), style: StrokeStyle(lineWidth: 3, dash: dash))
+                    context.stroke(mark, with: .color(PhotonStackTheme.overlayStar), style: StrokeStyle(lineWidth: 1, dash: dash))
                 }
-            }.background(.black)
+            }.photonStackCanvas()
                 .gesture(SpatialTapGesture().onEnded { value in
                     let candidates = report.stars.compactMap { star -> (String, Double)? in
                         guard let (x,y) = star.position, x >= 0, y >= 0, x < Double(report.width), y < Double(report.height) else { return nil }

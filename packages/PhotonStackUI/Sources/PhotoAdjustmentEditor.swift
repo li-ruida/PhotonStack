@@ -14,6 +14,13 @@ final class InteractiveCurvePreview: ObservableObject {
     @Published var frame: Frame?
 }
 
+protocol PhotoAdjustmentPreviewRendering: Sendable {
+    func preview(input: URL, adjustments: PhotoAdjustments, warnings: PhotoClippingWarnings,
+                 preciseWarnings: Bool) async throws -> (image: CGImage, sourceSize: CGSize)
+}
+
+extension PhotoAdjustmentRenderer: PhotoAdjustmentPreviewRendering {}
+
 @MainActor
 final class PhotoAdjustmentPreview: ObservableObject {
     struct Frame {
@@ -24,11 +31,15 @@ final class PhotoAdjustmentPreview: ObservableObject {
     }
     @Published private(set) var frame: Frame?
     @Published private(set) var errorMessage: String?
-    private var pending: (URL, PhotoAdjustments, PhotoClippingWarnings)?
+    private var pending: (input: URL, settings: PhotoAdjustments, warnings: PhotoClippingWarnings)?
     private var task: Task<Void, Never>?
-    private var renderer: PhotoAdjustmentRenderer?
+    private var renderer: (any PhotoAdjustmentPreviewRendering)?
     private var refinement: Task<Void, Never>?
     private var generation = 0
+
+    init(renderer: (any PhotoAdjustmentPreviewRendering)? = nil) {
+        self.renderer = renderer
+    }
 
     func schedule(input: URL, settings: PhotoAdjustments, warnings: PhotoClippingWarnings = []) {
         generation += 1
@@ -41,23 +52,25 @@ final class PhotoAdjustmentPreview: ObservableObject {
         task = Task {
             // Consume the most recent slider state per frame. Only one render
             // is active even when pointer events arrive faster than the GPU.
-            while !Task.isCancelled, pending != nil {
+            while !Task.isCancelled, let (source, values, warnings) = pending {
+                pending = nil
+                let revision = generation
                 do {
-                    guard let (source, values, warnings) = pending else { break }
-                    pending = nil
-                    let revision = generation
                     let preview = try await renderer.preview(input: source, adjustments: values, warnings: warnings,
                                                              preciseWarnings: false)
                     try Task.checkCancellation()
-                    guard revision == generation else { continue }
+                    // While dragging, completed frames for this source and
+                    // overlay remain useful even when a newer value is queued.
+                    if let pending, pending.input != source || pending.warnings != warnings { continue }
                     frame = Frame(input: source, settings: values, image: preview.image, sourceSize: preview.sourceSize)
                     if errorMessage != nil { errorMessage = nil }
-                    if !warnings.isEmpty {
+                    if !warnings.isEmpty, revision == generation {
                         refinement = Task {
                             defer { if revision == generation { refinement = nil } }
                             do {
                                 try await Task.sleep(for: .milliseconds(200))
-                                let precise = try await renderer.preview(input: source, adjustments: values, warnings: warnings)
+                                let precise = try await renderer.preview(input: source, adjustments: values, warnings: warnings,
+                                                                        preciseWarnings: true)
                                 try Task.checkCancellation()
                                 guard revision == generation else { return }
                                 frame = Frame(input: source, settings: values, image: precise.image, sourceSize: precise.sourceSize)
@@ -69,6 +82,7 @@ final class PhotoAdjustmentPreview: ObservableObject {
                     }
                 } catch {
                     guard !Task.isCancelled else { return }
+                    guard revision == generation else { continue }
                     frame = nil
                     errorMessage = error.localizedDescription
                 }
@@ -154,15 +168,14 @@ struct PhotoAdjustmentEditor: View {
     @ObservedObject var model: PhotonStackWorkspaceModel
     let input: URL
     @ObservedObject var draft: PhotoAdjustmentDraft
-    let composition: Bool
+    @SceneStorage("finish.composition.expanded") private var compositionExpanded = false
     @State private var sourceSize: CGSize?
-    @State private var showBefore = false
     @State private var warnShadows = false
     @State private var warnHighlights = false
     private var warnings: PhotoClippingWarnings {
         var warnings = PhotoClippingWarnings()
-        if !composition && warnShadows { warnings.insert(.shadows) }
-        if !composition && warnHighlights { warnings.insert(.highlights) }
+        if warnShadows { warnings.insert(.shadows) }
+        if warnHighlights { warnings.insert(.highlights) }
         return warnings
     }
     private var chinese: Bool { model.language == .simplifiedChinese }
@@ -170,95 +183,32 @@ struct PhotoAdjustmentEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if PhotoAdjustments.supports(input) {
-                HStack {
-                    Button(chinese ? "重置" : "Reset") { draft.cancelPicker(); draft.settings = PhotoAdjustments() }
-                        .buttonStyle(.borderless)
-                    Toggle(chinese ? "查看调整前" : "Before", isOn: $showBefore)
-                        .toggleStyle(.button)
-                    Spacer()
-                    Button(chinese ? "应用调整" : "Apply edits") {
-                        model.startPhotoAdjustment(draft.settings, input: input)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityIdentifier("finish.apply")
+                sectionTitle(chinese ? "明暗" : "Light")
+                adjustmentRows([.exposure, .contrast, .highlights, .shadows, .blackPoint, .whitePoint])
+                ViewThatFits(in: .horizontal) {
+                    HStack { clippingToggles }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 4) { clippingToggles }
+                }.toggleStyle(.checkbox)
+                sectionTitle(chinese ? "色彩" : "Color")
+                ViewThatFits(in: .horizontal) {
+                    HStack { whiteBalanceButtons }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 4) { whiteBalanceButtons }
                 }
-                .disabled(draft.settings.isNeutral)
-                if composition {
-                    Picker(chinese ? "裁切比例" : "Aspect ratio", selection: $draft.settings.aspect) {
-                        ForEach(PhotoAdjustments.Aspect.allCases, id: \.self) { aspect in
-                            Text(aspect == .original ? (chinese ? "原始比例" : "Original") : aspect.rawValue).tag(aspect)
-                        }
-                    }
-                    HStack {
-                        Button { draft.settings.rotate(clockwise: false) } label: {
-                            Label(chinese ? "左转" : "Left", systemImage: "rotate.left")
-                        }
-                        Button { draft.settings.rotate(clockwise: true) } label: {
-                            Label(chinese ? "右转" : "Right", systemImage: "rotate.right")
-                        }
-                    }
-                    HStack {
-                        Toggle(chinese ? "水平翻转" : "Flip horizontally", isOn: $draft.settings.mirror)
-                            .toggleStyle(.button)
-                        Toggle(chinese ? "垂直翻转" : "Flip vertically", isOn: $draft.settings.flipVertical)
-                            .toggleStyle(.button)
-                    }
-                    ParameterSlider(title: chinese ? "裁切缩放" : "Crop zoom",
-                        value: $draft.settings.cropScale, range: 1...3, continuous: true)
-                    if let sourceSize {
-                        let size = draft.settings.quarterTurns.isMultiple(of: 2) ? sourceSize
-                            : CGSize(width: sourceSize.height, height: sourceSize.width)
-                        let crop = draft.settings.cropRect(in: size)
-                        if crop.width < size.width {
-                            ParameterSlider(title: chinese ? "水平取景" : "Horizontal framing",
-                                value: $draft.settings.horizontalPosition, range: 0...1, continuous: true)
-                        }
-                        if crop.height < size.height {
-                            ParameterSlider(title: chinese ? "垂直取景" : "Vertical framing",
-                                value: $draft.settings.verticalPosition, range: 0...1, continuous: true)
-                        }
-                        Text("\(Int(crop.width)) × \(Int(crop.height)) px")
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                } else {
-                    sectionTitle(chinese ? "明暗" : "Light")
-                    adjustmentRows([.exposure, .contrast, .highlights, .shadows, .blackPoint, .whitePoint])
-                    ViewThatFits(in: .horizontal) {
-                        HStack { clippingToggles }.fixedSize(horizontal: true, vertical: false)
-                        VStack(alignment: .leading, spacing: 4) { clippingToggles }
-                    }.toggleStyle(.checkbox)
-                    sectionTitle(chinese ? "色彩" : "Color")
-                    HStack {
-                        Button {
-                            showBefore = false
-                            draft.togglePicker()
-                        } label: {
-                            Label(draft.picking ? (chinese ? "取消取样" : "Cancel sampling")
-                                  : (chinese ? "取样白平衡" : "Sample white balance"), systemImage: "eyedropper")
-                        }
-                        .accessibilityIdentifier("finish.white-balance-picker")
-                        if draft.settings.neutralSample != nil {
-                            Button(chinese ? "清除取样" : "Clear sample") {
-                                draft.cancelPicker()
-                                draft.settings.neutralSample = nil
-                            }
-                        }
-                    }
-                    if let sample = draft.settings.neutralSample {
-                        let factors = [sample.red, sample.green, sample.blue].map {
-                            (sample.luminance / $0).formatted(.number.precision(.fractionLength(3)))
-                        }.joined(separator: " / ")
-                        Text((chinese ? "取样增益 R/G/B  " : "Sample gains R/G/B  ") + factors)
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                    if draft.picking {
-                        let prompt = draft.sampleRejected
-                            ? (chinese ? "此处太暗、亮度溢出或透明。请另选一处中性灰。" : "Sample too dark, clipped or transparent. Choose another neutral area.")
-                            : (chinese ? "请点画布中的中性灰区域（5 × 5 像素）。" : "Click a neutral gray area on the canvas (5 × 5 pixels).")
-                        Text(draft.sampleError ?? prompt).font(.caption)
-                    }
-                    adjustmentRows([.warmth, .tint, .saturation, .vibrance])
+                if let sample = draft.settings.neutralSample {
+                    let factors = [sample.red, sample.green, sample.blue].map {
+                        (sample.luminance / $0).formatted(.number.precision(.fractionLength(3)))
+                    }.joined(separator: " / ")
+                    Text((chinese ? "取样增益 R/G/B  " : "Sample gains R/G/B  ") + factors)
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
+                if draft.picking {
+                    let prompt = draft.sampleRejected
+                        ? (chinese ? "此处太暗、亮度溢出或透明。请另选一处中性灰。" : "Sample too dark, clipped or transparent. Choose another neutral area.")
+                        : (chinese ? "请点画布中的中性灰区域（5 × 5 像素）。" : "Click a neutral gray area on the canvas (5 × 5 pixels).")
+                    Text(draft.sampleError ?? prompt).font(.caption)
+                }
+                adjustmentRows([.warmth, .tint, .saturation, .vibrance])
+                cropSection
                 if !draft.settings.isNeutral {
                     Text(chinese ? "要将预览中的修改导出，请先点“应用调整”。" : "Choose Apply edits before exporting.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -271,26 +221,116 @@ struct PhotoAdjustmentEditor: View {
             } else if AssetKind.detect(from: input) == .raw, input == model.selectedAsset?.originalURL {
                 Button(chinese ? "解码 RAW 后调整" : "Decode RAW to edit") { model.prepareRawForFinishing() }
                     .disabled(model.isRawPreviewUpdating)
+                    .help(model.isRawPreviewUpdating ? (chinese ? "正在解码 RAW" : "RAW decoding is in progress") : (chinese ? "解码当前 RAW，保留原片" : "Decode the current RAW while preserving the original"))
                 if model.isRawPreviewUpdating { ProgressView().controlSize(.small) }
             } else {
                 Text(chinese ? "请选择已显影的图像。" : "Select a developed image.")
             }
         }
-        .onChange(of: PreviewRequest(input: input, settings: draft.settings, showBefore: showBefore, warnings: warnings, picking: draft.picking), initial: true) { _, request in
+        .onChange(of: PreviewRequest(input: input, settings: draft.settings, warnings: warnings, picking: draft.picking), initial: true) { _, request in
             model.markPhotoDraft(for: request.settings.isNeutral ? nil : request.input)
-            if (request.settings.isNeutral && request.warnings.isEmpty && !request.picking) || request.showBefore || !PhotoAdjustments.supports(request.input) {
+            if (request.settings.isNeutral && request.warnings.isEmpty && !request.picking) || !PhotoAdjustments.supports(request.input) {
                 model.photoPreview.clear()
             } else {
                 model.photoPreview.schedule(input: request.input, settings: request.settings, warnings: request.warnings)
             }
         }
-        .task(id: composition) {
-            if composition, sourceSize == nil { sourceSize = await PhotoAdjustmentRenderer.sourceSize(at: input) }
+        .task(id: compositionExpanded) {
+            if compositionExpanded, sourceSize == nil {
+                sourceSize = await PhotoAdjustmentRenderer.sourceSize(at: input)
+            }
         }
-        .onChange(of: draft.settings) { _, _ in showBefore = false }
-        .onChange(of: composition) { _, value in if value { draft.cancelPicker() } }
-        .onChange(of: showBefore) { _, value in if value { draft.cancelPicker() } }
+        .onChange(of: compositionExpanded) { _, expanded in
+            if expanded { draft.cancelPicker() }
+        }
         .onDisappear { draft.cancelPicker(); model.photoPreview.clear() }
+    }
+
+    @ViewBuilder
+    private var whiteBalanceButtons: some View {
+        Button {
+            draft.togglePicker()
+        } label: {
+            Label(draft.picking ? (chinese ? "取消取样" : "Cancel sampling")
+                  : (chinese ? "取样白平衡" : "Sample white balance"), systemImage: "eyedropper")
+        }
+        .accessibilityIdentifier("finish.white-balance-picker")
+        if draft.settings.neutralSample != nil {
+            Button(chinese ? "清除取样" : "Clear sample") {
+                draft.cancelPicker()
+                draft.settings.neutralSample = nil
+            }
+        }
+    }
+
+    private var cropSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button { compositionExpanded.toggle() } label: {
+                HStack {
+                    Text(chinese ? "裁切与旋转" : "Crop & rotate")
+                    Spacer(minLength: 8)
+                    Image(systemName: compositionExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption)
+                        .accessibilityHidden(true)
+                }
+                .frame(minHeight: 28)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(PhotonStackTheme.textSecondary)
+            .accessibilityIdentifier("finish.tab.composition")
+            .accessibilityValue(compositionExpanded ? (chinese ? "已展开" : "Expanded") : (chinese ? "已折叠" : "Collapsed"))
+            .help(chinese ? "展开或折叠裁切与旋转" : "Expand or collapse crop and rotation")
+            CollapsibleInspectorContent(isExpanded: compositionExpanded) {
+                Picker(chinese ? "裁切比例" : "Aspect ratio", selection: $draft.settings.aspect) {
+                    ForEach(PhotoAdjustments.Aspect.allCases, id: \.self) { aspect in
+                        Text(aspect == .original ? (chinese ? "原始比例" : "Original") : aspect.rawValue).tag(aspect)
+                    }
+                }
+                HStack {
+                    Button { draft.settings.rotate(clockwise: false) } label: {
+                        Label(chinese ? "左转" : "Left", systemImage: "rotate.left")
+                    }
+                    Button { draft.settings.rotate(clockwise: true) } label: {
+                        Label(chinese ? "右转" : "Right", systemImage: "rotate.right")
+                    }
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack { flipControls }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 4) { flipControls }
+                }
+                ParameterSlider(title: chinese ? "裁切缩放" : "Crop zoom",
+                    value: $draft.settings.cropScale, range: 1...3, continuous: true,
+                    resetValue: PhotoAdjustments().cropScale, resetLabel: chinese ? "重置" : "Reset")
+                if let sourceSize {
+                    let size = draft.settings.quarterTurns.isMultiple(of: 2) ? sourceSize
+                        : CGSize(width: sourceSize.height, height: sourceSize.width)
+                    let crop = draft.settings.cropRect(in: size)
+                    if crop.width < size.width {
+                        ParameterSlider(title: chinese ? "水平取景" : "Horizontal framing",
+                            value: $draft.settings.horizontalPosition, range: 0...1, continuous: true,
+                            resetValue: PhotoAdjustments().horizontalPosition, resetLabel: chinese ? "重置" : "Reset")
+                    }
+                    if crop.height < size.height {
+                        ParameterSlider(title: chinese ? "垂直取景" : "Vertical framing",
+                            value: $draft.settings.verticalPosition, range: 0...1, continuous: true,
+                            resetValue: PhotoAdjustments().verticalPosition, resetLabel: chinese ? "重置" : "Reset")
+                    }
+                    Text("\(Int(crop.width)) × \(Int(crop.height)) px")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+
+            }
+        }
+        .padding(.top, 8)
+    }
+
+    @ViewBuilder
+    private var flipControls: some View {
+        Toggle(chinese ? "水平翻转" : "Flip horizontally", isOn: $draft.settings.mirror)
+            .toggleStyle(.button)
+        Toggle(chinese ? "垂直翻转" : "Flip vertically", isOn: $draft.settings.flipVertical)
+            .toggleStyle(.button)
     }
 
     @ViewBuilder
@@ -316,7 +356,7 @@ struct PhotoAdjustmentEditor: View {
             ForEach(controls, id: \.self) { control in
                 ParameterSlider(title: control.title(chinese: chinese), value: Binding(
                     get: { draft.settings[control] },
-                    set: { draft.settings[control] = $0; showBefore = false }
+                    set: { draft.settings[control] = $0 }
                 ), range: draft.settings.allowedRange(for: control), continuous: true,
                    resetValue: control.neutralValue, resetLabel: chinese ? "重置" : "Reset")
                     .accessibilityIdentifier("finish." + control.rawValue)
@@ -327,7 +367,6 @@ struct PhotoAdjustmentEditor: View {
     private struct PreviewRequest: Equatable {
         let input: URL
         let settings: PhotoAdjustments
-        let showBefore: Bool
         let warnings: PhotoClippingWarnings
         let picking: Bool
     }
@@ -338,7 +377,7 @@ private struct PhotoPreviewError: View {
     @ObservedObject var preview: PhotoAdjustmentPreview
     var body: some View {
         if let message = preview.errorMessage {
-            Text(message).font(.caption).foregroundStyle(.red)
+            Text(message).font(.caption).foregroundStyle(PhotonStackTheme.error)
         }
     }
 }

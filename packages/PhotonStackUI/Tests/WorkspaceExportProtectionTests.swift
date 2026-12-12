@@ -68,10 +68,50 @@ func exportRejectsProjectSourcesAndTheirAliases(reference: String, aliasKind: St
     await model.exportCurrentImage(to: destination)
     #expect(model.errorMessage?.hasPrefix("Choose another export location") == true
             && model.errorMessage?.contains(source.lastPathComponent) == true)
-    #expect(model.jobs.isEmpty)
+    // Validation is an observable, cancellable export preparation phase.
+    #expect(model.jobs.last?.status == .failed)
+    #expect(!model.isProcessing)
     #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("launched").path))
     #expect(try Data(contentsOf: source) == original)
     #expect(try Data(contentsOf: selected) == exportProtectionPNG)
+}
+
+@Test(arguments: [false, true]) @MainActor
+func exportPreservesManagedReceiptReachedThroughSourceAlias(targetImage: Bool) async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("PhotonStackExportReceipt-\(UUID().uuidString)")
+    let previews = root.appendingPathComponent("previews")
+    try FileManager.default.createDirectory(at: previews, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let cached = previews.appendingPathComponent("cache-original.png")
+    let alias = root.appendingPathComponent("selected.png")
+    let receipt = cached.appendingPathExtension("photonstack-cache-receipt")
+    try exportProtectionPNG.write(to: cached)
+    try Data("protected provenance".utf8).write(to: receipt)
+    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: cached)
+    var project = PhotonStackProject(name: "Source alias")
+    project.addAssets(from: [alias])
+    let model = PhotonStackWorkspaceModel(project: project, language: .english, autosaveEnabled: false,
+        processingService: try exportProtectionService(root), previewDirectory: previews)
+    await model.exportCurrentImage(to: targetImage ? cached : receipt)
+    #expect(model.errorMessage?.hasPrefix("Choose another export location") == true)
+    #expect(try String(contentsOf: receipt, encoding: .utf8) == "protected provenance")
+    #expect(try Data(contentsOf: cached) == exportProtectionPNG)
+    #expect(!FileManager.default.fileExists(atPath: previews.appendingPathComponent("launched").path))
+}
+
+@Test @MainActor func exportProtectionValidationObservesCancellation() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("ExportCancel-\(UUID().uuidString)")
+    let sources = (0..<10_000).map { root.appendingPathComponent("source-\($0).fits") }
+    let task = Task {
+        try await WorkspaceExportProtection.validateInBackground([root.appendingPathComponent("output.tiff")], sources: sources)
+    }
+    task.cancel()
+    do {
+        try await task.value
+        Issue.record("Cancelled export preparation must not continue to conversion")
+    } catch is CancellationError {
+        // Cancellation propagates to the detached filesystem worker.
+    }
 }
 
 @Test @MainActor func exportPreservesReferencedSidecarAndAllowsOrdinaryOutputOverwrite() async throws {

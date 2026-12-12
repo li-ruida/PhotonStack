@@ -40,7 +40,7 @@ struct LinearMatchControl: View {
                         .font(.caption2).foregroundStyle(.secondary)
                     if r.afterRms > r.beforeRms || r.afterRms > 0.1*r.referenceSpan {
                         Text(zh ? "仍有明显残差，请检查分区与差图，再决定是否用于合色。" : "Residuals remain substantial. Review regions and residual image before composing.")
-                            .font(.caption2).foregroundStyle(.orange)
+                            .font(.caption2).foregroundStyle(PhotonStackTheme.warning)
                     }
                     HStack {
                         Button(zh ? "原母片" : "Original") {show("original")}

@@ -48,18 +48,19 @@ struct WorkspaceJourneyState {
 
 extension PhotonStackWorkspaceModel {
     var journeyAnalysisIsCurrent: Bool {
-        DeepSkyReview.analysisIsCurrent(project.deepSkySettings?.lastReport, recipe: displayedDeepSkyRecipe())
+        guard let report = project.deepSkySettings?.lastReport, report.success else { return false }
+        return deepSkyRecipeMatch(for: report).analysis
     }
 
     var journeyResultIsCurrent: Bool {
         guard let report = project.deepSkySettings?.lastReport,
               report.success, !report.analysisOnly, latestDeepSkyResultURL != nil else { return false }
-        return DeepSkyReview.sameResultRecipe(displayedDeepSkyRecipe(), report.recipe)
+        return deepSkyRecipeMatch(for: report).result
     }
 
     var journeyKeptCount: Int {
         guard journeyAnalysisIsCurrent, let report = project.deepSkySettings?.lastReport else { return lightAssets.count }
-        return DeepSkyReview.keptCount(report.frames, settings: deepSkySettings)
+        return DeepSkyReview.keptCount(report.frames, settings: displayedDeepSkySettings)
     }
 }
 
@@ -71,33 +72,26 @@ struct JourneyStepStrip<Step: CaseIterable & Hashable & RawRepresentable>: View 
     let title: (Step) -> String
     let completed: (Step) -> Bool
     let unavailable: (Step) -> Bool
+    let help: (Step) -> String
     let onSelect: (Step) -> Void
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            steps
-            ScrollView(.horizontal) { steps }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var steps: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 4) {
             ForEach(Array(Step.allCases), id: \.self) { step in
-                if step.rawValue > 0 {
-                    Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
-                        .accessibilityHidden(true)
-                }
                 Button { onSelect(step) } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 4) {
                         Image(systemName: completed(step) ? "checkmark.circle.fill" : "\(step.rawValue + 1).circle")
-                        Text(title(step)).fontWeight(current == step ? .semibold : .regular)
+                        if current == step {
+                            Text(title(step)).fontWeight(.semibold)
+                        }
                     }
-                    .padding(.vertical, 5).padding(.horizontal, 7)
-                    .foregroundStyle(current == step ? Color.accentColor : Color.secondary)
-                    .background(current == step ? Color.accentColor.opacity(0.1) : .clear, in: Capsule())
+                    .padding(.horizontal, current == step ? 6 : 2)
+                    .frame(minWidth: 22, minHeight: 24)
+                    .foregroundStyle(current == step ? PhotonStackTheme.accent : Color.secondary)
+                    .background(current == step ? PhotonStackTheme.accentSubtle : .clear, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .help(help(step))
                 .accessibilityIdentifier("\(identifier).\(step.rawValue)")
                 .accessibilityLabel(title(step))
                 .accessibilityValue(current == step ? (chinese ? "当前阶段" : "Current step")
@@ -109,103 +103,65 @@ struct JourneyStepStrip<Step: CaseIterable & Hashable & RawRepresentable>: View 
     }
 }
 
-struct WorkspaceJourneyBar: View {
-    @ObservedObject var model: PhotonStackWorkspaceModel
+/// Presentation derived from the existing workflow state; no new workflow truth is persisted.
+@MainActor
+struct WorkspaceJourneyPresentation {
+    let model: PhotonStackWorkspaceModel
     let finishingRequested: Bool
-    let onSelect: (WorkspaceJourneyStep) -> Void
     private var chinese: Bool { model.language == .simplifiedChinese }
-    var body: some View {
-        let state = WorkspaceJourneyState(lightCount: model.lightAssets.count,
+    var state: WorkspaceJourneyState {
+        WorkspaceJourneyState(lightCount: model.lightAssets.count,
             analysisCurrent: model.journeyAnalysisIsCurrent, resultCurrent: model.journeyResultIsCurrent,
             finishingRequested: finishingRequested)
-        VStack(alignment: .leading, spacing: 10) {
-            JourneyStepStrip(current: state.step, chinese: chinese, identifier: "journey.step",
-                title: { $0.title(chinese: chinese) }, completed: state.completed,
-                unavailable: { unavailable($0, lightCount: state.lightCount) }, onSelect: onSelect)
-            if !model.project.assets.isEmpty {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        if let title = statusTitle(state) {
-                            Text(title).font(.callout.weight(.semibold))
-                        }
-                        if state.step == .stack, !model.hasActiveProcessing, let report = model.deepSkySettings.lastReport {
-                            let kept = DeepSkyReview.keptCount(report.frames, settings: model.deepSkySettings)
-                            let excluded = report.frames.count - kept
-                            HStack(spacing: 8) {
-                                Text(chinese ? "保留 \(kept) 张" : "\(kept) kept")
-                                    .foregroundStyle(.secondary)
-                                if excluded > 0 {
-                                    Button(chinese ? "查看排除的 \(excluded) 张" : "View \(excluded) excluded") {
-                                        NotificationCenter.default.post(name: .photonStackOpenDeepSky, object: DeepSkyReviewFilter.excluded)
-                                    }
-                                    .buttonStyle(.link)
-                                    .accessibilityIdentifier("journey.review-excluded")
-                                }
-                            }.font(.caption)
-                        } else if let detail = statusDetail(state) {
-                            Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                    if model.hasActiveProcessing {
-                        ProgressView().controlSize(.small)
-                        Button(chinese ? "取消" : "Cancel") { model.cancelCurrentTask() }
-                            .disabled(!model.canCancel)
-                    } else {
-                        if state.lightCount >= 3, !state.resultCurrent, !finishingRequested {
-                            Button(chinese ? "一键成片" : "Stack & finish") { model.startDeepSkyWorkflow(analyzeOnly: false) }
-                                .accessibilityIdentifier("journey.stack-and-finish")
-                        }
-                        if state.step != .finish, model.canProcessCurrentInput {
-                            Button(chinese ? "直接后期" : "Edit current image") { onSelect(.finish) }
-                                .help(chinese ? "跳过筛片与堆栈，调整当前图像；适合已堆好的成片。" : "Skip stacking and edit the current image, for existing masters or single photos.")
-                                .accessibilityIdentifier("journey.edit-current")
-                        }
-                        Button(primaryTitle(state)) { onSelect(state.next) }
-                            .buttonStyle(.borderedProminent)
-                            .accessibilityIdentifier("journey.next")
-                            .disabled(unavailable(state.next, lightCount: state.lightCount))
-                    }
-                }
-            }
-            if let error = model.errorMessage, !error.isEmpty {
-                ProcessingErrorNotice(message:model.localizedMessage(error),chinese:chinese)
-                    .accessibilityIdentifier("journey.error")
-            }
-            if let output = WorkspaceJourneyState.lastImageExport(in: model.jobs) {
-                Label(chinese ? "上次已导出：\(output.lastPathComponent)" : "Last export: \(output.lastPathComponent)", systemImage: "checkmark.circle.fill")
-                    .font(.caption).foregroundStyle(.green)
-                    .lineLimit(1).truncationMode(.middle)
-                    .help(output.path)
-                    .accessibilityLabel(chinese ? "上次已导出：\(output.path)" : "Last export: \(output.path)")
-                    .accessibilityIdentifier("journey.export-success")
-            }
-        }
-        .padding(.horizontal, 16).padding(.vertical, 10)
-        .background(.bar)
-        .task { await model.loadDeepSkySchema() }
     }
 
-    private func unavailable(_ step: WorkspaceJourneyStep, lightCount: Int) -> Bool {
+    func unavailable(_ step: WorkspaceJourneyStep) -> Bool {
         if model.hasActiveProcessing { return true }
         switch step {
         case .importPhotos: return false
-        case .review, .stack: return lightCount < 3
+        case .review, .stack: return state.lightCount < 3
         case .finish: return !model.canProcessCurrentInput
         case .export: return !model.canExportCurrentImage
         }
     }
 
-    private func primaryTitle(_ state: WorkspaceJourneyState) -> String {
+    var primaryTitle: String {
         switch state.step {
         case .importPhotos: chinese ? "继续导入照片…" : "Add photos…"
-        case .review: chinese ? "下一步：分析与筛片" : "Next: analyze & review"
+        case .review: chinese ? "分析与筛片…" : "Analyze & review…"
         case .stack: chinese ? "确认筛片并堆栈…" : "Review & stack…"
         case .finish, .export: chinese ? "导出成片…" : "Export image…"
         }
     }
 
-    private func statusTitle(_ state: WorkspaceJourneyState) -> String? {
+    var excludedCount: Int {
+        guard state.step == .stack, let report = model.project.deepSkySettings?.lastReport else { return 0 }
+        return report.frames.count - DeepSkyReview.keptCount(report.frames, settings: model.displayedDeepSkySettings)
+    }
+
+    func help(_ step: WorkspaceJourneyStep) -> String {
+        if model.hasActiveProcessing { return chinese ? "任务进行中" : "A task is running." }
+        if unavailable(step) {
+            switch step {
+            case .review, .stack: return chinese ? "请先导入至少 3 张同一天体的亮场。" : "Import at least 3 lights of one target first."
+            case .finish: return chinese ? "请先选择可读取的图像。" : "Select an available image first."
+            case .export: return chinese ? "当前图像尚未就绪，无法导出。" : "The current image is not ready to export."
+            case .importPhotos: break
+            }
+        }
+        switch step {
+        case .importPhotos: return (chinese ? "导入照片" : "Import photos") + " (⌘I)"
+        case .review, .stack: return (chinese ? "分析、筛片并确认堆栈" : "Analyze, review and confirm stacking") + " (⇧⌘D)"
+        case .finish: return chinese ? "调整当前图像；保留原片。" : "Edit the current image while keeping the original."
+        case .export: return chinese ? "导出当前成片…" : "Export the current image…"
+        }
+    }
+
+    var primaryHelp: String {
+        [help(state.next), statusTitle, statusDetail].compactMap { $0 }.joined(separator: "\n")
+    }
+
+    private var statusTitle: String? {
         if model.hasActiveProcessing { return chinese ? "正在处理…" : "Processing…" }
         if state.step == .finish { return nil }
         let lights = chinese ? "\(state.lightCount) 张亮场" : "\(state.lightCount) lights"
@@ -215,7 +171,7 @@ struct WorkspaceJourneyBar: View {
 
     private var calibrationCount: Int { model.darkAssets.count + model.flatAssets.count + model.biasAssets.count }
 
-    private func statusDetail(_ state: WorkspaceJourneyState) -> String? {
+    private var statusDetail: String? {
         if model.hasActiveProcessing { return model.progressMessage }
         if state.step == .finish {
             if model.editGraphNeedsReplay { return model.localized(.editGraphNeedsReplay) }
@@ -225,6 +181,10 @@ struct WorkspaceJourneyBar: View {
             return nil
         }
         if state.lightCount < 3 { return chinese ? "堆栈至少需要 3 张同一天体的亮场。" : "Stacking needs at least 3 lights of one target." }
+        if state.step == .stack, let report = model.deepSkySettings.lastReport {
+            let kept = DeepSkyReview.keptCount(report.frames, settings: model.deepSkySettings)
+            return chinese ? "保留 \(kept) 张 · 排除 \(report.frames.count - kept) 张" : "\(kept) kept · \(report.frames.count - kept) excluded"
+        }
         return nil
     }
 }

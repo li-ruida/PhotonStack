@@ -1,25 +1,24 @@
 import PhotonStackAppCore
 import PhotonStackProcessing
 import Foundation
-#if os(macOS)
-import AppKit
-#endif
-import os
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct InspectorPanel: View {
     @ObservedObject var model: PhotonStackWorkspaceModel
     @Binding var page: WorkspaceInspectorPage
     var isFinishing: Bool
-    @State private var expandedGroups: Set<InspectorToolGroup> = Set(InspectorToolGroup.defaultExpanded)
-    private let groupAnimation = Animation.interactiveSpring(response: 0.28, dampingFraction: 0.9, blendDuration: 0.08)
+    var consoleRequest: UUID? = nil
+    var comparisonAvailable = false
+    var onComparisonHoldChanged: (Bool) -> Void = { _ in }
+    @State private var storageFailure: String?
+    private var chinese: Bool { model.language == .simplifiedChinese }
+    private var visiblePage: WorkspaceInspectorPage { page.canonical }
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker(model.language == .simplifiedChinese ? "检查器" : "Inspector", selection: $page) {
-                ForEach(WorkspaceInspectorPage.allCases, id: \.self) { page in
-                    Text(page.title(chinese: model.language == .simplifiedChinese)).tag(page)
+            Picker(chinese ? "检查器" : "Inspector", selection: visiblePageBinding) {
+                ForEach(WorkspaceInspectorPage.visiblePages, id: \.self) { page in
+                    Text(page.title(chinese: chinese)).tag(page)
                 }
             }
             .pickerStyle(.segmented)
@@ -27,159 +26,147 @@ struct InspectorPanel: View {
             .accessibilityIdentifier("workspace.inspector.pages")
             .padding(12)
             Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    if page == .assets {
-                        InspectorToolGroupView(
-                            model: model,
-                            group: .asset,
-                            summary: summary(for: .asset),
-                            isExpanded: binding(for: .asset)
-                        ) {
-                            SelectedAssetSection(model: model)
-                        }
 
-                        InspectorToolGroupView(
-                            model: model,
-                            group: .photoInfo,
-                            summary: summary(for: .photoInfo),
-                            isExpanded: binding(for: .photoInfo)
-                        ) {
-                            PhotoInfoSection(model: model)
-                        }
-
-                    }
-
-                    if page == .processing {
-                        if isFinishing {
-                            Text(model.language == .simplifiedChinese ? "后期调整" : "Finish your image")
-                                .font(.headline)
-                            AdjustmentsInspectorSection(model: model, parameters: processingParametersBinding)
-                        } else if model.usesMosaicWorkflow {
-                            MosaicSection(model: model, parameters: processingParametersBinding)
-                        } else {
-                            InspectorToolGroupView(
-                                model: model,
-                                group: .workflow,
-                                summary: summary(for: .workflow),
-                                isExpanded: binding(for: .workflow)
-                            ) {
-                                DeepSkyWorkflowOverview(model: model)
-                            }
-                            Button(model.language == .simplifiedChinese ? "调整当前图像…" : "Edit current image…") {
-                                NotificationCenter.default.post(name: .photonStackOpenFinishing, object: nil)
-                            }
-                            .disabled(!model.canProcessCurrentInput || model.hasActiveProcessing)
-                            .help(model.language == .simplifiedChinese ? "直接调整单张照片或堆栈成片。" : "Edit a single photo or stacked image.")
-                        }
-
-                    }
-
-                    if page == .tools {
-                        DisclosureGroup(model.localized(.registrationSection)) {
-                            RegistrationSection(model: model)
-                        }
-                        DisclosureGroup(model.language == .simplifiedChinese ? "拼接" : "Mosaic") {
-                            MosaicSection(model: model, parameters: processingParametersBinding)
-                        }
-
-                        InspectorToolGroupView(
-                            model: model,
-                            group: .workspace,
-                            summary: summary(for: .workspace),
-                            isExpanded: binding(for: .workspace)
-                        ) {
-                            ProcessingWorkspaceSection(model: model)
-                        }
-
-                        InspectorToolGroupView(
-                            model: model,
-                            group: .batch,
-                            summary: summary(for: .batch),
-                            isExpanded: binding(for: .batch)
-                        ) {
-                            BatchQueueSection(model: model)
-                        }
-
-                    }
-
-                    if page == .project {
-                        WorkspaceStorageView(model: model)
-                        Divider()
-                        InspectorToolGroupView(
-                            model: model,
-                            group: .history,
-                            summary: summary(for: .history),
-                            isExpanded: binding(for: .history)
-                        ) {
-                            EditGraphSection(model: model)
-                            JobsSection(jobs: model.jobs, model: model)
-                        }
-
-                        InspectorToolGroupView(
-                            model: model,
-                            group: .project,
-                            summary: summary(for: .project),
-                            isExpanded: binding(for: .project)
-                        ) {
-                            LanguageSection(model: model)
-                            ProjectSection(model: model)
+            GeometryReader { viewport in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        switch visiblePage {
+                        case .processing, .tools:
+                            processingContent
+                        case .information, .assets, .project:
+                            informationContent
+                        case .history:
+                            historyContent
                         }
                     }
+                    // A vertical inspector has one available column width.
+                    // Keep native controls' ideal widths from widening the
+                    // scroll document and centering it under the divider.
+                    .frame(width: max(0, viewport.size.width - 24), alignment: .leading)
+                    .padding(12)
                 }
-                .padding(16)
+                .scrollContentBackground(.hidden)
             }
 
-            Divider()
+            if visiblePage == .information, let storageFailure {
+                StatusBanner(kind: .error, message: storageFailure, chinese: chinese,
+                             onDismiss: { self.storageFailure = nil },
+                             detailsIdentifier: "workspace.storage.error-details")
+                    .accessibilityIdentifier("workspace.storage.error")
+                    .padding(12)
+            }
 
-            StatusConsole(model: model)
+            if visiblePage == .history { Divider() }
+            // Keep this view's identity stable when changing tabs. Its command
+            // draft and detached-window ownership must survive page selection.
+            StatusConsole(model: model, isVisible: visiblePage == .history, consoleRequest: consoleRequest)
+
+            Divider()
+            WorkspaceInspectorActions(model: model, comparisonAvailable: comparisonAvailable,
+                                      onComparisonHoldChanged: onComparisonHoldChanged)
+        }
+        .background(PhotonStackTheme.chrome)
+        .onChange(of: model.project.id) { _, _ in storageFailure = nil }
+    }
+
+    private var visiblePageBinding: Binding<WorkspaceInspectorPage> {
+        Binding(get: { page.canonical }, set: { page = $0.canonical })
+    }
+
+    @ViewBuilder private var processingContent: some View {
+        if isFinishing {
+            AdjustmentsInspectorSection(model: model, parameters: processingParametersBinding)
+        } else if model.usesMosaicWorkflow {
+            InspectorSection(id: "mosaic.current", title: chinese ? "拼接参数" : "Mosaic parameters", chinese: chinese) {
+                MosaicSection(model: model, parameters: processingParametersBinding)
+            }
+        } else {
+            InspectorSection(id: "workflow", title: model.localized(.inspectorWorkflowGroup), chinese: chinese,
+                             summary: workflowSummary) {
+                DeepSkyWorkflowOverview(model: model)
+                Button(chinese ? "调整当前图像…" : "Edit current image…") {
+                    NotificationCenter.default.post(name: .photonStackOpenFinishing, object: nil)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!model.canProcessCurrentInput || model.hasActiveProcessing)
+                .help(model.hasActiveProcessing ? (chinese ? "任务进行中" : "A task is running")
+                    : !model.canProcessCurrentInput ? (chinese ? "请先选择可读取的图像" : "Select an available image first")
+                    : (chinese ? "直接调整单张照片或堆栈成片" : "Edit a single photo or stacked image"))
+            }
+        }
+
+        InspectorSection(id: "registration", title: model.localized(.registrationSection), chinese: chinese,
+                         initiallyExpanded: false) {
+            RegistrationSection(model: model)
+        }
+        // The active mosaic parameters already expose this tool above. Mount
+        // one instance so local panel/preview state cannot diverge between copies.
+        if isFinishing || !model.usesMosaicWorkflow {
+            InspectorSection(id: "mosaic", title: chinese ? "拼接" : "Mosaic", chinese: chinese,
+                             initiallyExpanded: false) {
+                MosaicSection(model: model, parameters: processingParametersBinding)
+            }
+        }
+        InspectorSection(id: "workspace", title: model.localized(.inspectorWorkspaceGroup), chinese: chinese,
+                         summary: workspaceSummary, initiallyExpanded: false) {
+            ProcessingWorkspaceSection(model: model)
+        }
+        InspectorSection(id: "batch", title: model.localized(.inspectorBatchGroup), chinese: chinese,
+                         summary: "\(model.batchQueue.count) \(model.localized(.tasksSection))", initiallyExpanded: false) {
+            BatchQueueSection(model: model)
         }
     }
 
-    private func binding(for group: InspectorToolGroup) -> Binding<Bool> {
-        Binding(
-            get: { expandedGroups.contains(group) },
-            set: { isExpanded in
-                withAnimation(groupAnimation) {
-                    if isExpanded {
-                        expandedGroups.insert(group)
-                    } else {
-                        expandedGroups.remove(group)
-                    }
-                }
+    private var informationContent: some View {
+        Group {
+            InspectorSection(id: "asset", title: model.localized(.inspectorAssetGroup), chinese: chinese,
+                             summary: model.selectedAsset?.displayName ?? model.localized(.noAssetSelected)) {
+                SelectedAssetSection(model: model)
             }
-        )
+            InspectorSection(id: "photo-info", title: model.localized(.inspectorPhotoInfoGroup), chinese: chinese,
+                             summary: photoSummary, initiallyExpanded: false) {
+                PhotoInfoSection(model: model)
+            }
+            WorkspaceStorageView(model: model, failure: $storageFailure)
+                .padding(12)
+                .background(PhotonStackTheme.card, in: RoundedRectangle(cornerRadius: PhotonStackTheme.Radius.card))
+            VStack(alignment: .leading, spacing: 12) {
+                ProjectSection(model: model)
+                SettingsLink {
+                    Label(chinese ? "语言与外观…" : "Language & appearance…", systemImage: "gearshape")
+                }
+                .buttonStyle(.bordered)
+                .help(chinese ? "在设置窗口更改界面语言与外观（⌘,）" : "Change interface language and appearance in Settings (⌘,)")
+                .accessibilityIdentifier("workspace.settings")
+            }
+            .padding(12)
+            .background(PhotonStackTheme.card, in: RoundedRectangle(cornerRadius: PhotonStackTheme.Radius.card))
+        }
+    }
+
+    private var historyContent: some View {
+        InspectorSection(id: "history", title: model.localized(.inspectorHistoryGroup), chinese: chinese,
+                         summary: "\(model.project.editGraph.operations.count) \(model.localized(.editGraphSection)) · \(model.jobs.count) \(model.localized(.tasksSection))") {
+            EditGraphSection(model: model)
+            JobsSection(jobs: model.jobs, model: model)
+        }
     }
 
     private var processingParametersBinding: Binding<ProcessingParameters> {
-        Binding(
-            get: { model.parameters },
-            set: { model.setProcessingParameters($0) }
-        )
+        Binding(get: { model.parameters }, set: { model.setProcessingParameters($0) })
     }
 
-    private func summary(for group: InspectorToolGroup) -> String? {
-        switch group {
-        case .project:
-            return model.project.name
-        case .asset:
-            return model.selectedAsset?.displayName ?? model.localized(.noAssetSelected)
-        case .photoInfo:
-            guard let metadata = model.selectedAsset?.metadata else {
-                return model.localized(.metadataUnavailable)
-            }
-            return [dimensions(metadata), cameraName(metadata), exposure(metadata)]
-                .compactMap(\.self)
-                .joined(separator: " · ")
-        case .workspace:
-            return "\(model.project.layers.count) \(model.localized(.layersLabel)) · \(model.project.artifacts.count) \(model.localized(.artifactsLabel))"
-        case .workflow:
-            return "\(model.roleName(.light)) \(model.lightAssets.count) · \(model.roleName(.dark)) \(model.darkAssets.count) · \(model.roleName(.flat)) \(model.flatAssets.count)"
-        case .batch:
-            return "\(model.batchQueue.count) \(model.localized(.tasksSection))"
-        case .history:
-            return "\(model.project.editGraph.operations.count) \(model.localized(.editGraphSection)) · \(model.jobs.count) \(model.localized(.tasksSection))"
-        }
+    private var workflowSummary: String {
+        "\(model.roleName(.light)) \(model.lightAssets.count) · \(model.roleName(.dark)) \(model.darkAssets.count) · \(model.roleName(.flat)) \(model.flatAssets.count)"
+    }
+
+    private var workspaceSummary: String {
+        "\(model.project.layers.count) \(model.localized(.layersLabel)) · \(model.project.artifacts.count) \(model.localized(.artifactsLabel))"
+    }
+
+    private var photoSummary: String {
+        guard let metadata = model.selectedAsset?.metadata else { return model.localized(.metadataUnavailable) }
+        return [dimensions(metadata), cameraName(metadata), exposure(metadata)].compactMap(\.self).joined(separator: " · ")
     }
 
     private func dimensions(_ metadata: AssetMetadata) -> String? {
@@ -210,172 +197,5 @@ struct InspectorPanel: View {
             }
         }
         return exposure < 0.01 ? String(format: "%.3g s", exposure) : String(format: "%.2f s", exposure)
-    }
-}
-
-private enum InspectorToolGroup: String, CaseIterable, Hashable {
-    case project
-    case asset
-    case photoInfo
-    case workspace
-    case workflow
-    case batch
-    case history
-
-    static var defaultExpanded: [InspectorToolGroup] {
-        [.asset, .workflow, .history]
-    }
-
-    var titleKey: LocalizedTextKey {
-        switch self {
-        case .project:
-            return .inspectorProjectGroup
-        case .asset:
-            return .inspectorAssetGroup
-        case .photoInfo:
-            return .inspectorPhotoInfoGroup
-        case .workspace:
-            return .inspectorWorkspaceGroup
-        case .workflow:
-            return .inspectorWorkflowGroup
-        case .batch:
-            return .inspectorBatchGroup
-        case .history:
-            return .inspectorHistoryGroup
-        }
-    }
-
-    var iconName: String {
-        switch self {
-        case .project:
-            return "folder"
-        case .asset:
-            return "photo.on.rectangle"
-        case .photoInfo:
-            return "camera.metering.matrix"
-        case .workspace:
-            return "rectangle.3.group"
-        case .workflow:
-            return "point.3.connected.trianglepath.dotted"
-        case .batch:
-            return "tray.full"
-        case .history:
-            return "clock.arrow.circlepath"
-        }
-    }
-
-
-}
-
-private struct InspectorToolGroupView<Content: View>: View {
-    @ObservedObject var model: PhotonStackWorkspaceModel
-    let group: InspectorToolGroup
-    var summary: String? = nil
-    @Binding var isExpanded: Bool
-    @ViewBuilder let content: () -> Content
-    private let groupAnimation = Animation.interactiveSpring(response: 0.28, dampingFraction: 0.9, blendDuration: 0.08)
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                isExpanded.toggle()
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: group.iconName)
-                        .foregroundStyle(Color.accentColor)
-                        .frame(width: 18)
-                        .transaction { transaction in
-                            transaction.animation = nil
-                        }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(model.localized(group.titleKey))
-                            .font(.subheadline)
-                            .fontWeight(.semibold)
-                            .transaction { transaction in
-                                transaction.animation = nil
-                            }
-
-                        if !isExpanded, let summary, summary.isEmpty == false {
-                            Text(summary)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .transaction { transaction in
-                                    transaction.animation = nil
-                                }
-                        }
-                    }
-
-                    Spacer()
-
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 14)
-                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                        .animation(groupAnimation, value: isExpanded)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(InspectorHeaderButtonStyle())
-
-            CollapsibleInspectorContent(isExpanded: isExpanded) {
-                content()
-            }
-        }
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .overlay(alignment: .bottom) {
-            Divider()
-        }
-    }
-}
-
-private struct InspectorHeaderButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-    }
-}
-
-private struct CollapsibleInspectorContent<Content: View>: View {
-    let isExpanded: Bool
-    @ViewBuilder let content: () -> Content
-    @State private var measuredHeight: CGFloat = 0
-    private let groupAnimation = Animation.interactiveSpring(response: 0.28, dampingFraction: 0.9, blendDuration: 0.08)
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            content()
-        }
-        .padding(.top, 12)
-        .fixedSize(horizontal: false, vertical: true)
-        .background {
-            GeometryReader { proxy in
-                Color.clear
-                    .preference(key: InspectorContentHeightKey.self, value: proxy.size.height)
-            }
-        }
-        .onPreferenceChange(InspectorContentHeightKey.self) { height in
-            guard abs(measuredHeight - height) > 0.5 else {
-                return
-            }
-            measuredHeight = height
-        }
-        .frame(height: isExpanded ? measuredHeight : 0, alignment: .top)
-        .opacity(isExpanded ? 1 : 0)
-        .clipped()
-        .allowsHitTesting(isExpanded)
-        .accessibilityHidden(isExpanded == false)
-        .animation(groupAnimation, value: isExpanded)
-    }
-}
-
-private struct InspectorContentHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
     }
 }

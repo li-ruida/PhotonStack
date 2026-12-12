@@ -9,6 +9,7 @@
 #include "DeepSkyNoiseReference.hpp"
 #include "DeepSkyDrizzle.hpp"
 #include "DeepSkyAnalysisScheduling.hpp"
+#include "DeepSkyAnalysisCache.hpp"
 #include "DemosaicStarGuard.hpp"
 #include <fstream>
 #include <iomanip>
@@ -22,9 +23,11 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <optional>
+#include <utility>
 #include "photonstack/WorkingMemory.hpp"
 
 namespace photonstack {
@@ -322,6 +325,12 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         std::set<fs::path> unique;
         std::set<std::string> sourceDigests;
         FitsSensorIdentity sensorIdentity;
+        bool cacheSupported = !o.sensorPattern && !o.cfaDrizzle && !o.stack.alignDistortion &&
+            o.noiseModel == DeepSkyNoiseModel::Scene;
+        if (!cacheSupported) {
+            result.analysisCacheStatus = "unsupported";
+            result.analysisCacheMessage = "Analysis reuse is not supported for sensor-pattern, CFA drizzle, distortion or independent-noise modes; recomputing";
+        }
         result.frames.resize(inputs.size());
         std::vector<std::optional<FileVersion>> inputVersions(inputs.size());
         const auto checkLight = [&](std::size_t i) {
@@ -343,6 +352,13 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
             std::all_of(inputs.begin(), inputs.end(), [](const auto& path) { return isFitsPath(path); });
         const auto backend = !o.gpuAcceleration ? ComputeBackend::CPU :
             automaticMetal ? ComputeBackend::Metal : o.computeBackend;
+        // Sparse analysis renders on CPU, while full-image Metal warps may differ
+        // at threshold boundaries. Keep that family on the existing cold path.
+        if (cacheSupported && backend == ComputeBackend::Metal) {
+            cacheSupported = false;
+            result.analysisCacheStatus = "unsupported";
+            result.analysisCacheMessage = "Analysis reuse is not supported for Metal full-image registration; recomputing";
+        }
         const detail::StageScope execution({detail::currentStage.profile, detail::currentStage.stage,
                                             backend == ComputeBackend::Metal});
         ImageReadOptions readOptions;
@@ -373,7 +389,7 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                 ensure(unique.insert(identity.input).second, "DuplicateInput", "A calibration frame was supplied more than once");
                 identity.bytes = fs::file_size(identity.input);
                 identity.modifiedTicks = fs::last_write_time(identity.input).time_since_epoch().count();
-                if (independentNoise) {
+                if (independentNoise || cacheSupported) {
                     const auto version = regularFileVersion(path);
                     ensure(version.has_value(), "InputInvalid", "Expected a regular calibration file");
                     identity.sha256 = fileSHA256(identity.input);
@@ -433,7 +449,8 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         std::vector<detail::RegisteredFrame> registered(inputs.size());
         std::atomic<std::uint64_t> residentBytes{0};
         std::uint64_t registeredCacheBudget = 0;
-        const auto saveAligned = [&](std::size_t index, const ImageBuffer& image) {
+        std::mutex cacheWriter;
+        const auto saveAligned = [&](std::size_t index, auto&& image) {
             if (o.quality.overrides.size() == inputs.size() &&
                 o.quality.overrides[index] == FrameSelectionOverride::Reject) return;
             if (o.cfaDrizzle || streamSelected) return; // Only the measured transform is used; raw CFA is accumulated later.
@@ -445,7 +462,12 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                 while (bytes <= registeredCacheBudget - used) {
                     if (residentBytes.compare_exchange_weak(used, used + bytes)) { resident = true; break; }
                 }
-                const auto r = detail::writeRegisteredFrame(aligned[index], image, o.stack.normalizeBackground,
+                // Avoid concurrent large writes contending for the same
+                // volume while other workers are reading and registering.
+                std::unique_lock writer(cacheWriter, std::defer_lock);
+                if (!resident) writer.lock();
+                const auto r = detail::writeRegisteredFrame(aligned[index], std::forward<decltype(image)>(image),
+                                                             o.stack.normalizeBackground,
                                                              registered[index], resident);
                 if (resident && !registered[index].resident) residentBytes.fetch_sub(bytes);
                 ensure(r.ok, r.errorCode, r.message);
@@ -477,10 +499,15 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         // Retain a bounded subset rather than an LRU that would cycle the full sequence.
         registeredCacheBudget = directCache && !o.analysisOnly ? std::min<std::uint64_t>(unreserved / 8, 2ULL << 30) : 0;
         const auto memoryBudget = unreserved - cacheBudget - registeredCacheBudget;
+        // Transfer decoded cache reservations to the registered cache as
+        // frames leave it. In-flight pixels are covered by frameCapacity.
+        const bool shareCache = registeredCacheBudget && cacheBudget && alignFrames;
+        if (shareCache) registeredCacheBudget += cacheBudget;
         std::uint64_t retainedBytes = 0;
         std::vector<ImageReadResult> decodedCache(inputs.size());
         const auto takeLight = [&](std::size_t i) {
             if (decodedCache[i].image.empty()) return readLight(i);
+            if (shareCache) residentBytes.fetch_sub(decodedCache[i].image.pixels.size() * sizeof(float));
             return std::move(decodedCache[i]);
         };
         const auto frameCapacity = [&](std::size_t i, std::uint64_t referencePixels) -> std::size_t {
@@ -520,180 +547,238 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                 ensure(sensor.sameAcquisition(sensorIdentity), "SensorPatternConflict", "All sensor acquisition settings must match");
             }
             if(o.cfaDrizzle) detail::validateDrizzleSource(f.input, inputs.front());
-            if(o.sensorPattern || independentNoise || o.cfaDrizzle) {
+            if(o.sensorPattern || independentNoise || o.cfaDrizzle || cacheSupported) {
                 f.sha256=fileSHA256(f.input);
-                ensure(sourceDigests.insert(f.sha256).second,"DuplicateInput","Identical source bytes cannot be independent samples");
+                if (o.sensorPattern || independentNoise || o.cfaDrizzle)
+                    ensure(sourceDigests.insert(f.sha256).second,"DuplicateInput","Identical source bytes cannot be independent samples");
                 checkLight(i);
             }
-            emit("measure", measureEnd * i / inputs.size(), i + 1);
+            if (cacheSupported) emit("analysis-cache-validate", 0, i + 1);
             return true;
         };
-        struct Measurement {
-            SequenceFrameSample native;
-            std::string readError, readMessage;
-            ImageReadResult decoded;
-        };
-        const auto measure = [&](std::size_t i) -> Measurement {
-            const detail::FrameActivity activity;
-            auto decoded = readLight(i);
-            if (!decoded.ok) return {{}, decoded.errorCode, decoded.message, {}};
-            auto native = analyzer.sample(decoded.image, o.quality, {}, assessNativeGrid);
-            if (native.ok && assessNativeGrid && !o.analysisOnly && !o.sensorPattern)
-                saveAligned(i, decoded.image);
-            return {std::move(native), {}, {}, cacheBudget ? std::move(decoded) : ImageReadResult{}};
-        };
-        const auto recordMeasurement = [&](std::size_t i, Measurement measured) {
-            auto& f = result.frames[i];
-            checkLight(i);
-            if (!measured.readError.empty()) { f.errorCode = measured.readError; f.message = measured.readMessage; return; }
-            f.native = std::move(measured.native);
-            const auto bytes = measured.decoded.image.pixels.size() * sizeof(float);
-            if (f.native.ok && bytes && bytes <= cacheBudget - retainedBytes) {
-                decodedCache[i] = std::move(measured.decoded);
-                retainedBytes += bytes;
+        // Identity capture precedes reuse and holds the same source versions through
+        // the entire run. No cache-provided pathname is ever used to read a light.
+        for (std::size_t i = 0; i < inputs.size(); ++i) prepareMeasurement(i);
+        std::string cacheFingerprint;
+        if (cacheSupported) {
+            try { cacheFingerprint = detail::analysisFingerprint(o, backend, result.frames, calibrationIdentities); }
+            catch (const std::exception& e) {
+                cacheSupported = false;
+                result.analysisCacheStatus = "write-failed";
+                result.analysisCacheMessage = e.what();
             }
-            // Reports retain scalar evidence only. With alignment disabled,
-            // this is already the final temporal grid; move it into assessment.
-            std::vector<float> luminance, coverage;
-            luminance.swap(f.native.luminance);
-            coverage.swap(f.native.coverage);
-            if (assessNativeGrid && f.native.ok) {
-                samples[i] = f.native;
-                samples[i].luminance = std::move(luminance);
-                samples[i].coverage = std::move(coverage);
+            if (cacheSupported && !o.analysisCache.empty()) {
+                try {
+                    auto cached = detail::readAnalysisCache(o.analysisCache, cacheFingerprint, inputs.size());
+                    for (std::size_t i = 0; i < inputs.size(); ++i) {
+                        cached.frames[i].input = result.frames[i].input;
+                        cached.frames[i].bytes = result.frames[i].bytes;
+                        cached.frames[i].modifiedTicks = result.frames[i].modifiedTicks;
+                        cached.frames[i].sha256 = result.frames[i].sha256;
+                        checkLight(i);
+                    }
+                    result.frames = std::move(cached.frames);
+                    samples = std::move(cached.samples);
+                    reference = cached.reference; result.referenceIndex = reference;
+                    result.analysisReused = true;
+                    result.analysisCache = fs::absolute(o.analysisCache).lexically_normal();
+                    result.analysisCacheStatus = "hit";
+                } catch (const std::exception& e) {
+                    result.analysisCacheStatus = "miss";
+                    result.analysisCacheMessage = e.what();
+                }
             }
-            if (!f.native.ok) { f.errorCode = f.native.errorCode; f.message = f.native.message; return; }
-            // Missing shape measurements must not win by looking like a zero-
-            // width star. Keep a coverage-only fallback when all are unknown.
-            const detail::StageScope referenceTimer(detail::Stage::Reference);
-            const double score = f.native.medianFwhm > 0
-                ? 1 + f.native.validFraction * std::sqrt(double(f.native.starCount) + 1) *
-                    (1 - .5 * f.native.medianEccentricity) / std::max(1.0, f.native.medianFwhm * f.native.medianFwhm)
-                : f.native.validFraction;
-            if (score > best) { best = score; reference = i; }
-        };
-        detail::orderedAnalysisFrames(inputs.size(), prepareMeasurement,
-            [&](std::size_t i) { return frameCapacity(i, 0); }, measure, recordMeasurement);
-        ensure(best >= 0, "NoUsableFrames", "None of the inputs has usable scientific samples");
-        if (o.referenceIndex >= 0) reference = std::size_t(o.referenceIndex);
-        ensure(result.frames[reference].native.ok, "ReferenceInvalid", "Selected reference is not usable");
-        result.referenceIndex = reference; result.frames[reference].reference = true;
-        ImageReadResult ref;
-        if (!assessNativeGrid) {
-            ref = takeLight(reference);
-            ensure(ref.ok, ref.errorCode, ref.message);
         }
-        checkLight(reference);
+        if (result.analysisReused) emit("analysis-cache-reuse", alignEnd, inputs.size());
         const Registration registration(o.stack.interpolation, backend);
-        std::optional<PreparedRegistrationReference> prepared;
-        if (alignFrames && std::any_of(result.frames.begin(), result.frames.end(),
-                [&](const auto& f) { return f.native.ok && !f.reference; }))
-            prepared.emplace(registration.prepareReference(std::move(ref.image), o.stack.registration, o.stack.alignDistortion));
-        const auto& referenceImage = prepared ? prepared->image() : ref.image;
         std::vector<double> registeredVariances(inputs.size(),0);
         std::vector<DistortionTransform> distortions(inputs.size());
-        const auto prepareAlignment = [&](std::size_t i) {
-            auto& f = result.frames[i];
-            if (!f.native.ok) { samples[i].errorCode = f.errorCode; return false; }
-            emit("align", measureEnd + (alignEnd - measureEnd) * i / inputs.size(), i + 1);
-            checkLight(i);
-            if (assessNativeGrid) {
-                f.registration.ok = true;
-                f.alignedCoverage = samples[i].validFraction;
-                if (independentNoise) registeredVariances[i] = samples[i].noise * samples[i].noise;
-                return false;
-            }
-            return true;
-        };
-        struct AlignedMeasurement {
-            RegistrationResult registration;
-            DistortionTransform distortion;
-            SequenceFrameSample sample;
-        };
-        const auto align = [&](std::size_t i) {
-            const detail::FrameActivity activity;
-            AlignedMeasurement measured;
-            ImageReadResult decoded;
-            if (i != reference) {
-                decoded = takeLight(i);
-                ensure(decoded.ok, decoded.errorCode, decoded.message);
-            }
-            const auto& source = i == reference ? referenceImage : decoded.image;
-            ImageBuffer registeredImage;
-            auto sampleOptions = o.quality;
-            sampleOptions.measureStars = false;
-            const bool needsAlignment = i != reference && alignFrames;
-            if (needsAlignment) {
-                auto& distortion = measured.distortion;
-                if (o.stack.alignDistortion) measured.registration = prepared
-                    ? registration.estimateDistortion(*prepared, source, distortion)
-                    : registration.estimateDistortion(referenceImage, source, distortion, o.stack.registration);
-                else if (o.stack.alignAffine) measured.registration = prepared
-                    ? registration.estimateAffine(*prepared, source)
-                    : registration.estimateAffine(referenceImage, source, o.stack.registration);
-                else if (o.stack.alignSimilarity) measured.registration = prepared
-                    ? registration.estimateSimilarity(*prepared, source)
-                    : registration.estimateSimilarity(referenceImage, source, o.stack.registration);
-                else measured.registration = prepared ? registration.estimateTranslation(*prepared, source)
-                    : registration.estimateTranslation(referenceImage, source, o.stack.registration);
-                if (!measured.registration.ok || measured.registration.usedFallback || measured.registration.matches < o.stack.registration.minimumMatches) {
-                    return measured;
+        if (!result.analysisReused) {
+            struct Measurement {
+                SequenceFrameSample native;
+                std::string readError, readMessage;
+                ImageReadResult decoded;
+            };
+            const auto measure = [&](std::size_t i) -> Measurement {
+                const detail::FrameActivity activity;
+                auto decoded = readLight(i);
+                if (!decoded.ok) return {{}, decoded.errorCode, decoded.message, {}};
+                auto native = analyzer.sample(decoded.image, o.quality, {}, assessNativeGrid);
+                if (native.ok && assessNativeGrid && !o.analysisOnly && !o.sensorPattern)
+                    saveAligned(i, decoded.image);
+                return {std::move(native), {}, {}, cacheBudget ? std::move(decoded) : ImageReadResult{}};
+            };
+            const auto recordMeasurement = [&](std::size_t i, Measurement measured) {
+                auto& f = result.frames[i];
+                checkLight(i);
+                if (!measured.readError.empty()) { f.errorCode = measured.readError; f.message = measured.readMessage; return; }
+                f.native = std::move(measured.native);
+                const auto bytes = measured.decoded.image.pixels.size() * sizeof(float);
+                if (f.native.ok && bytes && bytes <= cacheBudget - retainedBytes) {
+                    decodedCache[i] = std::move(measured.decoded);
+                    retainedBytes += bytes;
+                    if (shareCache) residentBytes.fetch_add(bytes);
                 }
-                const auto render = [&](const RegistrationPixelGrid* grid) {
-                    if (o.stack.alignDistortion) return registration.applyDistortion(source, distortion, grid);
-                    if (o.stack.alignAffine) return registration.applyAffine(source, measured.registration.affine, grid);
-                    if (o.stack.alignSimilarity) return registration.applySimilarity(source, measured.registration.transform, grid);
-                    return registration.applyTranslation(source, measured.registration.translation, grid);
-                };
-                if (o.analysisOnly || o.sensorPattern || (streamSelected && backend != ComputeBackend::Metal)) {
-                    measured.sample = analyzer.sample(source, sampleOptions,
-                        [&](const RegistrationPixelGrid& grid) { return render(&grid); });
+                // Reports retain scalar evidence only. With alignment disabled,
+                // this is already the final temporal grid; move it into assessment.
+                std::vector<float> luminance, coverage;
+                luminance.swap(f.native.luminance);
+                coverage.swap(f.native.coverage);
+                if (assessNativeGrid && f.native.ok) {
+                    samples[i] = f.native;
+                    samples[i].luminance = std::move(luminance);
+                    samples[i].coverage = std::move(coverage);
+                }
+                if (!f.native.ok) { f.errorCode = f.native.errorCode; f.message = f.native.message; return; }
+                // Missing shape measurements must not win by looking like a zero-
+                // width star. Keep a coverage-only fallback when all are unknown.
+                const detail::StageScope referenceTimer(detail::Stage::Reference);
+                const double score = f.native.medianFwhm > 0
+                    ? 1 + f.native.validFraction * std::sqrt(double(f.native.starCount) + 1) *
+                        (1 - .5 * f.native.medianEccentricity) / std::max(1.0, f.native.medianFwhm * f.native.medianFwhm)
+                    : f.native.validFraction;
+                if (score > best) { best = score; reference = i; }
+            };
+            detail::orderedAnalysisFrames(inputs.size(), [&](std::size_t i) {
+                checkLight(i); emit("measure", measureEnd * i / inputs.size(), i + 1); return true;
+            },
+                [&](std::size_t i) { return frameCapacity(i, 0); }, measure, recordMeasurement);
+            ensure(best >= 0, "NoUsableFrames", "None of the inputs has usable scientific samples");
+            if (o.referenceIndex >= 0) reference = std::size_t(o.referenceIndex);
+            ensure(result.frames[reference].native.ok, "ReferenceInvalid", "Selected reference is not usable");
+            result.referenceIndex = reference; result.frames[reference].reference = true;
+            ImageReadResult ref;
+            if (!assessNativeGrid) {
+                ref = takeLight(reference);
+                ensure(ref.ok, ref.errorCode, ref.message);
+            }
+            checkLight(reference);
+            std::optional<PreparedRegistrationReference> prepared;
+            if (alignFrames && std::any_of(result.frames.begin(), result.frames.end(),
+                    [&](const auto& f) { return f.native.ok && !f.reference; }))
+                prepared.emplace(registration.prepareReference(std::move(ref.image), o.stack.registration, o.stack.alignDistortion));
+            const auto& referenceImage = prepared ? prepared->image() : ref.image;
+            const auto prepareAlignment = [&](std::size_t i) {
+                auto& f = result.frames[i];
+                if (!f.native.ok) { samples[i].errorCode = f.errorCode; return false; }
+                emit("align", measureEnd + (alignEnd - measureEnd) * i / inputs.size(), i + 1);
+                checkLight(i);
+                if (assessNativeGrid) {
+                    f.registration.ok = true;
+                    f.alignedCoverage = samples[i].validFraction;
+                    if (independentNoise) registeredVariances[i] = samples[i].noise * samples[i].noise;
+                    return false;
+                }
+                return true;
+            };
+            struct AlignedMeasurement {
+                RegistrationResult registration;
+                DistortionTransform distortion;
+                SequenceFrameSample sample;
+            };
+            const auto align = [&](std::size_t i) {
+                const detail::FrameActivity activity;
+                AlignedMeasurement measured;
+                ImageReadResult decoded;
+                if (i != reference) {
+                    decoded = takeLight(i);
+                    ensure(decoded.ok, decoded.errorCode, decoded.message);
+                }
+                const auto& source = i == reference ? referenceImage : decoded.image;
+                ImageBuffer registeredImage;
+                auto sampleOptions = o.quality;
+                sampleOptions.measureStars = false;
+                const bool needsAlignment = i != reference && alignFrames;
+                if (needsAlignment) {
+                    auto& distortion = measured.distortion;
+                    if (o.stack.alignDistortion) measured.registration = prepared
+                        ? registration.estimateDistortion(*prepared, source, distortion)
+                        : registration.estimateDistortion(referenceImage, source, distortion, o.stack.registration);
+                    else if (o.stack.alignAffine) measured.registration = prepared
+                        ? registration.estimateAffine(*prepared, source)
+                        : registration.estimateAffine(referenceImage, source, o.stack.registration);
+                    else if (o.stack.alignSimilarity) measured.registration = prepared
+                        ? registration.estimateSimilarity(*prepared, source)
+                        : registration.estimateSimilarity(referenceImage, source, o.stack.registration);
+                    else measured.registration = prepared ? registration.estimateTranslation(*prepared, source)
+                        : registration.estimateTranslation(referenceImage, source, o.stack.registration);
+                    if (!measured.registration.ok || measured.registration.usedFallback || measured.registration.matches < o.stack.registration.minimumMatches) {
+                        return measured;
+                    }
+                    const auto render = [&](const RegistrationPixelGrid* grid) {
+                        if (o.stack.alignDistortion) return registration.applyDistortion(source, distortion, grid);
+                        if (o.stack.alignAffine) return registration.applyAffine(source, measured.registration.affine, grid);
+                        if (o.stack.alignSimilarity) return registration.applySimilarity(source, measured.registration.transform, grid);
+                        return registration.applyTranslation(source, measured.registration.translation, grid);
+                    };
+                    if (o.analysisOnly || o.sensorPattern || (streamSelected && backend != ComputeBackend::Metal)) {
+                        measured.sample = analyzer.sample(source, sampleOptions,
+                            [&](const RegistrationPixelGrid& grid) { return render(&grid); });
+                    } else {
+                        registeredImage = render(nullptr);
+                        measured.sample = analyzer.sample(registeredImage, sampleOptions);
+                    }
                 } else {
-                    registeredImage = render(nullptr);
-                    measured.sample = analyzer.sample(registeredImage, sampleOptions);
+                    measured.registration.ok = true;
+                    measured.sample = analyzer.sample(source, sampleOptions);
                 }
-            } else {
-                measured.registration.ok = true;
-                measured.sample = analyzer.sample(source, sampleOptions);
-            }
-            if (measured.sample.ok && !o.analysisOnly && !o.sensorPattern)
-                saveAligned(i, needsAlignment ? registeredImage : source);
-            return measured;
-        };
-        const auto recordAlignment = [&](std::size_t i, AlignedMeasurement measured) {
-            auto& f = result.frames[i];
-            f.registration = std::move(measured.registration);
-            distortions[i] = std::move(measured.distortion);
-            if (!f.registration.ok || f.registration.usedFallback ||
-                (i != reference && alignFrames && f.registration.matches < o.stack.registration.minimumMatches)) {
-                f.errorCode = "RegistrationRejected";
-                f.message = f.registration.message.empty() ? "Registration lacks reliable star matches" : f.registration.message;
-                samples[i].errorCode = f.errorCode;
-                return;
-            }
-            samples[i] = std::move(measured.sample);
-            checkLight(i);
-            if(independentNoise) registeredVariances[i]=samples[i].noise*samples[i].noise;
-            f.alignedCoverage = samples[i].validFraction;
-            // Native PSF/noise metrics remain comparable before interpolation.
-            samples[i].noise = f.native.noise;
-            samples[i].starsMeasured = f.native.starsMeasured;
-            samples[i].starShapeCount = f.native.starShapeCount;
-            samples[i].starCount = f.native.starCount;
-            samples[i].medianFwhm = f.native.medianFwhm;
-            samples[i].medianEccentricity = f.native.medianEccentricity;
-            if (!samples[i].ok) { f.errorCode = samples[i].errorCode; f.message = samples[i].message; return; }
-        };
-        detail::orderedAnalysisFrames(inputs.size(), prepareAlignment,
-            [&](std::size_t i) { return frameCapacity(i, referenceImage.pixelCount()); }, align, recordAlignment);
-        prepared.reset();
-        ref.image = {};
+                if (measured.sample.ok && !o.analysisOnly && !o.sensorPattern) {
+                    if (needsAlignment) saveAligned(i, std::move(registeredImage));
+                    else saveAligned(i, source); // Reference is still shared with other workers.
+                }
+                return measured;
+            };
+            const auto recordAlignment = [&](std::size_t i, AlignedMeasurement measured) {
+                auto& f = result.frames[i];
+                f.registration = std::move(measured.registration);
+                distortions[i] = std::move(measured.distortion);
+                if (!f.registration.ok || f.registration.usedFallback ||
+                    (i != reference && alignFrames && f.registration.matches < o.stack.registration.minimumMatches)) {
+                    f.errorCode = "RegistrationRejected";
+                    f.message = f.registration.message.empty() ? "Registration lacks reliable star matches" : f.registration.message;
+                    samples[i].errorCode = f.errorCode;
+                    return;
+                }
+                samples[i] = std::move(measured.sample);
+                checkLight(i);
+                if(independentNoise) registeredVariances[i]=samples[i].noise*samples[i].noise;
+                f.alignedCoverage = samples[i].validFraction;
+                // Native PSF/noise metrics remain comparable before interpolation.
+                samples[i].noise = f.native.noise;
+                samples[i].starsMeasured = f.native.starsMeasured;
+                samples[i].starShapeCount = f.native.starShapeCount;
+                samples[i].starCount = f.native.starCount;
+                samples[i].medianFwhm = f.native.medianFwhm;
+                samples[i].medianEccentricity = f.native.medianEccentricity;
+                if (!samples[i].ok) { f.errorCode = samples[i].errorCode; f.message = samples[i].message; return; }
+            };
+            detail::orderedAnalysisFrames(inputs.size(), prepareAlignment,
+                [&](std::size_t i) { return frameCapacity(i, referenceImage.pixelCount()); }, align, recordAlignment);
+            prepared.reset();
+            ref.image = {};
+        } // fresh measurement and registration
         std::vector<detail::GuardReplay>().swap(guardReplay);
         emit("assess", o.analysisOnly ? .99 : .56);
         const auto assessment = analyzer.assess(samples, o.quality);
         for (const auto& frame : calibrationIdentities) checkIdentity(frame);
+        for (const auto& [path, version] : calibrationVersions)
+            ensure(regularFileVersion(path) == version, "InputChanged", "Calibration source changed");
         result.selectedCount = assessment.selectedCount;
         for (std::size_t i = 0; i < assessment.frames.size(); ++i) result.frames[i].assessment = assessment.frames[i];
+        if (assessment.ok && cacheSupported && !result.analysisReused) {
+            try {
+                for (std::size_t i = 0; i < inputs.size(); ++i) checkLight(i);
+                for (const auto& [path, version] : calibrationVersions)
+                    ensure(regularFileVersion(path) == version, "InputChanged", "Calibration source changed");
+                const auto path = directory / "analysis-cache.bin";
+                detail::writeAnalysisCache(path, cacheFingerprint, result.frames, samples, reference);
+                result.analysisCache = fs::absolute(path).lexically_normal();
+                if (result.analysisCacheStatus != "miss") result.analysisCacheStatus = "written";
+            } catch (const std::exception& e) {
+                result.analysisCacheStatus = "write-failed";
+                result.analysisCacheMessage = e.what();
+            }
+        }
         // Pixel grids have served their last consumer. Releasing them before
         // stack/finishing prevents sequence-size memory from overlapping the
         // full-resolution rejection maps and denoising buffers.
@@ -702,6 +787,36 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         if (o.analysisOnly) {
             for (std::size_t i = 0; i < inputs.size(); ++i) checkLight(i);
             result.ok = true; emit("complete", 1); return result;
+        }
+        if (result.analysisReused && !streamSelected) {
+            std::vector<std::size_t> retained;
+            for (std::size_t i = 0; i < inputs.size(); ++i)
+                if (result.frames[i].assessment.selected) retained.push_back(i);
+            // Reuse skips measurement and solving, not the parallel admission
+            // used by a cold run. Every worker owns one original input/cache slot;
+            // saveAligned shares a cache reservation counter and the spill writer lock.
+            detail::orderedAnalysisFrames(retained.size(),
+                [&](std::size_t slot) {
+                    checkLight(retained[slot]);
+                    emit("align-selected", .56 + .02 * (slot + 1) / retained.size(), slot + 1, retained.size());
+                    return true;
+                },
+                [&](std::size_t slot) { return frameCapacity(retained[slot], 0); },
+                [&](std::size_t slot) {
+                    const detail::FrameActivity activity;
+                    const auto i = retained[slot];
+                    auto decoded = takeLight(i);
+                    ensure(decoded.ok, decoded.errorCode, decoded.message);
+                    if (alignFrames && i != reference) {
+                        const auto& fit = result.frames[i].registration;
+                        if (o.stack.alignAffine) decoded.image = registration.applyAffine(decoded.image, fit.affine);
+                        else if (o.stack.alignSimilarity) decoded.image = registration.applySimilarity(decoded.image, fit.transform);
+                        else decoded.image = registration.applyTranslation(decoded.image, fit.translation);
+                    }
+                    saveAligned(i, std::move(decoded.image));
+                    return true;
+                },
+                [&](std::size_t slot, bool) { checkLight(retained[slot]); });
         }
         if (o.sensorPattern) {
             std::vector<std::size_t> usable;
@@ -788,7 +903,7 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                     ensure(measured.ok,measured.errorCode,measured.message);
                     registeredVariances[i]=measured.noise*measured.noise;
                 }
-                saveAligned(i, image);
+                saveAligned(i, std::move(image));
                 return i;
             };
             detail::orderedAnalysisFrames(usable.size(), [](std::size_t) { return true; },

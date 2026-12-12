@@ -5,6 +5,28 @@ public enum WorkspaceCanvasMode: String, Codable, Equatable, Sendable {
     case layerComposite
 }
 
+/// The edited canvas remains reachable while the user browses source frames.
+public struct WorkspaceResultBookmark: Codable, Equatable, Sendable {
+    public var previewURL: URL
+    public var operationID: UUID?
+    public var selectedAssetID: UUID?
+    public var activeLayerID: UUID?
+    public var canvasMode: WorkspaceCanvasMode
+    public var graphFingerprint: String
+    public var needsReplay: Bool
+
+    public init(previewURL: URL, operationID: UUID?, selectedAssetID: UUID?, activeLayerID: UUID?,
+                canvasMode: WorkspaceCanvasMode, graphFingerprint: String, needsReplay: Bool) {
+        self.previewURL = previewURL
+        self.operationID = operationID
+        self.selectedAssetID = selectedAssetID
+        self.activeLayerID = activeLayerID
+        self.canvasMode = canvasMode
+        self.graphFingerprint = graphFingerprint
+        self.needsReplay = needsReplay
+    }
+}
+
 public struct ProjectWorkspaceState: Codable, Equatable, Sendable {
     public var selectedAssetID: UUID?
     public var activeLayerID: UUID?
@@ -12,6 +34,7 @@ public struct ProjectWorkspaceState: Codable, Equatable, Sendable {
     public var previewOperationID: UUID?
     public var editGraphNeedsReplay: Bool?
     public var canvasMode: WorkspaceCanvasMode?
+    public var lastResult: WorkspaceResultBookmark?
 
     public init(
         selectedAssetID: UUID? = nil,
@@ -19,7 +42,8 @@ public struct ProjectWorkspaceState: Codable, Equatable, Sendable {
         previewURL: URL? = nil,
         previewOperationID: UUID? = nil,
         editGraphNeedsReplay: Bool? = nil,
-        canvasMode: WorkspaceCanvasMode? = nil
+        canvasMode: WorkspaceCanvasMode? = nil,
+        lastResult: WorkspaceResultBookmark? = nil
     ) {
         self.selectedAssetID = selectedAssetID
         self.activeLayerID = activeLayerID
@@ -27,6 +51,7 @@ public struct ProjectWorkspaceState: Codable, Equatable, Sendable {
         self.previewOperationID = previewOperationID
         self.editGraphNeedsReplay = editGraphNeedsReplay
         self.canvasMode = canvasMode
+        self.lastResult = lastResult
     }
 }
 
@@ -2584,6 +2609,15 @@ public enum DeepSkyComputeBackend: String, Codable, CaseIterable, Sendable {
     }
 }
 
+/// Application presentation preferences, independent of project/science data.
+public enum PhotonStackAppearance: String, Codable, CaseIterable, Sendable {
+    case darkroom, system, light
+}
+
+public enum PhotonStackCanvasBackground: String, Codable, CaseIterable, Sendable {
+    case nearBlack, darkGray, middleGray
+}
+
 public struct AppSettings: Codable, Equatable, Sendable {
     private static let defaultRecentProjectLimit = 8
     public static let maximumAnalysisWorkerCount = 8
@@ -2592,6 +2626,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var recentProjects: [RecentProject]
     public var autosaveEnabled: Bool
     public var promptToSaveOnExit: Bool
+    public var appearance: PhotonStackAppearance
+    public var canvasBackground: PhotonStackCanvasBackground
     public var selectedTemplate: ProjectTemplate
     public var language: AppLanguage?
     /// Zero selects bounded, memory-aware automatic scheduling.
@@ -2611,6 +2647,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case recentProjects
         case autosaveEnabled
         case promptToSaveOnExit
+        case appearance
+        case canvasBackground
         case selectedTemplate
         case language
         case analysisWorkerCount
@@ -2624,6 +2662,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         recentProjects: [RecentProject] = [],
         autosaveEnabled: Bool = true,
         promptToSaveOnExit: Bool = false,
+        appearance: PhotonStackAppearance = .darkroom,
+        canvasBackground: PhotonStackCanvasBackground = .nearBlack,
         selectedTemplate: ProjectTemplate = .deepSky,
         language: AppLanguage? = nil,
         analysisWorkerCount: Int = 0,
@@ -2636,6 +2676,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.recentProjects = Self.deduplicatedRecentProjects(recentProjects, limit: Self.defaultRecentProjectLimit)
         self.autosaveEnabled = autosaveEnabled
         self.promptToSaveOnExit = promptToSaveOnExit
+        self.appearance = appearance
+        self.canvasBackground = canvasBackground
         self.selectedTemplate = selectedTemplate
         self.language = language
         self.analysisWorkerCount = Self.normalizedWorkerCount(
@@ -2657,6 +2699,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         recentProjects = Self.deduplicatedRecentProjects(decodedRecentProjects, limit: Self.defaultRecentProjectLimit)
         autosaveEnabled = try container.decodeIfPresent(Bool.self, forKey: .autosaveEnabled) ?? true
         promptToSaveOnExit = try container.decodeIfPresent(Bool.self, forKey: .promptToSaveOnExit) ?? false
+        // Missing/unknown presentation values must not invalidate older settings.
+        appearance = (try? container.decode(PhotonStackAppearance.self, forKey: .appearance)) ?? .darkroom
+        canvasBackground = (try? container.decode(PhotonStackCanvasBackground.self, forKey: .canvasBackground)) ?? .nearBlack
         selectedTemplate = try container.decodeIfPresent(ProjectTemplate.self, forKey: .selectedTemplate) ?? .deepSky
         if container.contains(.language) {
             let identifier = (try? container.decode(String.self, forKey: .language)) ?? ""

@@ -110,6 +110,22 @@ public struct PhotonStackRootView: View {
     @State private var pendingLayerStackPreview = false
     @State private var inspectorPage: WorkspaceInspectorPage = .processing
     @State private var finishingRequested = false
+    @State private var sidebarVisibility: NavigationSplitViewVisibility = .all
+    @SceneStorage("workspace.inspector.visible") private var inspectorPresented = true
+    @SceneStorage("workspace.inspector.width") private var storedInspectorWidth = 340.0
+    @State private var consoleRequest: UUID?
+    @State private var assetSearchRequested = false
+    @State private var comparingFromInspector = false
+    @State private var comparisonAvailable = false
+    @State private var isExportSettingsPresented = false
+    @State private var pendingExportFormat: WorkspaceExportFormat?
+    @State private var focusMode = false
+    @State private var sidebarBeforeFocus: NavigationSplitViewVisibility = .all
+    @State private var inspectorBeforeFocus = true
+    @State private var exportToast: WorkspaceExportToast?
+    #if os(macOS)
+    @StateObject private var layoutKeyboard = WorkspaceLayoutKeyboardController()
+    #endif
 
     public init(
         processingService: any ProcessingService,
@@ -133,73 +149,71 @@ public struct PhotonStackRootView: View {
     }
 
     private var workspaceLayout: some View {
-        NavigationSplitView {
-            AssetSidebar(
-                model: model,
-                onImportFiles: { startImportFiles() },
-                onImportFolder: { startImportFolder() }
-            )
+        NavigationSplitView(columnVisibility: $sidebarVisibility) {
+            AssetSidebar(model: model, onImportFiles: startImportFiles, onImportFolder: startImportFolder,
+                         searchRequested: $assetSearchRequested)
         } detail: {
             VStack(spacing: 0) {
-                Picker(model.language == .simplifiedChinese ? "工作流" : "Workflow", selection: Binding(
-                    get: { model.usesMosaicWorkflow },
-                    set: { value in
-                        finishingRequested = false
-                        inspectorPage = .processing
-                        model.chooseMosaicWorkflow(value)
-                    }
-                )) {
-                    Text(model.language == .simplifiedChinese ? "一键成片" : "Stack & finish").tag(false)
-                    Text(model.language == .simplifiedChinese ? "天区拼接" : "Sky mosaic").tag(true)
+                if let error = model.errorMessage, !error.isEmpty {
+                    StatusBanner(kind: .error, message: model.localizedMessage(error),
+                                 chinese: model.language == .simplifiedChinese)
+                        .accessibilityIdentifier("journey.error")
+                        .padding(8)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: 340)
-                .padding(.vertical, 6)
-                .disabled(model.hasActiveProcessing)
-                .accessibilityIdentifier("journey.workflow")
-                if model.usesMosaicWorkflow {
-                    MosaicJourneyBar(model: model, finishingRequested: finishingRequested,
-                        onImport: startImportMosaicInputs,
-                        onInspect: { finishingRequested = false; inspectorPage = .processing },
-                        onFinish: { navigateJourney(.finish) },
-                        onExport: { navigateJourney(.export) })
-                } else {
-                    WorkspaceJourneyBar(model: model, finishingRequested: finishingRequested, onSelect: navigateJourney)
-                }
-                Divider()
-                if model.project.assets.isEmpty && model.usesMosaicWorkflow {
-                    ContentUnavailableView {
-                        Label(model.language == .simplifiedChinese ? "拼接相邻天区" : "Stitch adjacent sky panels",
-                              systemImage: "rectangle.3.group")
-                    } description: {
-                        Text(model.language == .simplifiedChinese ? "每个子文件夹一个天区，至少两个相互重叠的天区。"
-                             : "One subfolder per panel. At least two overlapping panels required.")
-                    } actions: {
-                        Button(model.language == .simplifiedChinese ? "导入天区文件夹…" : "Add panel folders…", action: startImportFolder)
-                            .accessibilityIdentifier("journey.mosaic-folders")
-                        Button(model.language == .simplifiedChinese ? "导入母片…" : "Add masters…", action: startImportFiles)
-                    }
-                } else if model.project.assets.isEmpty {
-                    WorkspaceWelcomeView(chinese: model.language == .simplifiedChinese,
-                        onImport: startImportFiles, onImportFolder: startImportFolder,
-                        onEditMaster: startImportMaster, onOpenProject: openProject)
+                if model.project.assets.isEmpty {
+                    WorkspaceWelcomeView(
+                        chinese: model.language == .simplifiedChinese,
+                        recentProjects: model.recentProjects, busy: model.hasActiveProcessing,
+                        onImport: { selectWorkflow(false); startImportFiles() },
+                        onImportFolder: { selectWorkflow(false); startImportFolder() },
+                        onImportMosaicFolders: { selectWorkflow(true); startImportFolder() },
+                        onImportMosaicMasters: { selectWorkflow(true); startImportFiles() },
+                        onEditMaster: { selectWorkflow(false); startImportMaster() },
+                        onOpenProject: openProject,
+                        onOpenRecentProject: { model.openRecentProject($0) })
                 } else {
                     HStack(spacing: 0) {
-                        VStack(spacing: 0) {
-                            PhotonStackPreview(model: model)
-                            Divider()
-                            ActionBar(model: model)
-                        }
-                        Divider()
+                        PhotonStackPreview(model: model, externallyComparing: comparingFromInspector,
+                                           onComparisonAvailabilityChanged: { comparisonAvailable = $0 })
+                        WorkspaceInspectorDivider(width: $storedInspectorWidth, chinese: model.language == .simplifiedChinese)
+                            .frame(width: inspectorVisible ? 6 : 0)
+                            .clipped().opacity(inspectorVisible ? 1 : 0)
+                            .allowsHitTesting(inspectorVisible).accessibilityHidden(!inspectorVisible)
+                            .zIndex(1)
+                        // Stable identity preserves console drafts and detached-window
+                        // ownership while focus mode temporarily hides this panel.
                         InspectorPanel(model: model, page: $inspectorPage,
-                            isFinishing: finishingRequested || (!model.usesMosaicWorkflow && model.journeyResultIsCurrent))
-                            .frame(width: 320)
+                            isFinishing: finishingRequested || (!model.usesMosaicWorkflow && model.journeyResultIsCurrent),
+                            consoleRequest: consoleRequest, comparisonAvailable: comparisonAvailable,
+                            onComparisonHoldChanged: { comparingFromInspector = $0 })
+                            .frame(width: inspectorWidth)
+                            .frame(width: inspectorVisible ? inspectorWidth : 0, alignment: .trailing)
+                            .contentShape(Rectangle())
+                            .clipped().opacity(inspectorVisible ? 1 : 0)
+                            .disabled(!inspectorVisible).allowsHitTesting(inspectorVisible)
+                            .accessibilityHidden(!inspectorVisible)
                     }
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if let exportToast {
+                    Toast(message: model.language == .simplifiedChinese
+                          ? "已导出 \(exportToast.url.lastPathComponent)" : "Exported \(exportToast.url.lastPathComponent)",
+                          chinese: model.language == .simplifiedChinese,
+                          actionTitle: model.language == .simplifiedChinese ? "在 Finder 中显示" : "Show in Finder",
+                          action: {
+                              #if os(macOS)
+                              NSWorkspace.shared.activateFileViewerSelecting([exportToast.url])
+                              #endif
+                          }, onDismiss: { self.exportToast = nil })
+                        .id(exportToast.id)
+                        .accessibilityIdentifier("journey.export-success")
+                        .padding(16)
                 }
             }
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
             .navigationTitle(model.project.name)
+            .toolbar(removing: .sidebarToggle)
             .onChange(of: model.usesMosaicWorkflow ? model.mosaicAssets.map(\.id) : []) { _, panels in
                 guard panels.count >= 2, model.canRunMosaic, !model.hasActiveProcessing else { return }
                 // Folder stacks can take minutes. Let the user finish adding pointings before starting.
@@ -211,19 +225,127 @@ public struct PhotonStackRootView: View {
                 }
             }
         }
+        .background(PhotonStackTheme.chrome)
+        .toolbarBackground(PhotonStackTheme.chrome, for: .windowToolbar)
+        .toolbarBackground(.visible, for: .windowToolbar)
         .toolbar {
             WorkspaceToolbar(
-                model: model,
+                model: model, finishingRequested: finishingRequested, focusMode: focusMode,
                 onNewProject: presentNewProjectSheet,
                 onImportFiles: startImportFiles,
                 onImportFolder: startImportFolder,
                 onOpenProject: openProject,
                 onSaveProject: saveProject,
+                onExport: { navigateJourney(.export) },
                 onOpenWorkflows: { isWorkflowLibraryPresented = true },
-                onOpenCalibrationLibrary: { isCalibrationLibraryPresented = true }
+                onOpenCalibrationLibrary: { isCalibrationLibraryPresented = true },
+                onSelectWorkflow: selectWorkflow,
+                onSelectJourney: navigateJourney,
+                onMosaicImport: startImportMosaicInputs,
+                onMosaicInspect: { finishingRequested = false; inspectorPage = .processing },
+                onMosaicFinish: { navigateJourney(.finish) },
+                onMosaicExport: { navigateJourney(.export) }
             )
         }
+        .onChange(of: model.project.assets.isEmpty, initial: true) { wasEmpty, isEmpty in
+            if isEmpty {
+                exitFocusMode()
+                sidebarVisibility = .detailOnly
+            } else if wasEmpty {
+                sidebarVisibility = .all
+            }
+        }
+        .onChange(of: model.jobs) { previous, jobs in
+            // Reopening a project may restore historical exports. Only announce
+            // an export observed completing in this workspace session.
+            if let job = jobs.last(where: { $0.title == "Export Image" && $0.status == .succeeded }),
+               let prior = previous.first(where: { $0.id == job.id }), prior.status != .succeeded,
+               let output = job.outputURL {
+                exportToast = WorkspaceExportToast(id: job.id, url: output)
+            }
+        }
+        .onChange(of: inspectorVisible) { _, visible in
+            if !visible { comparingFromInspector = false }
+        }
+        #if os(macOS)
+        .focusedSceneValue(\.workspaceLayoutActions, layoutActions)
+        .background(WorkspaceLayoutKeyboardBridge(controller: layoutKeyboard, actions: layoutActions))
+        #endif
     }
+
+    private func selectWorkflow(_ mosaic: Bool) {
+        finishingRequested = false
+        inspectorPage = .processing
+        model.chooseMosaicWorkflow(mosaic)
+    }
+
+    private var inspectorVisible: Bool { inspectorPresented && !focusMode }
+    private var inspectorWidth: Double { storedInspectorWidth.isFinite ? min(420, max(300, storedInspectorWidth)) : 340 }
+
+    private func showConsole() {
+        exitFocusMode()
+        inspectorPresented = true
+        inspectorPage = .history
+        consoleRequest = UUID()
+    }
+
+    private func toggleFocusMode() {
+        guard !model.project.assets.isEmpty else { return }
+        if focusMode { exitFocusMode(); return }
+        releaseInspectorFocus()
+        sidebarBeforeFocus = sidebarVisibility
+        inspectorBeforeFocus = inspectorPresented
+        focusMode = true
+        sidebarVisibility = .detailOnly
+    }
+
+    private func releaseInspectorFocus() {
+        #if os(macOS)
+        // Do this before SwiftUI propagates disabled to a focused native
+        // button. AppKit otherwise searches SwiftUI's key loop mid-update.
+        layoutKeyboard.view?.window?.makeFirstResponder(nil)
+        #endif
+        comparingFromInspector = false
+    }
+
+    private func exitFocusMode() {
+        guard focusMode else { return }
+        focusMode = false
+        sidebarVisibility = sidebarBeforeFocus
+        inspectorPresented = inspectorBeforeFocus
+    }
+
+    #if os(macOS)
+    private var layoutActions: WorkspaceLayoutActions {
+        WorkspaceLayoutActions(
+            isEnabled: !model.project.assets.isEmpty && layoutKeyboard.windowAcceptsCommands,
+            focusMode: focusMode,
+            sidebarVisible: sidebarVisibility != .detailOnly,
+            inspectorVisible: inspectorPresented && !focusMode,
+            searchAssets: {
+                guard layoutKeyboard.acceptsCommands, !model.project.assets.isEmpty else { return }
+                exitFocusMode()
+                sidebarVisibility = .all
+                assetSearchRequested = true
+            },
+            toggleSidebar: {
+                guard layoutKeyboard.acceptsCommands else { return }
+                let showSidebar = sidebarVisibility == .detailOnly
+                exitFocusMode()
+                sidebarVisibility = showSidebar ? .all : .detailOnly
+            },
+            toggleInspector: {
+                guard layoutKeyboard.acceptsCommands else { return }
+                let showInspector = !inspectorPresented || focusMode
+                exitFocusMode()
+                if !showInspector { releaseInspectorFocus() }
+                inspectorPresented = showInspector
+            },
+            toggleFocus: { if layoutKeyboard.acceptsCommands { toggleFocusMode() } },
+            exitFocus: exitFocusMode,
+            showConsole: { if layoutKeyboard.acceptsCommands { showConsole() } })
+    }
+    #endif
 
     private var workspaceSheets: some View {
         workspaceLayout
@@ -240,6 +362,12 @@ public struct PhotonStackRootView: View {
             DeepSkyRecipeSheet(model: model, presented: $isDeepSkyPresented, reviewFilter: $deepSkyReviewFilter, onImport: {
                 startImportFolder()
             })
+        }
+        .sheet(isPresented: $isExportSettingsPresented, onDismiss: chooseExportDestination) {
+            WorkspaceExportSheet(model: model) { format in
+                pendingExportFormat = format
+                isExportSettingsPresented = false
+            }
         }
         .sheet(isPresented: $isWorkflowLibraryPresented) {
             WorkflowLibrarySheet(model: model, batch: workflowBatch, presented: $isWorkflowLibraryPresented,
@@ -362,7 +490,7 @@ public struct PhotonStackRootView: View {
         )
     }
 
-    public var body: some View {
+    private var workspaceState: some View {
         workspaceDialogs
         .task {
             await model.loadUserSettings()
@@ -381,6 +509,12 @@ public struct PhotonStackRootView: View {
             )
         )
         .modifier(PerformanceSettingsNotificationModifier(model: model))
+        .onReceive(NotificationCenter.default.publisher(for: .photonStackSetAppearance)) { notification in
+            if let appearance = notification.object as? PhotonStackAppearance { model.setAppearance(appearance) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .photonStackSetCanvasBackground)) { notification in
+            if let background = notification.object as? PhotonStackCanvasBackground { model.setCanvasBackground(background) }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .photonStackSetApplicationLanguage)) { notification in
             guard let language = notification.object as? AppLanguage,
                   model.language != language
@@ -418,7 +552,14 @@ public struct PhotonStackRootView: View {
             isWorkflowLibraryPresented = false
             pendingProductManifestExport = false
             pendingLayerStackPreview = false
+            pendingExportFormat = nil
+            isExportSettingsPresented = false
+            comparingFromInspector = false
         }
+    }
+
+    public var body: some View {
+        workspaceState
         .onReceive(NotificationCenter.default.publisher(for: .photonStackRunBatchRegistration)) { _ in
             guard model.applicationCommandSnapshot.canRunBatchRegistration,
                   let reference = model.batchRegistrationAssets.first
@@ -493,6 +634,7 @@ public struct PhotonStackRootView: View {
         // Window scenes own the minimum window size. The split view must
         // accept the actual content area after the toolbar's safe area.
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .photonStackTheme(appearance: model.appearance, canvasBackground: model.canvasBackground)
     }
 
     private func navigateJourney(_ step: WorkspaceJourneyStep) {
@@ -515,18 +657,29 @@ public struct PhotonStackRootView: View {
             }
             finishingRequested = true
             inspectorPage = .processing
+            exitFocusMode()
+            inspectorPresented = true
         case .export:
-            #if os(macOS)
-            if model.canExportCurrentImage,
-               let output = NativeFilePanels.exportImageURL(message: model.localized(.exportImageMessage)) {
-                if model.usesMosaicWorkflow {
-                    finishingRequested = true
-                    inspectorPage = .processing
-                }
-                model.startExportCurrentImage(to: output)
+            if model.canExportCurrentImage {
+                pendingExportFormat = nil
+                isExportSettingsPresented = true
             }
-            #endif
         }
+    }
+
+    private func chooseExportDestination() {
+        guard let format = pendingExportFormat else { return }
+        pendingExportFormat = nil
+        #if os(macOS)
+        guard model.canExportCurrentImage,
+              let output = NativeFilePanels.exportImageURL(message: model.localized(.exportImageMessage), format: format)
+        else { return }
+        if model.usesMosaicWorkflow {
+            finishingRequested = true
+            inspectorPage = .processing
+        }
+        model.startExportCurrentImage(to: output)
+        #endif
     }
 
     private func presentNewProjectSheet() {

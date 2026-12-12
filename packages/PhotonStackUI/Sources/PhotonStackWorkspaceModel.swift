@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import CoreImage
 import CoreText
 import ImageIO
@@ -413,13 +414,47 @@ private final class ProcessingProgressState {
 
 @MainActor
 public final class PhotonStackWorkspaceModel: ObservableObject {
-    @Published public private(set) var project: PhotonStackProject { didSet { displayRecipe = nil } }
+    // Keep these derived collections local to one asset generation. A canvas
+    // selection, job update or histogram refresh does not change membership.
+    private var assetOffsets: [UUID: Int]?
+    private var assetsByRole: [CalibrationFrameRole: [PhotonStackAsset]]?
+    private var cachedBatchAssets: [PhotonStackAsset]?
+    private var cachedMosaicAssets: [PhotonStackAsset]?
+    var cachedSidebarAssetGroups: SidebarAssetGroups?
+
+    @Published public private(set) var project: PhotonStackProject {
+        didSet {
+            // Selecting a photo, updating a histogram or recording a job does
+            // not change a recipe. Avoid resolving every light's path again
+            // when those unrelated changes redraw the toolbar and tool sheets.
+            let before = oldValue.deepSkySettings
+            let after = project.deepSkySettings
+            let assetsChanged = oldValue.id != project.id || oldValue.assets != project.assets
+            if assetsChanged {
+                assetOffsets = nil
+                assetsByRole = nil
+                cachedBatchAssets = nil
+            }
+            if assetsChanged || oldValue.mosaicWorkflow != project.mosaicWorkflow ||
+                oldValue.template != project.template || oldValue.mosaicPanelOrder != project.mosaicPanelOrder {
+                cachedSidebarAssetGroups = nil
+                cachedMosaicAssets = nil
+            }
+            if assetsChanged ||
+                before?.version != after?.version || before?.values != after?.values ||
+                before?.overrides != after?.overrides {
+                invalidateDeepSkyPresentation()
+            }
+        }
+    }
     @Published public private(set) var selectedAssetID: PhotonStackAsset.ID?
     @Published public private(set) var parameters: ProcessingParameters
     @Published public var language: AppLanguage
     @Published public var selectedTemplate: ProjectTemplate
     @Published public var autosaveEnabled: Bool
     @Published public private(set) var promptToSaveOnExit: Bool
+    @Published public private(set) var appearance: PhotonStackAppearance
+    @Published public private(set) var canvasBackground: PhotonStackCanvasBackground
     @Published public private(set) var analysisWorkerCount: Int
     @Published public private(set) var stackWorkerCount: Int
     @Published public private(set) var computeBackend: DeepSkyComputeBackend
@@ -431,6 +466,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     @Published public private(set) var currentProjectDirectory: URL?
     @Published public private(set) var previewURL: URL?
     @Published public private(set) var previewOperationID: EditOperation.ID?
+    @Published private var currentResultBookmark: WorkspaceResultBookmark?
     @Published public private(set) var editGraphNeedsReplay = false
     @Published public private(set) var canvasMode: WorkspaceCanvasMode = .sourcePreview
     @Published public private(set) var histogram: HistogramSnapshot?
@@ -504,6 +540,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     private var batchGeneration = 0
     private var autosaveGeneration = 0
     private var settingsPersistenceGeneration = 0
+    private var appearanceRevision = 0
+    private var canvasBackgroundRevision = 0
     private var projectChangeGeneration = 0
     @Published public private(set) var foregroundTaskRequested = false
     private var previewHistory: [PreviewHistoryState] = []
@@ -562,6 +600,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         selectedTemplate: ProjectTemplate = .deepSky,
         autosaveEnabled: Bool = true,
         promptToSaveOnExit: Bool = false,
+        appearance: PhotonStackAppearance = .darkroom,
+        canvasBackground: PhotonStackCanvasBackground = .nearBlack,
         analysisWorkerCount: Int = 0,
         stackWorkerCount: Int = 0,
         gpuAccelerationEnabled: Bool? = nil,
@@ -585,6 +625,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         self.selectedTemplate = selectedTemplate
         self.autosaveEnabled = autosaveEnabled
         self.promptToSaveOnExit = promptToSaveOnExit
+        self.appearance = appearance
+        self.canvasBackground = canvasBackground
         self.analysisWorkerCount = AppSettings.normalizedAnalysisWorkerCount(analysisWorkerCount)
         self.stackWorkerCount = AppSettings.normalizedStackWorkerCount(stackWorkerCount)
         self.computeBackend = computeBackend ?? DeepSkyComputeBackend(gpuAcceleration: gpuAccelerationEnabled)
@@ -643,7 +685,19 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         guard let selectedAssetID else {
             return project.assets.first
         }
-        return project.assets.first { $0.id == selectedAssetID }
+        return asset(withID: selectedAssetID)
+    }
+
+    func asset(withID id: UUID) -> PhotonStackAsset? {
+        if assetOffsets == nil {
+            var offsets = [UUID: Int](minimumCapacity: project.assets.count)
+            for (index, asset) in project.assets.enumerated() where offsets[asset.id] == nil {
+                offsets[asset.id] = index
+            }
+            assetOffsets = offsets
+        }
+        guard let index = assetOffsets?[id] else { return nil }
+        return project.assets[index]
     }
 
     public var currentInputURL: URL? {
@@ -879,8 +933,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     public var canExportCurrentImage: Bool {
-        !hasPendingPhotoEdit && exportCanvasInputsAvailable &&
-            isProcessing == false &&
+        isProcessing == false &&
+            !hasPendingPhotoEdit && exportCanvasInputsAvailable &&
             editGraphNeedsReplay == false &&
             hasAmbiguousEditGraphProvenance == false &&
             exportBlockingMissingAsset == nil &&
@@ -1131,11 +1185,29 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         at url: URL,
         traversal: inout ExportDependencyTraversal
     ) {
-        let identityPath = Self.workspaceFileIdentityPath(for: url)
-        if let asset = project.assets.first(where: {
-            Self.workspaceFileIdentityPath(for: $0.originalURL) == identityPath
-        }) {
-            traversal.assetIDs.insert(asset.id)
+        // A stack records one source path per exposure. Looking up each path
+        // by resolving every asset again made toolbar availability quadratic.
+        // Scope this index to one traversal so the next check still observes
+        // missing files, relinks and changed symlink targets.
+        if traversal.assetIdentityIndex == nil {
+            var index: [String: PhotonStackAsset.ID] = [:]
+            for asset in project.assets {
+                let path = asset.originalURL.standardizedFileURL.path
+                let identity = Self.workspaceFileIdentityPath(for: asset.originalURL)
+                traversal.pathIdentities[path] = identity
+                if index[identity] == nil { index[identity] = asset.id }
+            }
+            traversal.assetIdentityIndex = index
+        }
+        let path = url.standardizedFileURL.path
+        let identityPath: String
+        if let cached = traversal.pathIdentities[path] { identityPath = cached }
+        else {
+            identityPath = Self.workspaceFileIdentityPath(for: url)
+            traversal.pathIdentities[path] = identityPath
+        }
+        if let assetID = traversal.assetIdentityIndex?[identityPath] {
+            traversal.assetIDs.insert(assetID)
         }
     }
 
@@ -1285,7 +1357,10 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     public var batchRegistrationAssets: [PhotonStackAsset] {
-        Self.batchRegistrationAssets(in: project)
+        if let cachedBatchAssets { return cachedBatchAssets }
+        let assets = Self.batchRegistrationAssets(in: project)
+        cachedBatchAssets = assets
+        return assets
     }
 
     public var hasVisiblePreviewLayers: Bool {
@@ -1308,6 +1383,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             computeBackend: computeBackend,
             performance: lastPerformance,
             promptToSaveOnExit: promptToSaveOnExit,
+            appearance: appearance,
+            canvasBackground: canvasBackground,
             isWorkspaceActive: true,
             canRunBatchRegistration: isProcessing == false && canRegisterBatch(reference: reference),
             canPreviewLayerStack: isProcessing == false && canPreviewVisibleLayerStack
@@ -1616,16 +1693,18 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     public var mosaicAssets: [PhotonStackAsset] {
+        if let cachedMosaicAssets { return cachedMosaicAssets }
+        let mosaic = usesMosaicWorkflow
         let panelIDs = Set(project.mosaicPanelOrder)
         let panels = project.assets.filter {
-            $0.role == .mosaic || (usesMosaicWorkflow && $0.role == .light && panelIDs.contains($0.id))
+            $0.role == .mosaic || (mosaic && $0.role == .light && panelIDs.contains($0.id))
         }
         var orderIndex: [PhotonStackAsset.ID: Int] = [:]
         for (offset, assetID) in project.mosaicPanelOrder.enumerated()
             where orderIndex[assetID] == nil {
             orderIndex[assetID] = offset
         }
-        return panels.enumerated().sorted { left, right in
+        let ordered = panels.enumerated().sorted { left, right in
             let leftOrder = orderIndex[left.element.id] ?? Int.max
             let rightOrder = orderIndex[right.element.id] ?? Int.max
             if leftOrder == rightOrder {
@@ -1634,6 +1713,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             return leftOrder < rightOrder
         }
         .map(\.element)
+        cachedMosaicAssets = ordered
+        return ordered
     }
 
     public var mosaicPlan: MosaicPlanSummary {
@@ -1798,10 +1879,6 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         }
         guard hasAmbiguousEditGraphProvenance == false else {
             errorMessage = localized(.editGraphAmbiguousProvenance)
-            return
-        }
-        if let missingAsset = exportBlockingMissingAsset {
-            errorMessage = "\(localized(.missingAssetExportError)): \(missingAsset.displayName)"
             return
         }
         launch { await self.exportCurrentImage(to: output) }
@@ -2053,6 +2130,10 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             let baseline = hasLoadedUserSettings
                 ? currentUserSettingsSnapshot()
                 : initialUserSettingsSnapshot ?? currentUserSettingsSnapshot()
+            // A choice that returns to the initial value is still an explicit
+            // change. Preserve it while the first settings load is in flight.
+            let appearanceRevisionAtLoad = hasLoadedUserSettings ? appearanceRevision : 0
+            let canvasBackgroundRevisionAtLoad = hasLoadedUserSettings ? canvasBackgroundRevision : 0
             let settings = try await settingsRepository.load()
             let current = currentUserSettingsSnapshot()
 
@@ -2072,6 +2153,9 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             promptToSaveOnExit = current.promptToSaveOnExit == baseline.promptToSaveOnExit
                 ? settings.promptToSaveOnExit
                 : current.promptToSaveOnExit
+            appearance = appearanceRevision == appearanceRevisionAtLoad ? settings.appearance : current.appearance
+            canvasBackground = canvasBackgroundRevision == canvasBackgroundRevisionAtLoad
+                ? settings.canvasBackground : current.canvasBackground
             selectedTemplate = current.selectedTemplate == baseline.selectedTemplate
                 ? settings.selectedTemplate
                 : current.selectedTemplate
@@ -2115,6 +2199,20 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         }
     }
 
+    public func setAppearance(_ appearance: PhotonStackAppearance) {
+        guard self.appearance != appearance else { return }
+        appearanceRevision += 1
+        self.appearance = appearance
+        persistUserSettings()
+    }
+
+    public func setCanvasBackground(_ background: PhotonStackCanvasBackground) {
+        guard canvasBackground != background else { return }
+        canvasBackgroundRevision += 1
+        canvasBackground = background
+        persistUserSettings()
+    }
+
     public func setPromptToSaveOnExit(_ enabled: Bool) {
         guard promptToSaveOnExit != enabled else { return }
         promptToSaveOnExit = enabled
@@ -2136,6 +2234,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             recentProjects: recentProjects,
             autosaveEnabled: autosaveEnabled,
             promptToSaveOnExit: promptToSaveOnExit,
+            appearance: appearance,
+            canvasBackground: canvasBackground,
             selectedTemplate: selectedTemplate,
             language: language,
             analysisWorkerCount: analysisWorkerCount,
@@ -2791,15 +2891,19 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         WorkspaceStorageScanner.isManagedDirectoryName(name)
     }
 
-    private func previewCacheProtectedPaths() -> Set<String> {
+    private func previewCacheProtectedPaths(resolvingAliases: Bool = true) -> Set<String> {
         var paths: Set<String> = []
+        var visited: Set<String> = []
 
         func add(_ url: URL?) {
             if let url {
                 let standardizedURL = url.standardizedFileURL
-                let identityURL = URL(fileURLWithPath: PhotonStackProject.assetIdentityPath(for: standardizedURL))
-                    .standardizedFileURL
-                for candidate in [standardizedURL, identityURL] {
+                guard visited.insert(standardizedURL.path).inserted else { return }
+                var candidates = [standardizedURL]
+                if resolvingAliases {
+                    candidates.append(URL(fileURLWithPath: PhotonStackProject.assetIdentityPath(for: standardizedURL)))
+                }
+                for candidate in candidates {
                     paths.insert(candidate.path)
                     if isManagedPreviewCacheOutput(candidate) {
                         paths.insert(previewCacheReceiptURL(for: candidate).standardizedFileURL.path)
@@ -2834,6 +2938,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         add(artifactMarkedPreviewURL)
         add(registrationReport?.outputURL)
         add(project.workspaceState?.previewURL)
+        add(currentResultBookmark?.previewURL)
+        add(project.workspaceState?.lastResult?.previewURL)
         add(project.editGraph)
         add(project.layers)
         // Imported products can live inside an app-managed cache directory.
@@ -2845,7 +2951,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         if let report = project.deepSkySettings?.lastReport {
             for path in [report.master, report.backgroundMaster, report.developed,
                          report.rejectionLow, report.rejectionHigh, report.sensorPatternReport ?? ""]
-                + report.noiseReferencePaths + report.drizzlePaths where !path.isEmpty {
+                + report.noiseReferencePaths + report.drizzlePaths + report.analysisCachePaths where !path.isEmpty {
                 add(URL(fileURLWithPath: path))
             }
             report.frames.forEach { add(URL(fileURLWithPath: $0.input)) }
@@ -3266,12 +3372,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     public func select(_ asset: PhotonStackAsset) {
-        guard canModifyProcessingConfiguration,
-              project.assets.contains(where: { $0.id == asset.id })
-        else {
-            return
-        }
-        selectSource(asset.originalURL, owner: asset)
+        guard canModifyProcessingConfiguration, let current = self.asset(withID: asset.id) else { return }
+        selectSource(current.originalURL, owner: current)
     }
 
     func previewMosaicFrame(_ url: URL, in panelID: PhotonStackAsset.ID) -> Bool {
@@ -3284,6 +3386,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     private func selectSource(_ url: URL, owner asset: PhotonStackAsset) {
+        rememberCurrentResult()
         cancelCurvePreview()
         cancelMetadataRefresh()
         cancelRawPreviewUpdate()
@@ -3759,6 +3862,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     private func restoreWorkspaceState(from loaded: PhotonStackProject) {
+        currentResultBookmark = loaded.workspaceState?.lastResult
         if let workspaceState = loaded.workspaceState {
             selectedAssetID = workspaceState.selectedAssetID.flatMap { selectedID in
                 loaded.assets.contains(where: { $0.id == selectedID }) ? selectedID : nil
@@ -3802,6 +3906,9 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             editGraphNeedsReplay = false
             canvasMode = loaded.layers.contains(where: { $0.kind != .mask }) ? .layerComposite : .sourcePreview
         }
+        // A missing saved preview may have fallen back to a source image while
+        // retaining its operation ID for replay. Never bookmark that fallback.
+        if loaded.workspaceState?.previewURL == previewURL { rememberCurrentResult() }
     }
 
     public func inspectSelectedAsset() async {
@@ -3823,6 +3930,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     private func clearProjectTransientState() {
+        currentResultBookmark = nil
         lastPerformance = nil
         // Interactive previews do not count as foreground processing. Invalidate
         // their tasks and base inputs before replacing either project or cache root.
@@ -4054,8 +4162,43 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         launch { await self.astroDevelopPreview(settings: settings) }
     }
 
-    @Published public private(set) var deepSkySchema: DeepSkySchema? { didSet { displayRecipe = nil } }
+    @Published public private(set) var deepSkySchema: DeepSkySchema? {
+        didSet { invalidateDeepSkyPresentation() }
+    }
     private var displayRecipe: String?
+    private var displayRecipePrepared = false
+    private var displaySettings: DeepSkySettings?
+    private var displayRecipeMatch: (current: String?, previous: String, value: DeepSkyRecipeMatch)?
+
+    private func invalidateDeepSkyPresentation() {
+        displayRecipe = nil
+        displayRecipePrepared = false
+        displaySettings = nil
+        displayRecipeMatch = nil
+    }
+
+    /// Only for rendering controls. Actions use `deepSkySettings` and generate
+    /// a fresh recipe so filesystem changes never authorize stale processing.
+    var displayedDeepSkySettings: DeepSkySettings {
+        if displaySettings == nil {
+            var settings = deepSkySettings
+            settings.lastReport = nil
+            displaySettings = settings
+        }
+        var settings = displaySettings ?? DeepSkySettings()
+        settings.lastReport = project.deepSkySettings?.lastReport
+        return settings
+    }
+
+    func deepSkyRecipeMatch(for report: DeepSkyReport) -> DeepSkyRecipeMatch {
+        let current = displayedDeepSkyRecipe()
+        if let cached = displayRecipeMatch, cached.current == current, cached.previous == report.recipe {
+            return cached.value
+        }
+        let value = DeepSkyRecipeMatch(current: current, previous: report.recipe)
+        displayRecipeMatch = (current, report.recipe, value)
+        return value
+    }
 
     public var deepSkyWorkingDirectory: URL {
         currentProjectDirectory?.appendingPathComponent("processing", isDirectory: true) ?? previewDirectory
@@ -4066,16 +4209,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     public var deepSkySettings: DeepSkySettings {
-        var settings = project.deepSkySettings ?? DeepSkySettings()
-        for (key, assets) in [("calibration.darks", darkAssets), ("calibration.biases", biasAssets), ("calibration.flats", flatAssets)] {
-            if settings.values[key] == nil, !assets.isEmpty {
-                settings.values[key] = assets.map { asset in
-                    "\"" + PhotonStackProject.assetIdentityPath(for: asset.originalURL)
-                        .replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
-                }.joined(separator: " ")
-            }
-        }
-        return settings
+        (project.deepSkySettings ?? DeepSkySettings()).includingCalibrationAssets(project.assets)
     }
 
     public func loadDeepSkySchema() async {
@@ -4191,8 +4325,11 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     func displayedDeepSkyRecipe() -> String? {
-        if let displayRecipe { return displayRecipe }
-        displayRecipe = try? deepSkyRecipeText()
+        if displayRecipePrepared { return displayRecipe }
+        if let schema = deepSkySchema {
+            displayRecipe = try? displayedDeepSkySettings.recipe(schema: schema, inputs: lightAssets.map(\.originalURL))
+        }
+        displayRecipePrepared = true
         return displayRecipe
     }
 
@@ -4256,6 +4393,73 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         }
     }
 
+    /// Presentation reads never probe the filesystem; navigation validates it.
+    public var currentResultURL: URL? {
+        guard let result = currentResultBookmark else { return nil }
+        if let owner = result.selectedAssetID, !project.assets.contains(where: { $0.id == owner }) { return nil }
+        if let layer = result.activeLayerID, !project.layers.contains(where: { $0.id == layer }) { return nil }
+        if let operationID = result.operationID {
+            guard project.editGraph.operations.contains(where: { $0.id == operationID && $0.isEnabled }) else { return nil }
+        } else {
+            guard result.canvasMode == .layerComposite, project.layers.contains(where: { $0.kind != .mask }) else { return nil }
+        }
+        return result.previewURL
+    }
+
+    public var isShowingCurrentResult: Bool {
+        guard let result = currentResultBookmark, currentResultURL != nil else { return false }
+        return previewURL == result.previewURL && canvasMode == result.canvasMode
+    }
+
+    public func showCurrentResult() {
+        guard canModifyProcessingConfiguration, let result = currentResultBookmark,
+              currentResultURL != nil,
+              !rejectUnavailableWorkspaceURL(result.previewURL, name: language == .simplifiedChinese ? "当前成片" : "Current result") else { return }
+        cancelRawPreviewUpdate()
+        cancelMetadataRefresh()
+        if let asset = project.assets.first(where: { $0.id == result.selectedAssetID }) {
+            selectedAssetID = asset.id
+            restorePersistedRawOptions(for: asset)
+        }
+        activeLayerID = result.activeLayerID.flatMap { id in project.layers.contains(where: { $0.id == id }) ? id : nil }
+        let needsReplay = result.needsReplay || result.graphFingerprint != currentResultGraphFingerprint()
+        setPreview(result.previewURL, operationID: result.operationID, canvasMode: result.canvasMode)
+        editGraphNeedsReplay = needsReplay
+        rememberCurrentResult()
+        errorMessage = nil
+        triggerAutosave()
+    }
+
+    private func currentResultGraphFingerprint() -> String {
+        struct State: Encodable { let graph: EditGraph; let layers: [ProcessingLayer]; let masks: [ProcessingArtifact] }
+        let maskIDs = Set(project.layers.compactMap(\.maskArtifactID))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        // Match project persistence, which intentionally omits subsecond dates.
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(State(graph: project.editGraph, layers: project.layers,
+            masks: project.artifacts.filter { maskIDs.contains($0.id) })) else { return "" }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func rememberCurrentResult() {
+        // While a new composite is rendering, the displayed pixels still
+        // belong to the previous layer state. Keep that completed bookmark.
+        guard layerPreviewTask == nil else { return }
+        guard let previewURL else { return }
+        guard !project.assets.contains(where: { $0.originalURL.standardizedFileURL == previewURL.standardizedFileURL }) else { return }
+        let operation = previewOperationID.flatMap { id in project.editGraph.operations.first { $0.id == id } }
+        let isEditedImage = operation.map {
+            $0.isEnabled && isFullResolutionExportOperation($0) && ![.rawDecode, .stack, .mosaic].contains($0.kind)
+        } == true
+        let isComposite = canvasMode == .layerComposite && project.layers.contains { $0.kind != .mask }
+        guard isEditedImage || isComposite else { return }
+        let next = WorkspaceResultBookmark(previewURL: previewURL, operationID: previewOperationID,
+            selectedAssetID: selectedAssetID, activeLayerID: activeLayerID, canvasMode: canvasMode,
+            graphFingerprint: currentResultGraphFingerprint(), needsReplay: editGraphNeedsReplay)
+        if currentResultBookmark != next { currentResultBookmark = next }
+    }
+
     public var latestDeepSkyResultURL: URL? {
         guard let operation = project.editGraph.operations.last(where: {
             $0.isEnabled && $0.parameters["mode"] == "deepSkyRecipe"
@@ -4266,6 +4470,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
 
     public func showLatestDeepSkyResult() {
         guard canModifyProcessingConfiguration, let url = latestDeepSkyResultURL else { return }
+        rememberCurrentResult()
         // Navigation supersedes a background RAW preview without interrupting
         // an actual processing job or letting the late preview replace the result.
         cancelRawPreviewUpdate()
@@ -4290,6 +4495,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     public func showSelectedOriginal() {
         guard canModifyProcessingConfiguration, let selectedAsset,
               !rejectMissingAsset(in: [selectedAsset]) else { return }
+        rememberCurrentResult()
         cancelRawPreviewUpdate()
         activeLayerID = nil
         setPreview(selectedAsset.originalURL, canvasMode: .sourcePreview)
@@ -4298,14 +4504,14 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     public var canRefinishDeepSkyMaster: Bool {
-        guard canModifyWorkspaceProducts, let previous = deepSkySettings.lastReport,
+        guard canModifyWorkspaceProducts, let previous = project.deepSkySettings?.lastReport,
               previous.success, !previous.analysisOnly, !previous.master.isEmpty,
               FileManager.default.fileExists(atPath: previous.master) else { return false }
-        return canReuseDeepSkyNoise(previous) && DeepSkyReview.sameStackRecipe(try? deepSkyRecipeText(), previous.recipe)
+        return canReuseDeepSkyNoise(previous) && deepSkyRecipeMatch(for: previous).stack
     }
 
     private func canReuseDeepSkyNoise(_ previous: DeepSkyReport) -> Bool {
-        deepSkySettings.values["denoise.noise-model"] != "independent-luminance" ||
+        project.deepSkySettings?.values["denoise.noise-model"] != "independent-luminance" ||
             (previous.noiseReferencePaths.count == 3 && previous.noiseReferencePaths.allSatisfy { FileManager.default.fileExists(atPath: $0) })
     }
 
@@ -4375,7 +4581,9 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                     analysisWorkers: self.analysisWorkerCount,
                     stackWorkers: self.stackWorkerCount,
                     computeBackend: self.computeBackend,
-                    buildIdentity: self.cacheBuildIdentity
+                    buildIdentity: self.cacheBuildIdentity,
+                    analysisCache: self.deepSkySettings.lastReport?.analysisCache
+                        .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
                 )
             } catch {
                 // Even selection safeguards return a reviewable report. Never
@@ -5508,8 +5716,6 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             errorMessage = language == .simplifiedChinese ? "请先应用或重置当前调整。" : "Apply or reset the pending edits before exporting."
             return
         }
-        do { try validateExportDestination(output) }
-        catch { errorMessage = processingErrorMessage(error); return }
         guard editGraphNeedsReplay == false else {
             errorMessage = localized(.editGraphNeedsReplay)
             return
@@ -5539,6 +5745,9 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             defer {
                 self.clearReplayTemporaryDirectories()
             }
+            self.updateProgress(0, message: self.language == .simplifiedChinese ? "检查导出位置…" : "Checking export destination…")
+            try await self.validateExportDestinationInBackground(output)
+            self.updateProgress(0, message: self.language == .simplifiedChinese ? "准备全分辨率图像…" : "Preparing full-resolution image…")
             let input: URL?
             if self.isShowingMosaicResult, !self.editGraphNeedsReplay,
                let operation = self.latestMosaicOperation,
@@ -5554,7 +5763,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             guard let input else {
                 throw LayerStackPreviewError.noVisibleLayers
             }
-            try self.validateExportDestination(output, additionalSource: input)
+            try await self.validateExportDestinationInBackground(output, additionalSource: input)
+            self.updateProgress(0, message: self.language == .simplifiedChinese ? "写出图像…" : "Writing image…")
             let result = try await self.processingService.convert(
                 input: input,
                 output: output,
@@ -5563,14 +5773,16 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             )
             try Task.checkCancellation()
             do {
-                try self.validateExportDestination(output, additionalSource: input)
-                try self.writeExportSidecar(
+                try await self.validateExportDestinationInBackground(output, additionalSource: input)
+                try await self.writeExportSidecar(
                     input: input,
                     output: output,
                     options: taskExportOptions,
                     requestedOptions: taskRequestedExportOptions,
                     rawOptions: taskRawOptions
                 )
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 self.errorMessage = "\(self.localized(.exportSidecarFailed)) \(self.processingErrorMessage(error))"
             }
@@ -5579,7 +5791,22 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     func validateExportDestination(_ output: URL, additionalSource: URL? = nil, includesSidecar: Bool = true) throws {
-        var paths = previewCacheProtectedPaths()
+        let sources = try exportDestinationSources(additionalSource: additionalSource)
+        let destinations = includesSidecar ? [output, exportSidecarURL(for: output)] : [output]
+        try WorkspaceExportProtection.validate(destinations, sources: sources, managedPreviewDirectory: previewDirectory)
+    }
+
+    private func validateExportDestinationInBackground(_ output: URL, additionalSource: URL? = nil) async throws {
+        // Snapshot value state on the main actor; resolve aliases/inodes off it.
+        // Recreate the snapshot at each write boundary to retain source guards.
+        let sources = try exportDestinationSources(additionalSource: additionalSource)
+        try await WorkspaceExportProtection.validateInBackground(
+            [output, exportSidecarURL(for: output)], sources: sources, managedPreviewDirectory: previewDirectory)
+    }
+
+    private func exportDestinationSources(additionalSource: URL?) throws -> [URL] {
+        var paths = previewCacheProtectedPaths(resolvingAliases: false)
+        var recipes: Set<String> = []
         if let currentProjectDirectory {
             paths.insert(currentProjectDirectory.appendingPathComponent(ProjectRepository.projectFileName).path)
         }
@@ -5593,7 +5820,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             }
         }
         func addRecipe(_ recipe: String?) throws {
-            guard let recipe, recipe.hasPrefix("PHOTONSTACK_DEEP_SKY_RECIPE ") else { return }
+            guard let recipe, recipe.hasPrefix("PHOTONSTACK_DEEP_SKY_RECIPE "),
+                  recipes.insert(recipe).inserted else { return }
             for path in try DeepSkyResultReuse.sourcePaths(inRecipe: recipe) { addSourcePath(path) }
         }
         if let settings = project.deepSkySettings {
@@ -5604,9 +5832,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             for operation in graph.operations { try addRecipe(operation.parameters["recipe"]) }
         }
         if let additionalSource { paths.insert(additionalSource.path) }
-        let sources = paths.map { URL(fileURLWithPath: $0) }
-        try WorkspaceExportProtection.validate(output, sources: sources)
-        if includesSidecar { try WorkspaceExportProtection.validate(exportSidecarURL(for: output), sources: sources) }
+        return paths.map { URL(fileURLWithPath: $0) }
     }
 
     public func exportProductManifest(to output: URL) async {
@@ -7149,6 +7375,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             return
         }
         let originalURL = selectedAsset.originalURL
+        rememberCurrentResult()
         appendPreviewHistoryState()
         previewURL = originalURL
         previewOperationID = nil
@@ -8752,6 +8979,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         if resetCurveReferenceHistogram {
             curveReferenceHistogram = nil
         }
+        rememberCurrentResult()
     }
 
     private func cancelHistogramRefresh() {
@@ -9035,6 +9263,9 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         }) == true {
             previewOperationID = operation.id
             editGraphNeedsReplay = false
+            // A newly generated base result supersedes edits of the previous
+            // stack. Source navigation itself never clears this bookmark.
+            if kind == .stack || kind == .mosaic { currentResultBookmark = nil }
         }
         if promoteToLayer {
             promoteOperationOutputToLayer(
@@ -9044,6 +9275,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 outputURL: outputURL
             )
         }
+        rememberCurrentResult()
         triggerAutosave()
     }
 
@@ -9703,7 +9935,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 if let reportPath = operation.parameters["report"], let outputPath = operation.parameters["output"],
                    let verified = try await processingService.reusableDeepSkyResult(
                     reportURL: URL(fileURLWithPath: reportPath), recipe: recipe,
-                    output: URL(fileURLWithPath: outputPath), buildIdentity: cacheBuildIdentity, computeBackend: computeBackend) {
+                    output: URL(fileURLWithPath: outputPath), buildIdentity: cacheBuildIdentity, computeBackend: computeBackend,
+                    validationMode: mode == .fullResolutionExport ? .recordedExport : .currentEngine) {
                     return verified
                 }
                 let directory = trackReplayTemporaryDirectory(previewDirectory.appendingPathComponent("replay-deep-sky-\(UUID().uuidString)"))
@@ -11475,6 +11708,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             recentProjects: recentProjects,
             autosaveEnabled: autosaveEnabled,
             promptToSaveOnExit: promptToSaveOnExit,
+            appearance: appearance,
+            canvasBackground: canvasBackground,
             selectedTemplate: selectedTemplate,
             language: language,
             analysisWorkerCount: analysisWorkerCount,
@@ -11523,7 +11758,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         options: ExportOptions,
         requestedOptions: ExportOptions,
         rawOptions: RawProcessingOptions
-    ) throws {
+    ) async throws {
         let operationDictionaries = project.editGraph.operations.map { operation -> [String: Any] in
             [
                 "id": operation.id.uuidString,
@@ -11559,7 +11794,15 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             "operations": operationDictionaries,
         ]
         let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
-        try data.write(to: exportSidecarURL(for: output), options: .atomic)
+        let sidecar = exportSidecarURL(for: output)
+        let writer = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            try data.write(to: sidecar, options: .atomic)
+        }
+        try await withTaskCancellationHandler {
+            try await writer.value
+            try Task.checkCancellation()
+        } onCancel: { writer.cancel() }
     }
 
     private func exportSidecarURL(for output: URL) -> URL {
@@ -13078,13 +13321,15 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 in: project.editGraph.operations
             )
         }
+        rememberCurrentResult()
         project.workspaceState = ProjectWorkspaceState(
             selectedAssetID: selectedAssetID,
             activeLayerID: activeLayerID,
             previewURL: previewURL,
             previewOperationID: previewOperationID,
             editGraphNeedsReplay: editGraphNeedsReplay,
-            canvasMode: canvasMode
+            canvasMode: canvasMode,
+            lastResult: currentResultBookmark
         )
     }
 
@@ -13948,7 +14193,10 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     private func assets(with role: CalibrationFrameRole) -> [PhotonStackAsset] {
-        project.assets.filter { $0.role == role }
+        if assetsByRole == nil {
+            assetsByRole = Dictionary(grouping: project.assets, by: \.role)
+        }
+        return assetsByRole?[role] ?? []
     }
 
     private static func batchRegistrationAssets(in project: PhotonStackProject) -> [PhotonStackAsset] {
@@ -15181,7 +15429,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             guard activeProgressJobID == jobID else {
                 throw CancellationError()
             }
-            if let outputURL {
+            if let outputURL, kind != .export {
                 recordValidatedCacheOutput(outputURL)
             }
             updateProgress(1, message: language.processingJobTitle(title))
@@ -15198,14 +15446,16 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 cacheHit: cacheHit
             )
         } catch is CancellationError {
-            invalidateCacheReceipt(for: outputURL)
+            // Export destinations are not preview-cache products. In
+            // particular, a rejected source destination must retain its receipt.
+            if kind != .export { invalidateCacheReceipt(for: outputURL) }
             let message = localized(.cancelledTask)
             if activeProgressJobID == jobID {
                 commandOutput = message
             }
             finishJob(id: jobID, status: .cancelled, message: message, outputURL: outputURL, durationMilliseconds: Date().timeIntervalSince(startedAt) * 1000.0)
         } catch {
-            invalidateCacheReceipt(for: outputURL)
+            if kind != .export { invalidateCacheReceipt(for: outputURL) }
             let message = error.localizedDescription
             if activeProgressJobID == jobID {
                 errorMessage = processingErrorMessage(error)
@@ -15605,6 +15855,8 @@ private struct ReplayRegisteredSequence {
 }
 
 private struct ExportDependencyTraversal {
+    var assetIdentityIndex: [String: PhotonStackAsset.ID]?
+    var pathIdentities: [String: String] = [:]
     var assetIDs: Set<PhotonStackAsset.ID> = []
     var layerIDs: Set<ProcessingLayer.ID> = []
     var artifactIDs: Set<ProcessingArtifact.ID> = []

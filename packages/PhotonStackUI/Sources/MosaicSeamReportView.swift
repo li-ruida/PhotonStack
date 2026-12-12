@@ -15,14 +15,8 @@ struct MosaicSeamReportView: View {
     private func number(_ value: Double) -> String { String(format: "%.5g", value) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(text("重叠区亮度检查", "Overlap brightness review")).font(.headline)
-                Spacer()
-                Button(text("导出报告…", "Export report…")) { exporting = true }
-                    .accessibilityIdentifier("mosaic.seams.export")
-                Button(text("关闭", "Close")) { dismiss() }.keyboardShortcut(.cancelAction)
-            }
+        ToolSheetShell(id: "mosaic-seams", title: text("重叠区亮度检查", "Overlap brightness review"),
+                       chinese: chinese, onClose: { dismiss() }, header: { EmptyView() }) {
             ScrollView {
             VStack(alignment: .leading, spacing: 14) {
             Text(text("曝光匹配前后 · \(report.encoding) 输入单位 · 测量画布 \(report.width) × \(report.height)\(report.preview ? " · 预览采样" : " · 成片采样")",
@@ -60,11 +54,11 @@ struct MosaicSeamReportView: View {
                     if !increased.isEmpty {
                         Text(text("\(increased) 通道 RMS 增加超过 1%，请同时检查分区差值和亮星。",
                                   "\(increased) RMS increased by more than 1%; inspect local differences and bright stars."))
-                            .font(.caption).foregroundStyle(.orange)
+                            .font(.caption).foregroundStyle(PhotonStackTheme.warning)
                     }
                     if before.samples < 16 {
                         Text(text("样本较少，不能据此判断整段接缝。", "Few samples; this does not establish the whole seam's quality."))
-                            .font(.caption).foregroundStyle(.orange)
+                            .font(.caption).foregroundStyle(PhotonStackTheme.warning)
                     }
                 } else {
                     Text(text("该区域没有完整覆盖的有效采样，无法判断亮度差。", "No fully covered samples in this region; brightness difference is unknown."))
@@ -76,7 +70,7 @@ struct MosaicSeamReportView: View {
                         Text(f.status == "review" ? text("检测到可疑变化，请放大复核接缝与细丝。", "Potential changes detected; inspect seams and fine structure.") :
                              f.status == "insufficient-samples" ? text("覆盖或背景候选不足，无法判断。", "Insufficient coverage or background candidates.") :
                              text("采样范围未发现明显越界，仍需目视复核。", "No large excess in sampled areas; visual review is still needed."))
-                            .foregroundStyle(f.status == "no-large-excess" ? Color.secondary : Color.orange)
+                            .foregroundStyle(f.status == "no-large-excess" ? Color.secondary : PhotonStackTheme.warning)
                         Text(text("有效点 \(f.samples) · 背景候选 \(f.backgroundCandidates) · 结构点 \(f.structuredSamples)", "Samples \(f.samples) · background candidates \(f.backgroundCandidates) · structure \(f.structuredSamples)"))
                         Text(text("背景梯度超差 RMS / P95：", "Background gradient excess RMS / P95: ") + number(f.backgroundGradientExcessRms[channel])+" / "+number(f.backgroundGradientExcessP95[channel]))
                         Text(text("细结构超差 P95 / 比例：", "Fine-structure excess P95 / fraction: ")+number(f.structureExcessP95[channel])+" / "+String(format:"%.1f%%",f.structureExcessFraction[channel]*100))
@@ -96,17 +90,25 @@ struct MosaicSeamReportView: View {
                 Text(text("没有相交的天区；没有重叠区亮度数据。", "No intersecting panels; no overlap brightness data."))
             }
             Text(text("自动检查用于定位可疑接缝，仍需放大检查边缘和星云细丝。", "Automatic checks locate suspect seams; inspect edges and nebular filaments at full size.")).font(.caption).foregroundStyle(.secondary)
-            DisclosureGroup(text("检查方法与范围", "Method and coverage")) {
+            DisclosureGroup(text("关于此方法", "About this method")) {
             Text(text("面板差值采用 3×3 中值；融合检查另测实际成片的亮度、梯度和细结构。每对最多 48×48 点，覆盖须 ≥99%。暗且平缓仅是背景候选，可能仍含星云；检查不覆盖所有边缘，不能证明细丝保真。",
                       "Panel differences use 3×3 medians. Final checks sample actual blended intensity, gradients and fine structure, up to 48×48 points with ≥99% coverage. Dark, smooth candidates may contain nebulosity. Checks do not cover every edge or prove preservation."))
                 .font(.caption).foregroundStyle(.secondary)
             }
-            if let exportError { ProcessingErrorNotice(message:exportError,chinese:chinese) }
             }.frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
             }
+        } footer: {
+            VStack(alignment: .leading, spacing: 8) {
+                if let exportError { StatusBanner(kind: .error, message: exportError, chinese: chinese) }
+                HStack {
+                    Spacer()
+                    Button(text("导出报告…", "Export report…")) { exporting = true }
+                        .toolPrimaryAction().accessibilityIdentifier("mosaic.seams.export")
+                        .help(text("导出完整审计报告（Return）", "Export the complete audit report (Return)"))
+                }
+            }
         }
-        .padding(20).frame(width: 760, height: 680)
         .fileExporter(isPresented: $exporting, document: SeamJSONDocument(report: report), contentType: .json,
                       defaultFilename: "mosaic-overlap-report") { result in
             if case let .failure(error) = result { exportError = error.localizedDescription }
@@ -132,7 +134,7 @@ struct MosaicSeamReportView: View {
                             }
                             Text(value.map(number) ?? "—").font(.caption2.monospacedDigit())
                         }.frame(height: 40)
-                            .overlay(RoundedRectangle(cornerRadius: 3).stroke(selectedCell == index ? Color.accentColor : .clear, lineWidth: 2))
+                            .overlay(RoundedRectangle(cornerRadius: 3).stroke(selectedCell == index ? PhotonStackTheme.accent : .clear, lineWidth: 2))
                     }.buttonStyle(.plain).accessibilityIdentifier("mosaic.seams.\(after ? "after" : "before").\(index)")
                 }
             }

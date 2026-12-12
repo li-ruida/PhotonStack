@@ -1642,7 +1642,7 @@ int reviewPreviewImage(const std::vector<std::string>& args) {
     });
     image.colorEncoding = photonstack::ColorEncoding::SRGB;
     const auto transferred = std::chrono::steady_clock::now();
-    const auto result = photonstack::Stretch().applyAuto(image, {.targetBackground = 0.18F});
+    const auto result = photonstack::Stretch().applyAuto(std::move(image), {.targetBackground = 0.18F});
     if (!result.ok) { printError(result.errorCode, result.message); return 1; }
     const auto stretched = std::chrono::steady_clock::now();
     photonstack::ImageWriteOptions writeOptions;
@@ -1651,8 +1651,8 @@ int reviewPreviewImage(const std::vector<std::string>& args) {
     if (!written.ok) { printError(written.errorCode, written.message); return 1; }
     const auto writtenAt = std::chrono::steady_clock::now();
     const auto milliseconds = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
-    std::cout << "{\"type\":\"complete\",\"command\":\"review-preview\",\"width\":" << image.width
-              << ",\"height\":" << image.height << ",\"output\":\"" << jsonEscape(outputPath->string()) << "\",\"timingsMilliseconds\":{\"decode\":" << milliseconds(started, decoded)
+    std::cout << "{\"type\":\"complete\",\"command\":\"review-preview\",\"width\":" << result.image.width
+              << ",\"height\":" << result.image.height << ",\"output\":\"" << jsonEscape(outputPath->string()) << "\",\"timingsMilliseconds\":{\"decode\":" << milliseconds(started, decoded)
               << ",\"displayTransfer\":" << milliseconds(decoded, transferred)
               << ",\"stretch\":" << milliseconds(transferred, stretched)
               << ",\"write\":" << milliseconds(stretched, writtenAt) << "}}\n";

@@ -3,11 +3,20 @@ import Darwin
 import Foundation
 import PhotonStackAppCore
 
-/// A completed full-resolution result is reusable only with the same engine/app
-/// build, canonical recipe, source contents, report, and developed image bytes.
+/// Verify a completed full-resolution result against its recipe, sources,
+/// report and developed image. Processing reuse also requires the current
+/// engine/app/backend; exporting a recorded result preserves its original pixels.
 /// Older runs without this receipt deliberately rebuild on export.
 public enum DeepSkyResultReuse {
     public static let receiptFileName = "app-result-reuse.json"
+
+    public enum ValidationMode: Sendable {
+        /// Reprocessing may reuse only the current implementation and backend.
+        case currentEngine
+        /// Export the recorded, verified image even after an app/engine update.
+        /// Recipe, source identity/content, report and output checks remain strict.
+        case recordedExport
+    }
 
     struct Source: Codable, Equatable, Sendable {
         /// Keep the recipe's logical location: a symlink or one of its parent
@@ -32,6 +41,148 @@ public enum DeepSkyResultReuse {
                 }
             }
             return stackLines(recipe) == stackLines(previousRecipe)
+        }
+    }
+
+    /// Ephemeral evidence held only across this invocation of the trusted CLI.
+    /// It is never decoded from a saved report or receipt.
+    struct PendingRun: Sendable {
+        let buildIdentity: String
+        let engineSHA256: String
+        let engine: SourceGeneration
+        let inputs: [String]
+        let sources: [SourceGeneration]
+    }
+
+    struct SourceGeneration: Sendable {
+        let path: String
+        let resolvedPath: String
+        // C++ fs::canonical retains /private/var, while Foundation standardizes
+        // that spelling to /var. Keep the engine's POSIX identity separately
+        // from the existing Foundation path used by receipts and digest caches.
+        let canonicalPath: String
+        let version: FileVersion
+    }
+
+    static func prepareRun(recipe: String, paths: [String], inputs: [String],
+                           buildIdentity: String, engine: URL) throws -> PendingRun {
+        let logicalPaths = Set(paths.map { URL(fileURLWithPath: $0).standardizedFileURL.path }).sorted()
+        let logicalInputs = inputs.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+        guard !logicalPaths.isEmpty, logicalPaths.count <= 8_000,
+              !logicalInputs.isEmpty, logicalInputs.count <= 2_000,
+              Set(logicalInputs).count == logicalInputs.count,
+              Set(logicalInputs).isSubset(of: Set(logicalPaths)),
+              try inputPaths(inRecipe: recipe).map({ URL(fileURLWithPath: $0).standardizedFileURL.path }) == logicalInputs,
+              Set(try sourcePaths(inRecipe: recipe).map { URL(fileURLWithPath: $0).standardizedFileURL.path }) == Set(logicalPaths)
+        else { throw DeepSkyRecipeError.invalidReport }
+        let sourceGenerations = try logicalPaths.map(captureGeneration)
+        let byPath = Dictionary(uniqueKeysWithValues: sourceGenerations.map { ($0.path, $0.resolvedPath) })
+        guard Set(logicalInputs.compactMap { byPath[$0] }).count == logicalInputs.count else {
+            throw DeepSkyRecipeError.invalidReport
+        }
+        let engineGeneration = try captureGeneration(engine.standardizedFileURL.path)
+        let engineSHA256 = try digest(URL(fileURLWithPath: engineGeneration.resolvedPath))
+        try verifyGeneration(engineGeneration)
+        return PendingRun(buildIdentity: buildIdentity, engineSHA256: engineSHA256, engine: engineGeneration,
+                          inputs: logicalInputs, sources: sourceGenerations)
+    }
+
+    /// Reuse only hashes returned by this completed run, after proving that all
+    /// logical paths and file generations are unchanged since before it started.
+    /// Older engines and modes without hashes retain independent content reads.
+    static func completeRun(_ pending: PendingRun, report: DeepSkyReport,
+                            fallbackDigest: (@Sendable (URL) throws -> String)? = nil) async throws -> Prepared {
+        try report.validate()
+        let recipeSources = try sourcePaths(inRecipe: report.recipe)
+            .map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+        let recipeInputs = try inputPaths(inRecipe: report.recipe)
+            .map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+        guard report.success, !report.analysisOnly,
+              Set(recipeSources) == Set(pending.sources.map(\.path)),
+              recipeInputs == pending.inputs, report.frames.count == pending.inputs.count else {
+            throw DeepSkyRecipeError.invalidReport
+        }
+        try verifyGeneration(pending.engine)
+        for source in pending.sources { try verifyGeneration(source) }
+        let byPath = Dictionary(uniqueKeysWithValues: pending.sources.map { ($0.path, $0) })
+        var hashes: [String: String] = [:]
+        for frame in report.frames {
+            guard pending.inputs.indices.contains(frame.index),
+                  let source = byPath[pending.inputs[frame.index]],
+                  frame.input == source.canonicalPath,
+                  frame.bytes == UInt64(source.version.size),
+                  source.version.modifiedTicks == frame.modifiedTicks else { throw DeepSkyRecipeError.invalidReport }
+            if let hash = frame.sha256, !hash.isEmpty {
+                guard validSHA256(hash), hashes.updateValue(hash, forKey: source.resolvedPath) == nil else {
+                    throw DeepSkyRecipeError.invalidReport
+                }
+            }
+        }
+        let engineHashes = hashes
+        let workers = min(4, pending.sources.count)
+        let fingerprints = try await withThrowingTaskGroup(of: [(Int, Source)].self) { group in
+            for worker in 0..<workers {
+                group.addTask {
+                    var batch: [(Int, Source)] = []
+                    for i in stride(from: worker, to: pending.sources.count, by: workers) {
+                        try Task.checkCancellation()
+                        let source = pending.sources[i]
+                        let hash: String
+                        if let recorded = engineHashes[source.resolvedPath] { hash = recorded }
+                        else {
+                            let url = URL(fileURLWithPath: source.resolvedPath)
+                            hash = try fallbackDigest?(url) ?? digest(url)
+                        }
+                        guard validSHA256(hash) else { throw DeepSkyRecipeError.invalidReport }
+                        try verifyGeneration(source)
+                        batch.append((i, Source(path: source.path, resolvedPath: source.resolvedPath, sha256: hash)))
+                    }
+                    return batch
+                }
+            }
+            var all: [(Int, Source)] = []
+            for try await batch in group { all += batch }
+            return all.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+        // Recheck after every fallback read, before seeding the process-local
+        // cache that publish/export use. Cache hits still verify the generation.
+        for source in pending.sources { try verifyGeneration(source) }
+        try verifyGeneration(pending.engine)
+        for (source, fingerprint) in zip(pending.sources, fingerprints) {
+            digestCache.insert(fingerprint.sha256, source.resolvedPath, source.version)
+        }
+        return Prepared(buildIdentity: pending.buildIdentity, engineSHA256: pending.engineSHA256,
+                        recipe: report.recipe, sources: fingerprints)
+    }
+
+    private static func validSHA256(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    private static func captureGeneration(_ path: String) throws -> SourceGeneration {
+        try Task.checkCancellation()
+        let logical = URL(fileURLWithPath: path)
+        let resolved = logical.resolvingSymlinksInPath().standardizedFileURL.path
+        guard let canonical = realpath(resolved, nil) else { throw DeepSkyRecipeError.inputsChanged }
+        defer { free(canonical) }
+        let canonicalPath = String(cString: canonical)
+        let fd = open(canonicalPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw DeepSkyRecipeError.inputsChanged }
+        defer { close(fd) }
+        var opened = stat(), named = stat()
+        guard fstat(fd, &opened) == 0, (opened.st_mode & S_IFMT) == S_IFREG, opened.st_size >= 0,
+              lstat(canonicalPath, &named) == 0, FileVersion(opened) == FileVersion(named),
+              logical.resolvingSymlinksInPath().standardizedFileURL.path == resolved else {
+            throw DeepSkyRecipeError.inputsChanged
+        }
+        return SourceGeneration(path: path, resolvedPath: resolved, canonicalPath: canonicalPath, version: FileVersion(opened))
+    }
+
+    private static func verifyGeneration(_ source: SourceGeneration) throws {
+        let current = try captureGeneration(source.path)
+        guard current.resolvedPath == source.resolvedPath, current.canonicalPath == source.canonicalPath,
+              current.version == source.version else {
+            throw DeepSkyRecipeError.inputsChanged
         }
     }
 
@@ -94,15 +245,20 @@ public enum DeepSkyResultReuse {
         try JSONEncoder().encode(receipt).write(to: reportURL.deletingLastPathComponent().appendingPathComponent(receiptFileName), options: .atomic)
     }
 
-    public static func validatedOutput(reportURL: URL, recipe: String, output: URL, buildIdentity: String, engine: URL, computeBackend: DeepSkyComputeBackend? = nil) async throws -> URL? {
+    public static func validatedOutput(reportURL: URL, recipe: String, output: URL, buildIdentity: String, engine: URL,
+                                       computeBackend: DeepSkyComputeBackend? = nil,
+                                       validationMode: ValidationMode = .currentEngine) async throws -> URL? {
         do {
             let receiptURL = reportURL.deletingLastPathComponent().appendingPathComponent(receiptFileName)
             let receiptData = try boundedReceipt(receiptURL)
             let receipt = try JSONDecoder().decode(Receipt.self, from: receiptData)
-            guard computeBackend == nil || computeBackend == (receipt.computeBackend ?? .automatic),
-                  receipt.version == 2, receipt.buildIdentity == buildIdentity, receipt.recipe == recipe,
-                  try digest(engine.resolvingSymlinksInPath()) == receipt.engineSHA256,
-                  receipt.outputPath == output.standardizedFileURL.path,
+            guard receipt.version == 2, receipt.recipe == recipe else { return nil }
+            if validationMode == .currentEngine {
+                guard computeBackend == nil || computeBackend == (receipt.computeBackend ?? .automatic),
+                      receipt.buildIdentity == buildIdentity,
+                      try digest(engine.resolvingSymlinksInPath()) == receipt.engineSHA256 else { return nil }
+            }
+            guard receipt.outputPath == output.standardizedFileURL.path,
                   !receipt.sources.isEmpty, receipt.sources.count <= 8_000,
                   Set(receipt.sources.map(\.path)).count == receipt.sources.count,
                   try digest(reportURL) == receipt.reportSHA256,
@@ -155,6 +311,15 @@ public enum DeepSkyResultReuse {
     /// Canonical recipes quote each input and quote the calibration path list a
     /// second time. Reuse this parser for protecting export destinations as well.
     public static func sourcePaths(inRecipe recipe: String, requiringCanonicalLines: Bool = false) throws -> [String] {
+        try parseSourcePaths(inRecipe: recipe, requiringCanonicalLines: requiringCanonicalLines, includingCalibration: true)
+    }
+
+    static func inputPaths(inRecipe recipe: String) throws -> [String] {
+        try parseSourcePaths(inRecipe: recipe, requiringCanonicalLines: false, includingCalibration: false)
+    }
+
+    private static func parseSourcePaths(inRecipe recipe: String, requiringCanonicalLines: Bool,
+                                         includingCalibration: Bool) throws -> [String] {
         guard recipe.hasPrefix("PHOTONSTACK_DEEP_SKY_RECIPE 1\n") else { throw DeepSkyRecipeError.invalidText }
         var result: [String] = []
         for line in recipe.split(separator: "\n").dropFirst() {
@@ -171,7 +336,7 @@ public enum DeepSkyResultReuse {
             if key == "input" {
                 guard !outer[0].isEmpty else { throw DeepSkyRecipeError.invalidText }
                 result.append(outer[0])
-            } else { result += try quotedPaths(outer[0]) }
+            } else if includingCalibration { result += try quotedPaths(outer[0]) }
         }
         return result
     }
@@ -214,9 +379,15 @@ public enum DeepSkyResultReuse {
         return groups.sorted { $0.0 < $1.0 }.map(\.1)
     }
 
-    private struct FileVersion: Equatable {
+    struct FileVersion: Equatable, Sendable {
         let device: dev_t, inode: ino_t, size: off_t
         let modifiedSeconds: Int, modifiedNanos: Int, changedSeconds: Int, changedNanos: Int
+
+        var modifiedTicks: Int64? {
+            let (seconds, overflow) = Int64(modifiedSeconds).multipliedReportingOverflow(by: 1_000_000_000)
+            let (ticks, nanosOverflow) = seconds.addingReportingOverflow(Int64(modifiedNanos))
+            return overflow || nanosOverflow ? nil : ticks
+        }
 
         init(_ value: stat) {
             device = value.st_dev
@@ -229,8 +400,8 @@ public enum DeepSkyResultReuse {
         }
     }
 
-    // Only reuse digests computed in this process for the same regular file
-    // generation. Persisted receipts always start with an independent read.
+    // Reuse digests computed here or by this invocation of the trusted CLI only
+    // for the held regular-file generation. Saved receipts cannot seed this cache.
     private final class DigestCache: @unchecked Sendable {
         let lock = NSLock()
         private var entries: [String: (FileVersion, String)] = [:]

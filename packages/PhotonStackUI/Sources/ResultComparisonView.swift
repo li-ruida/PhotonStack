@@ -102,12 +102,8 @@ struct ResultComparisonView: View {
     @State private var commonRegion: CGRect?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(chinese ? "成片对比" : "Compare results").font(.title2)
-                Spacer()
-                Button(chinese ? "关闭" : "Close") { dismiss() }.keyboardShortcut(.cancelAction)
-            }
+        ToolSheetShell(id: "result-comparison", title: chinese ? "成片对比" : "Compare results",
+                       size: .standard, chinese: chinese, onClose: { dismiss() }) {
             HStack {
                 chooseButton(reference: true)
                 chooseButton(reference: false)
@@ -132,6 +128,7 @@ struct ResultComparisonView: View {
                 Spacer()
                 if let pair { Text("\(pair.current.width) × \(pair.current.height) px").foregroundStyle(.secondary) }
             }.disabled(pair == nil || loading)
+                .help(loading ? (chinese ? "正在读取图像" : "Loading images") : pair == nil ? (chinese ? "请选择两张构图和尺寸相同的成片" : "Choose two results with matching framing and dimensions") : (chinese ? "切换成片（Space）" : "Toggle results (Space)"))
             HStack {
                 Text((chinese ? "参考：" : "Reference: ") + (referenceURL?.lastPathComponent ?? "—"))
                     .help(referenceURL?.path ?? "")
@@ -145,6 +142,7 @@ struct ResultComparisonView: View {
                     .font(.caption).foregroundStyle(.secondary)
                     .accessibilityIdentifier("result-comparison.common-region")
             }
+        } content: {
             ZStack {
                 if let pair, let currentURL, let referenceURL {
                     NativeImagePreview(url: showReference ? referenceURL : currentURL,
@@ -156,12 +154,16 @@ struct ResultComparisonView: View {
                 } else {
                     ContentUnavailableView(chinese ? "选择两张成片" : "Choose two results",
                                            systemImage: "rectangle.on.rectangle",
-                                           description: Text(error ?? (chinese ? "使用相同构图、相同尺寸的 TIFF、PNG、JPEG 或 HEIF 成片。" : "Choose TIFF, PNG, JPEG or HEIF images with identical framing and dimensions.")))
+                                           description: Text(chinese ? "使用相同构图、相同尺寸的 TIFF、PNG、JPEG 或 HEIF 成片。" : "Choose TIFF, PNG, JPEG or HEIF images with identical framing and dimensions."))
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } footer: {
+            if let error { StatusBanner(kind: .error, message: error, chinese: chinese) }
+            DisclosureGroup(chinese ? "关于此方法" : "About this method") {
             Text(chinese ? "切换时保持位置与缩放。比较环状边缘、暗纹和背景颗粒；此窗口不会改变项目或导出结果。" : "Position and zoom stay fixed while switching. Inspect edges, dust lanes and grain. This view does not change the project or exported result.")
                 .font(.caption).foregroundStyle(.secondary)
-        }.padding(16).frame(width: 1060, height: 720)
+            }
+        }
             .task(id: loadRevision) { await loadPair() }
     }
 

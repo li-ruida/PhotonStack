@@ -1,7 +1,9 @@
 #if os(macOS)
 import AppKit
 import CoreImage
+import Darwin
 import ImageIO
+import PhotonStackAppCore
 import SwiftUI
 
 enum NativePreviewZoom {
@@ -49,9 +51,40 @@ final class NativePreviewScrollView: NSScrollView {
     }
 }
 
+enum NativePreviewResolution: Hashable {
+    case native
+    case viewport(Int)
+    case subsampled(divisor: Int)
+
+    static func forZoom(_ magnification: Double) -> Self {
+        guard magnification.isFinite, magnification > 0, magnification <= 0.5 else { return .native }
+        // Round up to a resolution tier. Pinching within a tier reuses the
+        // pixels, and the bitmap has at least one sample per screen pixel.
+        let exponent = min(30, Int(floor(-log2(magnification))))
+        return .subsampled(divisor: 1 << exponent)
+    }
+
+    func pixelLimit(sourceDimension: Int) -> Int {
+        switch self {
+        case .native: return sourceDimension
+        case .viewport(let limit): return min(sourceDimension, limit)
+        case .subsampled(let divisor): return Int(ceil(Double(sourceDimension) / Double(divisor)))
+        }
+    }
+}
+
+struct NativePreviewFrame {
+    let pixels: CGImage
+    let sourceSize: CGSize
+}
+
 enum NativePreviewImageDecoder {
     private static let displayContext = CIContext(options: [.cacheIntermediates: false])
-    static func decodeCGImage(contentsOf url: URL, maximumPixelSize: Int? = nil) -> CGImage? {
+    static func decodeCGImage(contentsOf url: URL) -> CGImage? {
+        decode(contentsOf: url, resolution: .native)?.pixels
+    }
+
+    static func decode(contentsOf url: URL, resolution: NativePreviewResolution) -> NativePreviewFrame? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
             return nil
         }
@@ -59,7 +92,15 @@ enum NativePreviewImageDecoder {
         let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         let width = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
         let height = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
-        let maximumDimension = min(max(width, height), maximumPixelSize ?? Int.max)
+        let maximumDimension = resolution.pixelLimit(sourceDimension: max(width, height))
+        let rotated = (5...8).contains((properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1)
+        func frame(_ image: CGImage) -> NativePreviewFrame? {
+            guard let pixels = displayImage(from: image) else { return nil }
+            let size = width > 0 && height > 0
+                ? CGSize(width: rotated ? height : width, height: rotated ? width : height)
+                : CGSize(width: pixels.width, height: pixels.height)
+            return NativePreviewFrame(pixels: pixels, sourceSize: size)
+        }
         if maximumDimension > 0 {
             let thumbnailOptions = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -69,7 +110,7 @@ enum NativePreviewImageDecoder {
                 kCGImageSourceShouldCacheImmediately: true,
             ] as CFDictionary
             if let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions) {
-                return displayImage(from: image)
+                return frame(image)
             }
         }
 
@@ -79,17 +120,7 @@ enum NativePreviewImageDecoder {
         ] as CFDictionary) else {
             return nil
         }
-        return displayImage(from: image)
-    }
-
-    static func sourceSize(at url: URL) -> CGSize? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? NSNumber,
-              let height = properties[kCGImagePropertyPixelHeight] as? NSNumber else { return nil }
-        let rotated = (5...8).contains((properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1)
-        return rotated ? CGSize(width: height.intValue, height: width.intValue)
-                       : CGSize(width: width.intValue, height: height.intValue)
+        return frame(image)
     }
 
     private static func displayImage(from image: CGImage) -> CGImage? {
@@ -109,18 +140,42 @@ enum NativePreviewImageDecoder {
     }
 }
 
+/// One stat follows symlinks and detects replacements even when an editor
+/// preserves both the file length and its modification date.
+struct PreviewFileVersion: Hashable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+    let size: off_t
+    let modifiedSeconds: Int
+    let modifiedNanos: Int
+    let changedSeconds: Int
+    let changedNanos: Int
+
+    init?(_ path: String) {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return nil }
+        device = info.st_dev
+        inode = info.st_ino
+        size = info.st_size
+        modifiedSeconds = info.st_mtimespec.tv_sec
+        modifiedNanos = info.st_mtimespec.tv_nsec
+        changedSeconds = info.st_ctimespec.tv_sec
+        changedNanos = info.st_ctimespec.tv_nsec
+    }
+}
+
 // A serial actor keeps ImageIO/CI work off the main actor and bounds both
-// concurrent decoding and retained pixels. The cache dies with its preview.
+// concurrent decoding and retained pixels. The workspace shares one loader
+// across its native view lifetimes; independent tools retain their own loader.
 actor NativePreviewImageLoader {
     private struct Entry {
-        let image: CGImage
-        let modified: Date
-        let size: Int
-        var cost: Int { image.bytesPerRow * image.height }
+        let frame: NativePreviewFrame
+        let version: PreviewFileVersion
+        var cost: Int { frame.pixels.bytesPerRow * frame.pixels.height }
     }
     private struct Key: Hashable {
         let url: URL
-        let maximumPixelSize: Int?
+        let resolution: NativePreviewResolution
     }
     private var entries: [Key: Entry] = [:]
     private var order: [Key] = []
@@ -129,21 +184,24 @@ actor NativePreviewImageLoader {
     private let byteLimit = Int(min(512 * 1024 * 1024,
                                    max(256 * 1024 * 1024, ProcessInfo.processInfo.physicalMemory / 64)))
 
-    func sourceSize(_ url: URL) -> CGSize? { NativePreviewImageDecoder.sourceSize(at: url) }
+    func load(_ url: URL) throws -> CGImage? {
+        try loadFrame(url, resolution: .native)?.pixels
+    }
 
-    func load(_ url: URL, maximumPixelSize: Int? = nil) throws -> CGImage? {
+    func loadFrame(_ url: URL, resolution: NativePreviewResolution) throws -> NativePreviewFrame? {
         try Task.checkCancellation()
-        let key = Key(url: url, maximumPixelSize: maximumPixelSize)
-        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-        let modified = attributes[.modificationDate] as? Date ?? .distantPast
-        let size = attributes[.size] as? Int ?? 0
-        if let entry = entries[key], entry.modified == modified, entry.size == size {
-            order.removeAll { $0 == key }; order.append(key)
-            return entry.image
+        let key = Key(url: url, resolution: resolution)
+        guard let version = PreviewFileVersion(url.path) else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        guard let image = NativePreviewImageDecoder.decodeCGImage(contentsOf: url, maximumPixelSize: maximumPixelSize) else { return nil }
+        if let entry = entries[key], entry.version == version {
+            order.removeAll { $0 == key }; order.append(key)
+            return entry.frame
+        }
+        guard let frame = NativePreviewImageDecoder.decode(contentsOf: url, resolution: resolution) else { return nil }
         try Task.checkCancellation()
-        let entry = Entry(image: image, modified: modified, size: size)
+        guard version == PreviewFileVersion(url.path) else { return nil }
+        let entry = Entry(frame: frame, version: version)
         entries.removeValue(forKey: key); order.removeAll { $0 == key }
         if entry.cost <= byteLimit {
             entries[key] = entry; order.append(key)
@@ -151,7 +209,7 @@ actor NativePreviewImageLoader {
                 entries.removeValue(forKey: order.removeFirst())
             }
         }
-        return image
+        return frame
     }
 }
 
@@ -159,6 +217,57 @@ actor NativePreviewImageLoader {
 // default interpolation otherwise blends even an integer 2x enlargement.
 // Keep the normal smooth downsampling when fitting a larger image to a window.
 final class NativePreviewImageView: NSImageView {
+    weak var canvasInteraction: CanvasInteractionController?
+    var displayedPixels: CGImage?
+    var doubleClick: (() -> Void)?
+    private var pointerTracking: NSTrackingArea?
+    private var lastSampleTime: TimeInterval = 0
+    private var dragOrigin: (point: NSPoint, scroll: NSPoint)?
+
+    override var acceptsFirstResponder: Bool { canvasInteraction != nil }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let pointerTracking { removeTrackingArea(pointerTracking) }
+        guard canvasInteraction != nil else { pointerTracking = nil; return }
+        let tracking = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+        addTrackingArea(tracking)
+        pointerTracking = tracking
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        guard event.timestamp - lastSampleTime > 1.0 / 30.0,
+              let controller = canvasInteraction, let pixels = displayedPixels,
+              bounds.width > 0, bounds.height > 0 else { return }
+        lastSampleTime = event.timestamp
+        let point = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(point) else { controller.pixel = nil; return }
+        let normalizedX = (point.x - bounds.minX) / bounds.width
+        let normalizedY = isFlipped ? (point.y - bounds.minY) / bounds.height : 1 - (point.y - bounds.minY) / bounds.height
+        let x = min(pixels.width - 1, max(0, Int(normalizedX * Double(pixels.width))))
+        let y = min(pixels.height - 1, max(0, Int(normalizedY * Double(pixels.height))))
+        guard let sample = pixels.cropping(to: CGRect(x: x, y: y, width: 1, height: 1)),
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return }
+        var rgba = [UInt8](repeating: 0, count: 4)
+        let sampled = rgba.withUnsafeMutableBytes { bytes -> Bool in
+            guard let context = CGContext(data: bytes.baseAddress, width: 1, height: 1, bitsPerComponent: 8,
+                                          bytesPerRow: 4, space: colorSpace,
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            context.draw(sample, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return true
+        }
+        guard sampled else { return }
+        controller.pixel = CanvasPixelReading(x: min(Int(bounds.width) - 1, Int(normalizedX * bounds.width)),
+                                             y: min(Int(bounds.height) - 1, Int(normalizedY * bounds.height)),
+                                             red: Int(rgba[0]), green: Int(rgba[1]), blue: Int(rgba[2]))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        canvasInteraction?.pixel = nil
+    }
+
     var samplePoint: ((CGPoint) -> Void)? {
         didSet {
             if (samplePoint == nil) != (oldValue == nil) { window?.invalidateCursorRects(for: self) }
@@ -171,11 +280,34 @@ final class NativePreviewImageView: NSImageView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard let samplePoint, image != nil else { super.mouseDown(with: event); return }
+        if canvasInteraction != nil { window?.makeFirstResponder(self) }
+        guard let samplePoint, image != nil else {
+            if canvasInteraction != nil, event.clickCount == 2 { doubleClick?(); return }
+            if canvasInteraction != nil, let scroll = enclosingScrollView {
+                dragOrigin = (event.locationInWindow, scroll.contentView.bounds.origin)
+                return
+            }
+            super.mouseDown(with: event)
+            return
+        }
         let point = convert(event.locationInWindow, from: nil)
         guard bounds.width > 0, bounds.height > 0, bounds.contains(point) else { return }
         let y = (point.y - bounds.minY) / bounds.height
         samplePoint(CGPoint(x: (point.x - bounds.minX) / bounds.width, y: isFlipped ? y : 1 - y))
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let dragOrigin, let scroll = enclosingScrollView else { super.mouseDragged(with: event); return }
+        let scale = max(scroll.magnification, 0.0001)
+        let delta = NSPoint(x: (event.locationInWindow.x - dragOrigin.point.x) / scale,
+                            y: (event.locationInWindow.y - dragOrigin.point.y) / scale)
+        scroll.contentView.scroll(to: NSPoint(x: dragOrigin.scroll.x - delta.x, y: dragOrigin.scroll.y - delta.y))
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if dragOrigin != nil { dragOrigin = nil; return }
+        super.mouseUp(with: event)
     }
 
     var alignmentStars: [CGPoint] = [] {
@@ -199,8 +331,14 @@ final class NativePreviewImageView: NSImageView {
             if let previousInterpolation { context?.imageInterpolation = previousInterpolation }
         }
         super.draw(dirtyRect)
-        guard image != nil, !alignmentStars.isEmpty else { return }
-        let zoom = max(0.1, enclosingScrollView?.magnification ?? 1)
+        guard image != nil else { return }
+        let magnification = enclosingScrollView?.magnification ?? 1
+        let zoom = magnification.isFinite && magnification > 0 ? magnification : 1
+        let matte = NSBezierPath(rect: bounds.insetBy(dx: 0.5 / zoom, dy: 0.5 / zoom))
+        matte.lineWidth = 1 / zoom
+        PhotonStackTheme.nsCanvasMatte.setStroke()
+        matte.stroke()
+        guard !alignmentStars.isEmpty else { return }
         let radius = 4.5 / zoom
         let path = NSBezierPath()
         for star in alignmentStars {
@@ -208,16 +346,20 @@ final class NativePreviewImageView: NSImageView {
             let ring = CGRect(x: center.x - radius, y: center.y - radius, width: 2 * radius, height: 2 * radius)
             if dirtyRect.intersects(ring) { path.appendOval(in: ring) }
         }
-        path.lineWidth = 2 / zoom
-        NSColor.black.withAlphaComponent(0.8).setStroke()
+        path.lineWidth = 3 / zoom
+        NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.5).setStroke()
         path.stroke()
         path.lineWidth = 1 / zoom
-        NSColor.systemMint.setStroke()
+        PhotonStackTheme.nsOverlayStar.setStroke()
         path.stroke()
     }
 }
 
 struct NativeImagePreview: NSViewRepresentable {
+    @Environment(\.canvasBackground) private var canvasBackground
+    @Environment(\.canvasInteraction) private var canvasInteraction
+    @Environment(\.canvasProvenance) private var canvasProvenance
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let url: URL
     @Binding var magnification: Double
     @Binding var fitToWindow: Bool
@@ -237,7 +379,7 @@ struct NativeImagePreview: NSViewRepresentable {
         let scrollView = NativePreviewScrollView()
         scrollView.contentView = CenteringClipView()
         scrollView.drawsBackground = true
-        scrollView.backgroundColor = .black
+        scrollView.backgroundColor = PhotonStackTheme.canvasNSColor(for: canvasBackground)
         scrollView.hasHorizontalScroller = true
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
@@ -253,16 +395,38 @@ struct NativeImagePreview: NSViewRepresentable {
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        scrollView.backgroundColor = PhotonStackTheme.canvasNSColor(for: canvasBackground)
         (context.coordinator.imageView as? NativePreviewImageView)?.samplePoint = samplePoint
         (context.coordinator.imageView as? NativePreviewImageView)?.alignmentStars = alignmentStars
         context.coordinator.centerFirstImage = centerFirstImage
+        context.coordinator.canvasInteraction = canvasInteraction
+        context.coordinator.provenance = canvasProvenance
+        context.coordinator.animateReplacement = canvasInteraction != nil && !reduceMotion
+        if let imageView = context.coordinator.imageView as? NativePreviewImageView {
+            if imageView.canvasInteraction !== canvasInteraction {
+                imageView.canvasInteraction = canvasInteraction
+                imageView.updateTrackingAreas()
+            }
+            imageView.doubleClick = { canvasInteraction?.actions?.toggleZoom() }
+        }
+        if let canvasInteraction {
+            canvasInteraction.nativeOwner = ObjectIdentifier(context.coordinator)
+            canvasInteraction.beginNativePeek = { [weak coordinator = context.coordinator] in
+                coordinator?.beginPeek(magnification: magnification, fit: fitToWindow) { zoom, fit in
+                    self.magnification = zoom; self.fitToWindow = fit
+                }
+            }
+            canvasInteraction.endNativePeek = { [weak coordinator = context.coordinator] in
+                coordinator?.endPeek { zoom, fit in self.magnification = zoom; self.fitToWindow = fit }
+            }
+        }
         if let nativeScrollView = scrollView as? NativePreviewScrollView {
             nativeScrollView.viewportLaidOut = { [weak coordinator = context.coordinator] in
                 coordinator?.centerInitialImageIfNeeded()
                 if self.fitToWindow, self.decodedImage == nil, let coordinator, let scrollView = coordinator.scrollView {
-                    let limit = Coordinator.previewPixelLimit(in: scrollView)
-                    if coordinator.maximumPixelSize != limit {
-                        coordinator.updateImage(self.url, maximumPixelSize: limit)
+                    let resolution = NativePreviewResolution.viewport(Coordinator.previewPixelLimit(in: scrollView))
+                    if coordinator.resolution != resolution {
+                        coordinator.updateImage(self.url, resolution: resolution)
                     }
                 }
             }
@@ -276,6 +440,7 @@ struct NativeImagePreview: NSViewRepresentable {
             nativeScrollView.userMagnificationChanged = { [weak scrollView, weak coordinator = context.coordinator] value in
                 guard let scrollView else { return }
                 coordinator?.cancelDeferredFitZoom()
+                coordinator?.imageView?.needsDisplay = true
                 self.fitToWindow = false
                 self.magnification = NativePreviewZoom.pixelMagnification(
                     scrollMagnification: value,
@@ -287,11 +452,13 @@ struct NativeImagePreview: NSViewRepresentable {
             coordinator?.applyZoom(magnification: self.magnification, fitToWindow: self.fitToWindow,
                                    updateMagnification: { self.magnification = $0 })
         }
-        let maximumPixelSize = decodedImage == nil && fitToWindow ? Coordinator.previewPixelLimit(in: scrollView) : nil
+        let resolution: NativePreviewResolution = if decodedImage != nil { .native }
+            else if fitToWindow { .viewport(Coordinator.previewPixelLimit(in: scrollView)) }
+            else { .forZoom(magnification) }
         if context.coordinator.url != url || context.coordinator.decodedImage !== decodedImage ||
-            context.coordinator.maximumPixelSize != maximumPixelSize {
+            context.coordinator.resolution != resolution {
             context.coordinator.updateImage(url, decodedImage: decodedImage, decodedSize: decodedSize,
-                                            maximumPixelSize: maximumPixelSize)
+                                            resolution: resolution)
         }
 
         context.coordinator.applyZoom(
@@ -312,12 +479,14 @@ struct NativeImagePreview: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
+        coordinator.canvasInteraction?.detachNative(owner: ObjectIdentifier(coordinator))
         coordinator.cancelImageLoad()
+        coordinator.cancelDeferredFitZoom()
         coordinator.imageLoaded = nil
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(imageLoader: canvasInteraction?.imageLoader ?? NativePreviewImageLoader())
     }
 
     @MainActor final class Coordinator {
@@ -325,17 +494,49 @@ struct NativeImagePreview: NSViewRepresentable {
         weak var scrollView: NSScrollView?
         var url: URL?
         var decodedImage: CGImage?
-        var maximumPixelSize: Int?
+        var resolution: NativePreviewResolution = .native
+        private var displayedURL: URL?
         var naturalImageSize: CGSize = .zero
         var centerFirstImage = false
+        weak var canvasInteraction: CanvasInteractionController?
+        var provenance: CanvasHUDInfo?
+        var animateReplacement = false
+        private var savedPeek: (zoom: Double, fit: Bool, scrollZoom: CGFloat, origin: NSPoint)?
         private var needsInitialCenter = false
         private var deferredFitZoomScheduled = false
         private var fitZoomGeneration = 0
 
-        private let imageLoader = NativePreviewImageLoader()
+        private let imageLoader: NativePreviewImageLoader
         private var imageTask: Task<Void, Never>?
         private var imageGeneration = 0
         var imageLoaded: (() -> Void)?
+
+        init(imageLoader: NativePreviewImageLoader = NativePreviewImageLoader()) {
+            self.imageLoader = imageLoader
+        }
+
+        func beginPeek(magnification: Double, fit: Bool, update: (Double, Bool) -> Void) {
+            guard savedPeek == nil, let scrollView, let imageView, imageView.image != nil else { return }
+            cancelDeferredFitZoom()
+            savedPeek = (magnification, fit, scrollView.magnification, scrollView.contentView.bounds.origin)
+            let pointer = imageView.convert(scrollView.window?.mouseLocationOutsideOfEventStream ?? .zero, from: nil)
+            let anchor = imageView.visibleRect.contains(pointer) ? pointer : scrollView.contentView.bounds.center
+            update(1, false)
+            scrollView.setMagnification(CGFloat(NativePreviewZoom.scrollMagnification(pixelMagnification: 1,
+                                                                                     backingScale: Self.backingScale(for: scrollView))), centeredAt: anchor)
+            (imageView as? NativePreviewImageView)?.usesNearestNeighbor = true
+        }
+
+        func endPeek(update: (Double, Bool) -> Void) {
+            guard let savedPeek else { return }
+            self.savedPeek = nil
+            update(savedPeek.zoom, savedPeek.fit)
+            guard let scrollView else { return }
+            scrollView.magnification = savedPeek.scrollZoom
+            scrollView.contentView.scroll(to: savedPeek.origin)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            (imageView as? NativePreviewImageView)?.usesNearestNeighbor = savedPeek.zoom >= 1
+        }
 
         func cancelImageLoad() {
             imageGeneration &+= 1
@@ -350,44 +551,78 @@ struct NativeImagePreview: NSViewRepresentable {
         }
 
         func updateImage(_ newURL: URL, decodedImage: CGImage? = nil, decodedSize: CGSize? = nil,
-                         maximumPixelSize: Int? = nil) {
+                         resolution: NativePreviewResolution = .native) {
             cancelImageLoad()
             let sourceChanged = url != newURL
             url = newURL
-            self.maximumPixelSize = maximumPixelSize
+            self.resolution = resolution
             self.decodedImage = decodedImage
+            let provenance = self.provenance
             if let image = decodedImage {
-                setImage(NSImage(cgImage: image, size: decodedSize ?? CGSize(width: image.width, height: image.height)))
+                let size = decodedSize ?? CGSize(width: image.width, height: image.height)
+                setImage(NativePreviewFrame(pixels: image, sourceSize: size), from: newURL, provenance: provenance)
                 imageLoaded?()
                 return
             }
-            // Never display the old image under the new frame's label.
-            if sourceChanged { imageView?.image = nil }
+            // Main-canvas processing keeps the previous image until replacement
+            // pixels arrive. Other previews retain their original clear-on-load.
+            if sourceChanged && canvasInteraction == nil { imageView?.image = nil }
+            let interaction = canvasInteraction
+            let owner = ObjectIdentifier(self)
+            Task { @MainActor [weak interaction] in
+                guard interaction?.nativeOwner == owner else { return }
+                interaction?.loading = true
+                interaction?.loadFailure = nil
+            }
             let generation = imageGeneration
             let loader = imageLoader
             imageTask = Task { [weak self] in
-                guard let image = try? await loader.load(newURL, maximumPixelSize: maximumPixelSize) else { return }
-                let sourceSize = await loader.sourceSize(newURL) ?? CGSize(width: image.width, height: image.height)
+                guard let frame = try? await loader.loadFrame(newURL, resolution: resolution) else {
+                    guard !Task.isCancelled, let self, generation == self.imageGeneration else { return }
+                    self.canvasInteraction?.loading = false
+                    self.canvasInteraction?.loadFailure = newURL.lastPathComponent
+                    return
+                }
                 guard !Task.isCancelled, let self, generation == self.imageGeneration else { return }
-                self.setImage(NSImage(cgImage: image, size: sourceSize))
+                self.setImage(frame, from: newURL, provenance: provenance)
                 self.imageLoaded?()
             }
         }
 
         @MainActor
-        func setImage(_ image: NSImage) {
+        private func setImage(_ frame: NativePreviewFrame, from source: URL, provenance: CanvasHUDInfo?) {
             let previousVisibleRect = scrollView?.contentView.bounds
             let previousSize = naturalImageSize
-            let nextSize = image.size
+            let nextSize = frame.sourceSize
             if centerFirstImage && previousSize == .zero { needsInitialCenter = true }
             let sizeChanged = abs(previousSize.width - nextSize.width) > 0.5 || abs(previousSize.height - nextSize.height) > 0.5
 
+            if animateReplacement, displayedURL != source, imageView?.image != nil {
+                let transition = CATransition()
+                transition.type = .fade
+                transition.duration = 0.15
+                imageView?.layer?.add(transition, forKey: kCATransition)
+            } else {
+                imageView?.layer?.removeAnimation(forKey: kCATransition)
+            }
+            displayedURL = source
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0
                 context.allowsImplicitAnimation = false
-                imageView?.image = image
+                imageView?.image = NSImage(cgImage: frame.pixels, size: nextSize)
             }
             naturalImageSize = nextSize
+            (imageView as? NativePreviewImageView)?.displayedPixels = frame.pixels
+            let interaction = canvasInteraction
+            let owner = ObjectIdentifier(self)
+            Task { @MainActor [weak interaction] in
+                guard let interaction, interaction.nativeOwner == owner else { return }
+                if interaction.imageSize != nextSize { interaction.imageSize = nextSize }
+                if interaction.displayedInfo != provenance { interaction.displayedInfo = provenance }
+                interaction.pixel = nil
+                if interaction.loading { interaction.loading = false }
+                if interaction.loadFailure != nil { interaction.loadFailure = nil }
+            }
 
             if sizeChanged || imageView?.frame.size == .zero {
                 let width = max(naturalImageSize.width, 1)
@@ -413,12 +648,14 @@ struct NativeImagePreview: NSViewRepresentable {
             // The document uses one point per source pixel. NSScrollView zoom
             // operates in points, while the toolbar reports physical screen pixels.
             let scale = Self.backingScale(for: scrollView)
-            scrollView.minMagnification = CGFloat(NativePreviewZoom.scrollMagnification(pixelMagnification: 0.1, backingScale: scale))
+            let fitted = fittedMagnification(in: scrollView)
+            let minimum = min(0.1, NativePreviewZoom.pixelMagnification(scrollMagnification: fitted, backingScale: scale))
+            scrollView.minMagnification = CGFloat(NativePreviewZoom.scrollMagnification(pixelMagnification: minimum, backingScale: scale))
             scrollView.maxMagnification = CGFloat(NativePreviewZoom.scrollMagnification(pixelMagnification: 8, backingScale: scale))
             let target = fitToWindow
-                ? NativePreviewZoom.pixelMagnification(scrollMagnification: fittedMagnification(in: scrollView), backingScale: scale)
+                ? NativePreviewZoom.pixelMagnification(scrollMagnification: fitted, backingScale: scale)
                 : magnification
-            let clamped = min(max(target, 0.1), 8)
+            let clamped = min(max(target, minimum), 8)
             (imageView as? NativePreviewImageView)?.usesNearestNeighbor = clamped >= 1
             let scrollTarget = NativePreviewZoom.scrollMagnification(pixelMagnification: clamped, backingScale: scale)
             if abs(Double(scrollView.magnification) - scrollTarget) > 0.0001 {
@@ -427,6 +664,7 @@ struct NativeImagePreview: NSViewRepresentable {
                     context.allowsImplicitAnimation = false
                     scrollView.setMagnification(CGFloat(scrollTarget), centeredAt: scrollView.contentView.bounds.center)
                 }
+                imageView?.needsDisplay = true
             }
 
             if abs(magnification - clamped) > 0.001 {

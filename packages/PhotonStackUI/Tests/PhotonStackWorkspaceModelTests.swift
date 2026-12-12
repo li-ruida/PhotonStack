@@ -4479,6 +4479,48 @@ import Testing
     #expect(model.canExportCurrentImage)
 }
 
+@Test @MainActor func exportDependencyIndexRechecksSymlinkTargetsAndMissingSources() throws {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("PhotonStackExportIdentity-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let first = directory.appendingPathComponent("first.png")
+    let second = directory.appendingPathComponent("second.png")
+    let alias = directory.appendingPathComponent("recorded-source.png")
+    let output = directory.appendingPathComponent("stack.png")
+    for url in [first, second, output] {
+        try writeSolidPNG(to: url, red: 0.2, green: 0.4, blue: 0.8, width: 16, height: 8)
+    }
+    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: first)
+    var project = PhotonStackProject(name: "Export dependency identity")
+    project.addAssets(from: [first, second])
+    let operation = EditOperation(kind: .stack, parameters: [
+        "input": alias.path, "inputPath.0": alias.path, "output": output.path,
+    ])
+    project.editGraph = EditGraph(operations: [operation])
+    project.appendLayer(ProcessingLayer(name: "Stack", kind: .adjustment, inputURL: output,
+        parameters: ["source": "operation", "operationID": operation.id.uuidString]))
+    let model = PhotonStackWorkspaceModel(project: project, autosaveEnabled: false,
+        processingService: RecordingProcessingService(requiresExistingInputFiles: true))
+    let initialAvailability = model.canExportCurrentImage
+    #expect(initialAvailability)
+    try FileManager.default.removeItem(at: first)
+    let firstMissingAvailability = model.canExportCurrentImage
+    #expect(!firstMissingAvailability)
+    // Without changing any model property, a new traversal must follow the
+    // retargeted recorded path rather than retain the old asset membership.
+    try FileManager.default.removeItem(at: alias)
+    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: second)
+    let retargetedAvailability = model.canExportCurrentImage
+    #expect(retargetedAvailability)
+    try FileManager.default.removeItem(at: second)
+    let secondMissingAvailability = model.canExportCurrentImage
+    #expect(!secondMissingAvailability)
+    try writeSolidPNG(to: second, red: 0.2, green: 0.4, blue: 0.8, width: 16, height: 8)
+    let restoredAvailability = model.canExportCurrentImage
+    #expect(restoredAvailability)
+}
+
 @Test @MainActor func nestedArtifactLayerBlocksExportWhenSourceAssetIsMissing() throws {
     let directory = FileManager.default.temporaryDirectory
         .appendingPathComponent("PhotonStackMissingArtifactSourceExport-\(UUID().uuidString)", isDirectory: true)

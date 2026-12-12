@@ -1,7 +1,7 @@
 import PhotonStackAppCore
 import SwiftUI
 
-private enum MosaicJourneyStep: Int, CaseIterable {
+enum MosaicJourneyStep: Int, CaseIterable {
     case importPanels, preview, build, finish, export
 
     func title(chinese: Bool) -> String {
@@ -17,7 +17,7 @@ private enum MosaicJourneyStep: Int, CaseIterable {
 
 /// Recheck file signatures when the selection, settings or actual products change,
 /// keeping file reads out of progress updates and ordinary SwiftUI body evaluations.
-private struct MosaicJourneyInputs: Equatable {
+struct MosaicJourneyInputs: Equatable {
     let projectID: UUID
     let panels: [PhotonStackAsset]
     let settings: [String: String]
@@ -26,17 +26,16 @@ private struct MosaicJourneyInputs: Equatable {
     let resultID: UUID?
 }
 
-struct MosaicJourneyBar: View {
-    @ObservedObject var model: PhotonStackWorkspaceModel
+/// Shared by the native toolbar's step strip and primary action. Cached products
+/// are refreshed by the toolbar only when MosaicJourneyInputs changes.
+@MainActor
+struct MosaicJourneyPresentation {
+    let model: PhotonStackWorkspaceModel
     let finishingRequested: Bool
-    let onImport: () -> Void
-    let onInspect: () -> Void
-    let onFinish: () -> Void
-    let onExport: () -> Void
-    @State private var products = (preview: false, result: false)
+    let products: (preview: Bool, result: Bool)
     private var chinese: Bool { model.language == .simplifiedChinese }
 
-    private var step: MosaicJourneyStep {
+    var step: MosaicJourneyStep {
         if model.hasActiveProcessing, let job = model.latestJob, job.kind == .mosaic {
             return job.title == "Mosaic Preview" ? .preview : .build
         }
@@ -48,52 +47,7 @@ struct MosaicJourneyBar: View {
         return products.preview ? .build : .preview
     }
 
-    var body: some View {
-        let panels = model.mosaicAssets
-        let inputs = MosaicJourneyInputs(projectID: model.project.id, panels: panels, settings: model.mosaicStitchParameters,
-            previewWidth: model.parameters.mosaicPreviewWidth, reportURL: model.mosaicQualityReportSourceURL,
-            resultID: model.latestMosaicOperation?.id)
-        let frames = panels.reduce(0) { $0 + ($1.mosaicFolder?.frames.count ?? 1) }
-        VStack(alignment: .leading, spacing: 10) {
-            JourneyStepStrip(current: step, chinese: chinese, identifier: "journey.mosaic-step",
-                title: { $0.title(chinese: chinese) }, completed: completed, unavailable: unavailable, onSelect: select)
-            if !model.project.assets.isEmpty {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(chinese ? "\(panels.count) 个天区 · \(frames) 帧" : "\(panels.count) panels · \(frames) frames")
-                            .font(.callout.weight(.semibold))
-                        if let detail {
-                            Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                    if model.hasActiveProcessing {
-                        ProgressView().controlSize(.small)
-                        Button(chinese ? "取消" : "Cancel") { model.cancelCurrentTask() }.disabled(!model.canCancel)
-                    } else {
-                        Button(primaryTitle) { select(step) }
-                            .buttonStyle(.borderedProminent)
-                            .accessibilityIdentifier(primaryIdentifier)
-                            .disabled(unavailable(step))
-                    }
-                }
-            }
-            if let error = model.errorMessage, !error.isEmpty {
-                Label(model.localizedMessage(error), systemImage: "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(.red).lineLimit(3).textSelection(.enabled)
-            }
-            if step == .export, let job = model.latestJob, job.title == "Export Image", job.status == .succeeded,
-               let output = job.outputURL {
-                Label(chinese ? "已导出 \(output.lastPathComponent)" : "Exported \(output.lastPathComponent)",
-                      systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.green)
-                    .lineLimit(1).help(output.path)
-            }
-        }
-        .padding(.horizontal, 16).padding(.vertical, 10).background(.bar)
-        .onChange(of: inputs, initial: true) { _, value in products = model.mosaicJourneyProducts(for: value.panels) }
-    }
-
-    private func completed(_ candidate: MosaicJourneyStep) -> Bool {
+    func completed(_ candidate: MosaicJourneyStep) -> Bool {
         switch candidate {
         case .importPanels: model.canRunMosaic
         case .preview: products.preview || products.result
@@ -103,7 +57,7 @@ struct MosaicJourneyBar: View {
         }
     }
 
-    private func unavailable(_ candidate: MosaicJourneyStep) -> Bool {
+    func unavailable(_ candidate: MosaicJourneyStep) -> Bool {
         if model.hasActiveProcessing { return true }
         switch candidate {
         case .importPanels: return false
@@ -113,7 +67,8 @@ struct MosaicJourneyBar: View {
         }
     }
 
-    private func select(_ candidate: MosaicJourneyStep) {
+    func select(_ candidate: MosaicJourneyStep, onImport: () -> Void, onInspect: () -> Void,
+                onFinish: () -> Void, onExport: () -> Void) {
         guard !unavailable(candidate) else { return }
         switch candidate {
         case .importPanels: onInspect(); onImport()
@@ -130,7 +85,7 @@ struct MosaicJourneyBar: View {
         }
     }
 
-    private var primaryTitle: String {
+    var primaryTitle: String {
         switch step {
         case .importPanels: chinese ? "导入天区…" : "Add panels…"
         case .preview: chinese ? "预览拼接" : "Preview mosaic"
@@ -142,7 +97,7 @@ struct MosaicJourneyBar: View {
         }
     }
 
-    private var primaryIdentifier: String {
+    var primaryIdentifier: String {
         switch step {
         case .importPanels: "journey.mosaic-import"
         case .preview: "journey.mosaic-preview"
@@ -150,6 +105,33 @@ struct MosaicJourneyBar: View {
         case .finish: "journey.mosaic-finish"
         case .export: "journey.mosaic-export"
         }
+    }
+
+    func help(_ candidate: MosaicJourneyStep) -> String {
+        if model.hasActiveProcessing { return chinese ? "任务进行中" : "A task is running." }
+        if unavailable(candidate) {
+            switch candidate {
+            case .preview, .build:
+                return model.missingMosaicPanelHint ?? (chinese ? "请先添加足够的可读取天区，并检查缺失素材。" : "Add enough available panels and relink missing inputs first.")
+            case .finish: return chinese ? "请先生成拼接成片。" : "Build the full mosaic first."
+            case .export: return chinese ? "请先生成拼接成片，并等待当前图像就绪。" : "Build the full mosaic and wait for the current image to be ready."
+            case .importPanels: break
+            }
+        }
+        switch candidate {
+        case .importPanels: return chinese ? "导入相互重叠的天区文件夹或母片。" : "Import overlapping panel folders or masters."
+        case .preview: return chinese ? "计算低分辨率拼接预览，检查重叠区星点对齐。" : "Compute a preview to inspect star alignment in the overlap."
+        case .build: return products.result ? (chinese ? "查看当前完整拼接成片。" : "Show the current full mosaic.") : (chinese ? "按当前天区和参数生成完整拼接。" : "Build the full mosaic with the current panels and settings.")
+        case .finish: return chinese ? "调整拼接成片；保留原片。" : "Edit the mosaic while keeping the originals."
+        case .export: return chinese ? "导出当前拼接成片…" : "Export the current mosaic…"
+        }
+    }
+
+    var primaryHelp: String {
+        let panels = model.mosaicAssets
+        let frames = panels.reduce(0) { $0 + ($1.mosaicFolder?.frames.count ?? 1) }
+        let counts = chinese ? "\(panels.count) 个天区 · \(frames) 帧" : "\(panels.count) panels · \(frames) frames"
+        return [help(step), counts, detail].compactMap { $0 }.joined(separator: "\n")
     }
 
     private var detail: String? {

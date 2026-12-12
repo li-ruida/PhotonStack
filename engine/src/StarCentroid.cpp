@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #include "MaskedImageSampling.hpp"
@@ -27,21 +28,12 @@ struct GaussianShape {
         : sx(std::exp(p[3])), sy(std::exp(p[4])), z(std::tanh(p[5])), rho(.9 * z), den(1 - rho * rho) {}
 };
 
-double evaluate(const Params& p, const GaussianShape& shape, double x, double y, Params* jacobian = nullptr) {
-    const auto& [sx, sy, z, rho, den] = shape;
-    const double u = (x - p[1]) / sx, v = (y - p[2]) / sy;
-    const double numerator = u * u + v * v - 2 * rho * u * v;
-    const double gaussian = std::exp(-.5 * numerator / den), signal = p[0] * gaussian;
-    if (jacobian) {
-        *jacobian = {gaussian, signal * (u - rho * v) / (sx * den),
-                     signal * (v - rho * u) / (sy * den),
-                     signal * (u * u - rho * u * v) / den,
-                     signal * (v * v - rho * u * v) / den,
-                     signal * (u * v * den - rho * numerator) / (den * den) * .9 * (1 - z * z),
-                     1, x, y};
-    }
-    return signal + p[6] + p[7] * x + p[8] * y;
-}
+// A trial already evaluates the Gaussian at all 225 points. Retain those
+// values until acceptance so forming J^T J needs no second set of exp calls.
+struct TrialSamples {
+    std::array<double, count> gaussian;
+    std::array<double, count> residual;
+};
 
 bool solve(NormalMatrix& matrix, Params& result) {
     for (int col = 0; col < parameters; ++col) {
@@ -65,22 +57,33 @@ bool solve(NormalMatrix& matrix, Params& result) {
     return true;
 }
 
-double error(const std::array<double, count>& data, const Params& p) {
+double error(const std::array<double, count>& data, const Params& p, TrialSamples& trial) {
     double sum = 0;
     const GaussianShape shape(p);
     for (int j = 0; j < count; ++j) {
-        const double delta = data[j] - evaluate(p, shape, j % side - radius, j / side - radius);
-        sum += delta * delta;
+        const double x = j % side - radius, y = j / side - radius;
+        const double u = (x - p[1]) / shape.sx, v = (y - p[2]) / shape.sy;
+        const double numerator = u * u + v * v - 2 * shape.rho * u * v;
+        trial.gaussian[j] = std::exp(-.5 * numerator / shape.den);
+        const double signal = p[0] * trial.gaussian[j];
+        trial.residual[j] = data[j] - (signal + p[6] + p[7] * x + p[8] * y);
+        sum += trial.residual[j] * trial.residual[j];
     }
     return sum;
 }
 
-NormalMatrix normalEquations(const std::array<double, count>& data, const Params& p) {
-    const GaussianShape shape(p);
+NormalMatrix normalEquations(const TrialSamples& trial, const Params& p) {
+    const auto [sx, sy, z, rho, den] = GaussianShape(p);
     NormalMatrix matrix{};
     for (int j = 0; j < count; ++j) {
-        Params gradient;
-        const double residual = data[j] - evaluate(p, shape, j % side - radius, j / side - radius, &gradient);
+        const double x = j % side - radius, y = j / side - radius;
+        const double u = (x - p[1]) / sx, v = (y - p[2]) / sy;
+        const double numerator = u * u + v * v - 2 * rho * u * v;
+        const double signal = p[0] * trial.gaussian[j], residual = trial.residual[j];
+        const Params gradient = {trial.gaussian[j], signal * (u - rho * v) / (sx * den),
+            signal * (v - rho * u) / (sy * den), signal * (u * u - rho * u * v) / den,
+            signal * (v * v - rho * u * v) / den,
+            signal * (u * v * den - rho * numerator) / (den * den) * .9 * (1 - z * z), 1, x, y};
         for (int row = 0; row < parameters; ++row) {
             matrix[row][parameters] += gradient[row] * residual;
             for (int col = row; col < parameters; ++col) {
@@ -104,6 +107,7 @@ StarCentroidFit fitStarCentroid(const ImageBuffer& image, float x, float y) {
     const int cx = static_cast<int>(std::round(x)), cy = static_cast<int>(std::round(y));
     std::array<double, count> data{};
     std::vector<double> background;
+    background.reserve(count);
     double peak = -std::numeric_limits<double>::infinity();
     for (int j = 0; j < count; ++j) {
         const int dx = j % side - radius, dy = j / side - radius;
@@ -116,7 +120,7 @@ StarCentroidFit fitStarCentroid(const ImageBuffer& image, float x, float y) {
         if (dx * dx + dy * dy > 30) background.push_back(data[j]);
         if (std::abs(dx) <= 2 && std::abs(dy) <= 2) peak = std::max(peak, data[j]);
     }
-    const double sky = median(background), amplitude = peak - sky;
+    const double sky = median(std::move(background)), amplitude = peak - sky;
     if (!(amplitude > 0) || !std::isfinite(amplitude)) return {};
     int plateau = 0;
     for (int dy = -2; dy <= 2; ++dy) for (int dx = -2; dx <= 2; ++dx)
@@ -125,8 +129,9 @@ StarCentroidFit fitStarCentroid(const ImageBuffer& image, float x, float y) {
     if (plateau >= 5) return {};
     for (auto& value : data) value = (value - sky) / amplitude;
     Params p{1, x - cx, y - cy, std::log(1.4), std::log(1.4), 0, 0, 0, 0};
-    double damping = .01, cost = error(data, p);
-    auto normal = normalEquations(data, p);
+    TrialSamples trial;
+    double damping = .01, cost = error(data, p, trial);
+    auto normal = normalEquations(trial, p);
     for (int iteration = 0; iteration < 40; ++iteration) {
         // Rejected trial steps change damping only. Keep the undamped normal
         // equations until the trial changes the model parameters.
@@ -140,11 +145,11 @@ StarCentroidFit fitStarCentroid(const ImageBuffer& image, float x, float y) {
         for (int j : {1, 2}) next[j] = std::clamp(next[j], -3., 3.);
         for (int j : {3, 4}) next[j] = std::clamp(next[j], std::log(.5), std::log(4.));
         next[5] = std::clamp(next[5], -2., 2.);
-        const double nextCost = error(data, next);
+        const double nextCost = error(data, next, trial);
         if (nextCost < cost) {
             p = next; cost = nextCost; damping = std::max(damping / 3, 1e-7);
             if (stepNorm < 1e-10) break;
-            normal = normalEquations(data, p);
+            normal = normalEquations(trial, p);
         } else {
             if (damping == 1e7) break; // The next trial would repeat exactly.
             damping = std::min(damping * 10, 1e7);

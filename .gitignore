@@ -32,3 +32,6 @@ Icon?
 
 # Local Codex workspace metadata
 .codex/
+
+# Python test and QA bytecode
+__pycache__/

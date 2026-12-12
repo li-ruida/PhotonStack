@@ -12,6 +12,8 @@ struct PhotonStackApplicationCommands: Commands {
     }
 
     var body: some Commands {
+        PhotonStackWorkspaceCommands(language: language)
+
         CommandGroup(replacing: .appInfo) {
             Button(text("关于 PhotonStack", "About PhotonStack")) {
                 NSApp.orderFrontStandardAboutPanel(nil)

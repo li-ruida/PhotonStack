@@ -67,28 +67,28 @@ struct StarLayersControl: View {
                     .onChange(of: session.display) { _, _ in
                         if let preview = session.preview { model.showDerivedImage(preview) }
                     }
-                ParameterSlider(title: zh ? "星云曝光" : "Nebula exposure", value: $session.settings.nebulaEV, range: -4...4)
+                ParameterSlider(title: zh ? "星云曝光" : "Nebula exposure", value: $session.settings.nebulaEV, range: -4...4, resetValue: StarLayerRecipe().nebulaEV, resetLabel: zh ? "重置" : "Reset")
                 if !session.linear {
-                    ParameterSlider(title: zh ? "星云拉伸" : "Nebula stretch", value: $session.settings.nebulaGamma, range: 0.25...4)
+                    ParameterSlider(title: zh ? "星云拉伸" : "Nebula stretch", value: $session.settings.nebulaGamma, range: 0.25...4, resetValue: StarLayerRecipe().nebulaGamma, resetLabel: zh ? "重置" : "Reset")
                 } else {
                     Text(zh ? "当前为线性图。可调整曝光和色彩，合成后再用 GHS 拉伸。" : "Linear mode applies exposure and linear color mixing. Use GHS after recombination for nonlinear stretching. Previews are developed; FITS retains linear values.")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
-                ParameterSlider(title: zh ? "星云饱和度" : "Nebula saturation", value: $session.settings.nebulaSaturation, range: 0...3)
-                ParameterSlider(title: zh ? "恒星曝光" : "Star exposure", value: $session.settings.starsEV, range: -8...4)
-                ParameterSlider(title: zh ? "恒星饱和度" : "Star saturation", value: $session.settings.starsSaturation, range: 0...3)
+                ParameterSlider(title: zh ? "星云饱和度" : "Nebula saturation", value: $session.settings.nebulaSaturation, range: 0...3, resetValue: StarLayerRecipe().nebulaSaturation, resetLabel: zh ? "重置" : "Reset")
+                ParameterSlider(title: zh ? "恒星曝光" : "Star exposure", value: $session.settings.starsEV, range: -8...4, resetValue: StarLayerRecipe().starsEV, resetLabel: zh ? "重置" : "Reset")
+                ParameterSlider(title: zh ? "恒星饱和度" : "Star saturation", value: $session.settings.starsSaturation, range: 0...3, resetValue: StarLayerRecipe().starsSaturation, resetLabel: zh ? "重置" : "Reset")
                 HStack {
                     Button(zh ? "重置" : "Reset") { session.settings = StarLayerRecipe() }
                     Spacer()
                     Button(zh ? "应用并保存" : "Apply & save") {
                         model.startStarLayerJob { service in try await session.render(using: service) }
-                    }.buttonStyle(.borderedProminent).disabled(!session.settings.isValid)
+                    }.buttonStyle(.bordered).disabled(!session.settings.isValid)
                         .accessibilityIdentifier("star-layers.apply")
                 }
                 if session.clippedSamples > 0 {
                     Text(zh ? "有 \(session.clippedSamples) 个通道值超出 TIFF 显示范围，FITS 中保留原值。"
                          : "\(session.clippedSamples) channel values exceed the TIFF range; FITS preserves them.")
-                        .font(.caption2).foregroundStyle(.orange)
+                        .font(.caption2).foregroundStyle(PhotonStackTheme.warning)
                 }
                 Button(zh ? "在访达中查看文件" : "Show files in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([session.rendered ?? directory])

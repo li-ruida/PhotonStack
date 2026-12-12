@@ -39,7 +39,7 @@ struct JobsSection: View {
                             HStack(spacing: 6) {
                                 if job.cacheHit {
                                     Text(model.localized(.cacheHitLabel))
-                                        .foregroundStyle(.green)
+                                        .foregroundStyle(PhotonStackTheme.success)
                                 } else if job.status == .succeeded {
                                     Text(model.localized(.executedLabel))
                                         .foregroundStyle(.blue)
@@ -83,9 +83,9 @@ struct JobsSection: View {
         case .running:
             return .blue
         case .succeeded:
-            return .green
+            return PhotonStackTheme.success
         case .failed:
-            return .red
+            return PhotonStackTheme.error
         }
     }
 

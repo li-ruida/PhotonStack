@@ -29,7 +29,7 @@ struct NarrowbandCalibrationControl: View {
                     .font(.caption2).foregroundStyle(.secondary)
                 if !session.canCalibrate {
                     Text(chinese ? "选择母片并明确偏置状态后可运行。" : "Choose masters and specify their bias state to continue.")
-                        .font(.caption).foregroundStyle(.orange)
+                        .font(.caption).foregroundStyle(PhotonStackTheme.warning)
                 }
             }
         }

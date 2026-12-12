@@ -28,6 +28,8 @@ struct DeepSkyReviewFocus {
 }
 
 struct DeepSkyReviewView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
     @ObservedObject var model: PhotonStackWorkspaceModel
     let report: DeepSkyReport
     let settings: DeepSkySettings
@@ -35,32 +37,43 @@ struct DeepSkyReviewView: View {
     @Binding var filter: DeepSkyReviewFilter
     @Binding var query: String
     @State private var sort: DeepSkyReviewSort = .attention
+    @State private var sortReversed = false
+    @State private var listFocused = false
     @State private var focus = DeepSkyReviewFocus()
     @State private var undo: [[String: String]] = []
-    @State private var notice: String?
+    private struct Notice: Identifiable {
+        let id = UUID()
+        let message: String
+        let undoable: Bool
+    }
+    @State private var notice: Notice?
     @State private var exclusionCode: String?
-    @State private var prepared: (report: DeepSkyReport, evidence: DeepSkyReviewEvidence)?
+    @State private var prepared: (report: DeepSkyReport, evidence: DeepSkyReviewEvidence,
+                                 identities: DeepSkyReviewIdentityPaths)?
     private struct Request: Equatable {
         let report: DeepSkyReport
-        let settings: DeepSkySettings
+        let selection: DeepSkyReviewSelection.Configuration
         let current: Bool
         let filter: DeepSkyReviewFilter
         let query: String
         let sort: DeepSkyReviewSort
+        let sortReversed: Bool
         let reason: String?
+        let chinese: Bool
     }
     private struct Presentation {
         let selection: DeepSkyReviewSelection
         let listing: DeepSkyReview.Listing
         let visible: [DeepSkyReport.Frame]
         let paths: [String]
+        let exclusions: DeepSkyExclusionSummary
     }
     @State private var presentation: Presentation?
     private var chinese: Bool { model.language == .simplifiedChinese }
 
     var body: some View {
-        let request = Request(report: report, settings: settings, current: reportIsCurrent, filter: filter,
-                              query: query, sort: sort, reason: exclusionCode)
+        let request = Request(report: report, selection: .init(settings: settings), current: reportIsCurrent, filter: filter,
+                              query: query, sort: sort, sortReversed: sortReversed, reason: exclusionCode, chinese: chinese)
         Group {
             if let prepared, prepared.report == report, let presentation {
                 workbench(context: prepared.evidence, presentation: presentation)
@@ -68,24 +81,27 @@ struct DeepSkyReviewView: View {
                 ProgressView().accessibilityLabel(chinese ? "读取筛片结果" : "Loading frame review")
             }
         }
+        .focusedSceneValue(\.deepSkyReviewActions, listFocused && isEnabled ? commandActions : nil)
         .onChange(of: request, initial: true) { old, new in
             let changed = prepared?.report != report
             if changed {
-                prepared = (report, DeepSkyReviewEvidence(report: report))
+                prepared = (report, DeepSkyReviewEvidence(report: report), DeepSkyReviewIdentityPaths())
                 undo = []
                 notice = nil
                 exclusionCode = nil
                 focus = DeepSkyReviewFocus()
             }
             guard let evidence = prepared?.evidence else { return }
-            let selection = DeepSkyReviewSelection(report: report, settings: settings, isCurrent: reportIsCurrent)
+            let selection = DeepSkyReviewSelection(report: report, settings: settings, isCurrent: reportIsCurrent,
+                                                  identities: prepared?.identities)
             let listing = DeepSkyReview.listing(report.frames, selection: selection, filter: filter, query: query,
-                                                sort: sort, index: evidence.searchTerms)
+                                                sort: sort, reversed: sortReversed, index: evidence.searchTerms)
             let visible: [DeepSkyReport.Frame]
             if filter == .excluded, let exclusionCode {
                 visible = listing.frames.filter { DeepSkyReviewEvidence.exclusionCodes($0, selection: selection).contains(exclusionCode) }
             } else { visible = listing.frames }
-            presentation = Presentation(selection: selection, listing: listing, visible: visible, paths: visible.map(\.input))
+            presentation = Presentation(selection: selection, listing: listing, visible: visible, paths: visible.map(\.input),
+                                        exclusions: DeepSkyExclusionSummary(report: report, selection: selection, chinese: chinese))
             if changed || old.filter != new.filter || old.query != new.query || old.reason != new.reason {
                 focus.open(representative(in: visible, selection: selection))
             } else { focus.reconcile(with: visible.map(\.input)) }
@@ -95,7 +111,6 @@ struct DeepSkyReviewView: View {
     private func workbench(context: DeepSkyReviewEvidence, presentation: Presentation) -> some View {
         let selection = presentation.selection, listing = presentation.listing
         let visible = presentation.visible, paths = presentation.paths
-        let chosen = visible.filter { focus.selected.contains($0.input) }
         let focused = visible.first { $0.input == focus.focused }
         return VStack(alignment: .leading, spacing: 8) {
             ViewThatFits(in: .horizontal) {
@@ -110,29 +125,38 @@ struct DeepSkyReviewView: View {
                 }
             }
             if filter == .excluded {
-                exclusionReasons(DeepSkyExclusionSummary(report: report, selection: selection, chinese: chinese))
+                exclusionReasons(presentation.exclusions)
             }
             GeometryReader { geometry in
                 let previewHeight = max(240, min(440, geometry.size.height * 0.52))
-                if geometry.size.width >= 730 {
+                if geometry.size.width >= 830 {
                     HSplitView {
                         frameList(visible, paths: paths, context: context, selection: selection)
-                            .frame(minWidth: 245, idealWidth: 315, maxWidth: 420)
+                            .frame(minWidth: 400, idealWidth: 420, maxWidth: 460)
                         detail(focused, in: visible, context: context, selection: selection, previewHeight: previewHeight)
                             .padding(.leading, 10).frame(minWidth: 410)
                     }
                 } else {
                     VStack(spacing: 5) {
                         frameList(visible, paths: paths, context: context, selection: selection)
-                            .frame(height: min(185, max(100, geometry.size.height * 0.32)))
+                            .frame(height: min(240, max(170, geometry.size.height * 0.4)))
                         Divider()
                         detail(focused, in: visible, context: context, selection: selection, previewHeight: 240)
                     }
                 }
             }
-            actions(chosen, selection: selection)
         }
-
+        .overlay(alignment: .bottomTrailing) {
+            if let notice {
+                let undoable = notice.undoable && !undo.isEmpty && reportIsCurrent && !model.isProcessing
+                Toast(message: notice.message, chinese: chinese, kind: notice.undoable ? .success : .information,
+                      actionTitle: undoable ? (chinese ? "撤销" : "Undo") : nil,
+                      action: undoable ? { undoLast() } : nil,
+                      onDismiss: { if self.notice?.id == notice.id { self.notice = nil } })
+                    .id(notice.id).frame(maxWidth: 420).padding(8)
+                    .accessibilityIdentifier("review.decision-toast")
+            }
+        }
     }
 
     private func representative(in frames: [DeepSkyReport.Frame], selection: DeepSkyReviewSelection) -> String? {
@@ -144,7 +168,7 @@ struct DeepSkyReviewView: View {
     private func show(_ scope: DeepSkyReviewFilter, selection: DeepSkyReviewSelection) {
         // Clicking a count always opens the entire set, even after a filename search.
         if filter == scope && query.isEmpty && exclusionCode == nil {
-            let frames = DeepSkyReview.listing(report.frames, selection: selection, filter: scope, query: "", sort: sort).frames
+            let frames = DeepSkyReview.listing(report.frames, selection: selection, filter: scope, query: "", sort: sort, reversed: sortReversed).frames
             focus.open(representative(in: frames, selection: selection))
         }
         exclusionCode = nil
@@ -163,7 +187,7 @@ struct DeepSkyReviewView: View {
                         .monospacedDigit().fixedSize()
                 }
                 .buttonStyle(.bordered)
-                .tint(filter == scope ? Color.accentColor : .secondary)
+                .tint(filter == scope ? PhotonStackTheme.accent : .secondary)
                 .accessibilityIdentifier("review.filter.\(scope.rawValue)")
                 .accessibilityAddTraits(filter == scope ? .isSelected : [])
             }
@@ -177,11 +201,18 @@ struct DeepSkyReviewView: View {
             } label: {
                 if [.all, .attention, .manual].contains(filter) {
                     Text("\(filter.title(chinese: chinese)) \(counts[filter, default: 0])")
+                        .foregroundStyle(popupLabelColor)
                 } else {
                     Text(chinese ? "其他名单" : "Other lists")
+                        .foregroundStyle(popupLabelColor)
                 }
-            }.fixedSize().accessibilityIdentifier("review.filter.more")
+            }
+            .fixedSize().accessibilityIdentifier("review.filter.more")
         }
+    }
+
+    private var popupLabelColor: Color {
+        colorScheme == .dark ? PhotonStackTheme.canvasTextPrimary : Color(.sRGB, red: 0, green: 0, blue: 0, opacity: 0.85)
     }
 
     private var searchAndSort: some View {
@@ -189,8 +220,8 @@ struct DeepSkyReviewView: View {
             TextField(chinese ? "搜索文件、序号或原因" : "Search file, number or reason", text: $query)
                 .textFieldStyle(.roundedBorder).frame(minWidth: 135, maxWidth: 270)
                 .accessibilityIdentifier("review.search")
-            Picker(chinese ? "排序" : "Sort", selection: $sort) {
-                ForEach(DeepSkyReviewSort.allCases, id: \.self) { Text($0.title(chinese: chinese)).tag($0) }
+            Picker(chinese ? "排序" : "Sort", selection: Binding(get: { sort }, set: { sort = $0; sortReversed = false })) {
+                ForEach(DeepSkyReviewSort.allCases, id: \.self) { Text($0.title(chinese: chinese, reversed: $0 == sort && sortReversed)).tag($0) }
             }.fixedSize().labelsHidden().accessibilityLabel(chinese ? "排序" : "Sort")
         }
     }
@@ -213,7 +244,9 @@ struct DeepSkyReviewView: View {
                         Text(active.map { "\($0.title) · \($0.count)" } ??
                              (exclusionCode == nil ? (chinese ? "全部 \(summary.items.count) 种" : "All \(summary.items.count) reasons")
                                 : (chinese ? "该原因已无排除帧" : "No exclusions for this reason")))
-                    }.fixedSize().accessibilityIdentifier("review.exclusion-reasons")
+                            .foregroundStyle(popupLabelColor)
+                    }
+                    .fixedSize().accessibilityIdentifier("review.exclusion-reasons")
                     if exclusionCode != nil {
                         Button(chinese ? "全部原因" : "All reasons") { exclusionCode = nil }.controlSize(.small)
                     } else {
@@ -238,6 +271,7 @@ struct DeepSkyReviewView: View {
                 Spacer()
                 Button(chinese ? "全选列表" : "Select listed") { focus.select(Set(paths), in: paths) }
                     .controlSize(.small).disabled(paths.isEmpty)
+                    .help(paths.isEmpty ? (chinese ? "当前列表为空" : "The list is empty") : (chinese ? "选择筛选后的全部原片" : "Select every frame in the filtered list"))
             }
             if visible.isEmpty {
                 VStack(spacing: 7) {
@@ -256,10 +290,33 @@ struct DeepSkyReviewView: View {
                             evidence.decisionTitle + " · " + evidence.summary
                         return .init(index: frame.index, filename: URL(fileURLWithPath: frame.input).lastPathComponent,
                                      decision: description, symbol: !frame.usable ? "exclamationmark.octagon" :
-                                        evidence.kept ? "checkmark.circle" : "minus.circle", kept: evidence.kept)
-                    }, select: { focus.select($0, in: paths) })
+                                        evidence.kept ? "checkmark.circle" : "minus.circle", kept: evidence.kept,
+                                     fwhm: metric(frame.reviewFWHM,
+                                                  places: 2, codes: ["broad-stars"], evidence: evidence),
+                                     eccentricity: metric(frame.reviewEccentricity,
+                                                         places: 3, codes: ["elongated-stars", "elongated-stars-absolute"], evidence: evidence),
+                                     noise: metric(frame.reviewNoiseRatio,
+                                                   places: 2, codes: ["high-noise"], evidence: evidence))
+                    }, select: { focus.select($0, in: paths) }, sort: sort, sortReversed: sortReversed,
+                    onSort: { sort = $0; sortReversed = $1 },
+                    onCommand: { performCommand($0) },
+                    onFocus: { listFocused = $0 })
             }
+            Divider()
+            actions(visible.filter { focus.selected.contains($0.input) })
         }
+    }
+
+    private func metric(_ value: Double?, places: Int, codes: Set<String>,
+                        evidence: DeepSkyReviewEvidence.FrameEvidence) -> DeepSkyReviewTable.Metric {
+        guard let value, value.isFinite else { return .unavailable }
+        let format = abs(value) >= 1_000 ? "%.1e" : "%.*f"
+        let number = format == "%.1e" ? String(format: format, locale: Locale(identifier: "en_US_POSIX"), value) :
+            String(format: format, locale: Locale(identifier: "en_US_POSIX"), places, value)
+        // These flags come from the immutable analysis, including its recorded
+        // thresholds; today's settings never reinterpret a historical result.
+        let warnings = (evidence.reasons + evidence.warnings).filter { codes.contains($0.code) }
+        return .init(value: number, warning: warnings.isEmpty ? nil : warnings.map { $0.title + ": " + $0.detail }.joined(separator: "\n"))
     }
 
     @ViewBuilder private func detail(_ frame: DeepSkyReport.Frame?, in visible: [DeepSkyReport.Frame],
@@ -279,24 +336,76 @@ struct DeepSkyReviewView: View {
         }
     }
 
-    private func actions(_ chosen: [DeepSkyReport.Frame], selection: DeepSkyReviewSelection) -> some View {
-        HStack(spacing: 8) {
-            Text(chinese ? "已选 \(chosen.count) 张" : "\(chosen.count) selected").font(.callout).monospacedDigit()
-            let hasUsable = chosen.contains(where: \.usable)
-            Button { mark("keep", chosen: chosen, selection: selection) } label: {
-                Label(chinese ? "保留" : "Keep", systemImage: "checkmark")
-            }.keyboardShortcut("k", modifiers: .command).disabled(!hasUsable).accessibilityIdentifier("review.keep")
-            Button { mark("reject", chosen: chosen, selection: selection) } label: {
-                Label(chinese ? "排除" : "Exclude", systemImage: "minus.circle")
-            }.keyboardShortcut("r", modifiers: .command).disabled(!hasUsable).accessibilityIdentifier("review.exclude")
-            Button(chinese ? "恢复自动" : "Reset to auto") { mark("auto", chosen: chosen, selection: selection) }
-                .disabled(chosen.isEmpty).accessibilityIdentifier("review.auto")
-            Button { undoLast() } label: {
-                Label(chinese ? "撤销标记" : "Undo decision", systemImage: "arrow.uturn.backward")
-            }.disabled(undo.isEmpty).accessibilityIdentifier("review.undo")
-            Spacer(minLength: 0)
-            if let notice { Text(notice).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
-        }.controlSize(.regular).disabled(!reportIsCurrent || model.isProcessing)
+    private var editDisabledReason: String? {
+        if model.isProcessing { return chinese ? "任务进行中" : "A task is running" }
+        if !reportIsCurrent { return chinese ? "历史报告只读；请重新分析当前素材" : "Historical report is read-only; analyze the current inputs first" }
+        return nil
+    }
+
+    private func actions(_ chosen: [DeepSkyReport.Frame]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(chinese ? "已选 \(chosen.count) 张" : "\(chosen.count) selected")
+                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            HStack(spacing: 6) {
+                let hasUsable = chosen.contains(where: \.usable)
+                Button(chinese ? "保留" : "Keep") { performCommand(.keep) }
+                    .keyboardShortcut("k", modifiers: .command).disabled(!hasUsable)
+                    .help(editDisabledReason ?? (!hasUsable ? (chinese ? "请选择可用原片" : "Select a usable frame") :
+                          (chinese ? "保留所选原片（P，仅列表聚焦；⌘K）" : "Keep selected frames (P when the list has focus; ⌘K)")))
+                    .accessibilityIdentifier("review.keep")
+                Button(chinese ? "排除" : "Exclude") { performCommand(.exclude) }
+                    .keyboardShortcut("r", modifiers: .command).disabled(!hasUsable)
+                    .help(editDisabledReason ?? (!hasUsable ? (chinese ? "请选择可用原片" : "Select a usable frame") :
+                          (chinese ? "仅从此次堆栈排除，保留原片（X，仅列表聚焦；⌘R）" : "Exclude from this stack, retaining originals (X when the list has focus; ⌘R)")))
+                    .accessibilityIdentifier("review.exclude")
+                Button(chinese ? "恢复自动" : "Auto") { performCommand(.automatic) }
+                    .disabled(chosen.isEmpty)
+                    .help(editDisabledReason ?? (chosen.isEmpty ? (chinese ? "请先选择原片" : "Select a frame first") :
+                          (chinese ? "恢复自动筛片决定（U，仅列表聚焦）" : "Reset to automatic decisions (U when the list has focus)")))
+                    .accessibilityIdentifier("review.auto")
+                Spacer(minLength: 0)
+                Button { undoLast() } label: {
+                    Label(chinese ? "撤销标记" : "Undo decision", systemImage: "arrow.uturn.backward")
+                }.labelStyle(.iconOnly).frame(minWidth: 22, minHeight: 22).disabled(undo.isEmpty)
+                    .help(editDisabledReason ?? (undo.isEmpty ? (chinese ? "没有可撤销的标记" : "No decision to undo") :
+                          (chinese ? "撤销上次筛片标记" : "Undo the last review decision")))
+                    .accessibilityIdentifier("review.undo")
+            }.controlSize(.regular).disabled(editDisabledReason != nil)
+        }.padding(.vertical, 4)
+    }
+
+    private var commandActions: DeepSkyReviewCommandActions {
+        guard let presentation else { return .init(enabled: []) }
+        let chosen = presentation.visible.filter { focus.selected.contains($0.input) }
+        var enabled = Set<DeepSkyReviewCommand>()
+        if editDisabledReason == nil {
+            if chosen.contains(where: \.usable) { enabled.formUnion([.keep, .exclude]) }
+            if !chosen.isEmpty { enabled.insert(.automatic) }
+            if !undo.isEmpty { enabled.insert(.undo) }
+        }
+        if let focused = focus.focused, let index = presentation.paths.firstIndex(of: focused) {
+            if index > 0 { enabled.insert(.previous) }
+            if index + 1 < presentation.paths.count { enabled.insert(.next) }
+        }
+        return .init(enabled: enabled)
+    }
+
+    private func performCommand(_ command: DeepSkyReviewCommand) {
+        guard isEnabled, let presentation else { return }
+        // SwiftUI can retain a keyboard-shortcut action across body updates.
+        // Resolve its targets from current State instead of a rendered row set.
+        let visible = presentation.visible, selection = presentation.selection
+        let chosen = visible.filter { focus.selected.contains($0.input) }
+        switch command {
+        case .keep: mark("keep", chosen: chosen, selection: selection)
+        case .exclude: mark("reject", chosen: chosen, selection: selection)
+        case .automatic: mark("auto", chosen: chosen, selection: selection)
+        case .undo: undoLast()
+        case .previous, .next:
+            guard let index = visible.firstIndex(where: { $0.input == focus.focused }) else { return }
+            let target = index + (command == .previous ? -1 : 1)
+            if visible.indices.contains(target) { focus.open(visible[target].input) }
+        }
     }
 
     private func mark(_ value: String, chosen: [DeepSkyReport.Frame], selection: DeepSkyReviewSelection) {
@@ -306,12 +415,12 @@ struct DeepSkyReviewView: View {
         undo.append(Dictionary(uniqueKeysWithValues: frames.map { ($0.input, selection.decision($0)) }))
         if undo.count > 20 { undo.removeFirst() }
         model.updateDeepSkyOverrides(Dictionary(uniqueKeysWithValues: frames.map { ($0.input, value) }))
-        notice = chinese ? "已更新 \(frames.count) 张" : "Updated \(frames.count) frames"
+        notice = Notice(message: chinese ? "已更新 \(frames.count) 张" : "Updated \(frames.count) frames", undoable: true)
     }
 
     private func undoLast() {
         guard reportIsCurrent, !model.isProcessing, let previous = undo.popLast() else { return }
         model.updateDeepSkyOverrides(previous)
-        notice = chinese ? "已撤销上次标记" : "Last decision undone"
+        notice = Notice(message: chinese ? "已撤销上次标记" : "Last decision undone", undoable: false)
     }
 }

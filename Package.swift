@@ -76,6 +76,7 @@ let package = Package(
                 "src/FrameQualityAnalyzer.cpp",
                 "src/SequenceQualityAnalyzer.cpp",
                 "src/DeepSkyWorkflow.cpp",
+                "src/DeepSkyAnalysisCache.cpp",
                 "src/DeepSkyRecipe.cpp",
                 "src/FrameNormalizer.cpp",
                 "src/FrequencyCoadd.cpp",

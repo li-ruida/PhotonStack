@@ -18,18 +18,13 @@ struct CalibrationJobView: View {
     }
     private func t(_ zh: String, _ en: String) -> String { chinese ? zh : en }
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(t("分组亮场校准", "Grouped light calibration")).font(.headline)
-                Spacer()
-                if model.busy {
-                    ProgressView().controlSize(.small)
-                    Button(model.cancelling ? t("正在停止…", "Stopping…") : t("停止并保留进度", "Stop and keep progress")) { model.cancel() }
-                        .disabled(model.cancelling).accessibilityIdentifier("calibration.job-stop")
-                }
-                Button(t("关闭", "Close")) { model.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
-                    .accessibilityIdentifier("calibration.job-close")
+        ToolSheetShell(
+            id: "calibration-job", title: t("分组亮场校准", "Grouped light calibration"),
+            size: .review, chinese: chinese, closeIdentifier: "calibration.job-close",
+            onClose: {
+                model.cancel(); dismiss()
             }
+        ) {
             HStack(spacing: 18) {
                 Label(t("分配母片", "Assign masters"), systemImage: model.directory == nil ? "1.circle" : "checkmark.circle.fill")
                 Image(systemName: "chevron.right").foregroundStyle(.tertiary)
@@ -37,41 +32,62 @@ struct CalibrationJobView: View {
                 Image(systemName: "chevron.right").foregroundStyle(.tertiary)
                 Label(t("查看与恢复", "Inspect and resume"), systemImage: "3.circle")
             }.font(.callout).foregroundStyle(.secondary)
-            if model.directory == nil, let draft = model.draft {
-                assignment(draft)
-            } else {
-                taskResult
-            }
-            if model.busy {
-                ProgressView(value: min(1, max(0, model.progress?.progress ?? 0)))
-                Text(progressText).font(.caption).foregroundStyle(.secondary)
-            }
-            if let error = model.error {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(t("校准未完成。请检查文件和母片分配后重试，已完成的帧会保留。", "This operation did not succeed. Check master assignments and that source frames, masters and task files are readable and unchanged. Saved frames are retained."))
-                        .foregroundStyle(.red).accessibilityIdentifier("calibration.job-error")
-                    DisclosureGroup(t("错误详情", "Error details")) {
-                        ScrollView { Text(error).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 90)
-                    }.accessibilityIdentifier("calibration.job-error-details")
-                }.font(.caption)
-            }
-            Text(t("校准结果另存，原片不变。完成后可继续对齐和堆栈。", "Preserves linear CFA / mono and source coordinates. Writes only to a new task folder; sources stay unchanged. Registration, stacking and development follow calibration."))
-                .font(.caption).foregroundStyle(.secondary)
-        }.padding(18).frame(width: 1010, height: 710)
-            .task { if model.directory != nil { model.refresh() } }
-            .onDisappear { model.cancel() }
-            .interactiveDismissDisabled(model.busy)
-            .sheet(item: $batchLaunch) { launch in
-                CalibrationBatchView(library: model.library, launch: launch, chinese: chinese, openProject: openProject)
-            }
-            .sheet(isPresented: $stacking) {
-                if let directory = model.directory, let report = model.report {
-                    CalibrationStackProjectView(library: model.library, directory: directory, report: report, chinese: chinese, openProject: openProject)
+        } content: {
+            VStack(alignment: .leading, spacing: 12) {
+                if model.directory == nil, let draft = model.draft {
+                    assignment(draft)
+                } else {
+                    taskResult
+                }
+                DisclosureGroup(t("关于此方法", "About this method")) {
+                    Text(t("校准结果另存，原片不变。完成后可继续对齐和堆栈。", "Preserves linear CFA / mono and source coordinates. Writes only to a new task folder; sources stay unchanged. Registration, stacking and development follow calibration."))
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: .photonStackProcessingProgress).receive(on: RunLoop.main)) { notification in
-                if let event = notification.object as? ProcessingProgressEvent { model.accept(event) }
+        } footer: {
+            VStack(alignment: .leading, spacing: 8) {
+                if model.busy {
+                    HStack {
+                        ProgressView(value: min(1, max(0, model.progress?.progress ?? 0))).frame(maxWidth: 180)
+                        Text(progressText).font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button(model.cancelling ? t("正在停止…", "Stopping…") : t("停止并保留进度", "Stop and keep progress")) { model.cancel() }
+                            .disabled(model.cancelling).accessibilityIdentifier("calibration.job-stop")
+                            .help(model.cancelling ? t("正在等待当前进程结束", "Waiting for the current process to stop") : t("停止并保留已完成的帧", "Stop and retain completed frames"))
+                    }
+                }
+                if let error = model.error {
+                    StatusBanner(kind: .error,
+                                 message: t("校准未完成。请检查文件和母片分配后重试，已完成的帧会保留。", "This operation did not succeed. Check master assignments and that source frames, masters and task files are readable and unchanged. Saved frames are retained."),
+                                 chinese: chinese, details: error, detailsIdentifier: "calibration.job-error-details")
+                        .accessibilityIdentifier("calibration.job-error")
+                }
+                if model.directory == nil {
+                    HStack {
+                        Spacer()
+                        Button(t("开始校准…", "Start calibration…")) { start() }.toolPrimaryAction()
+                            .disabled(!model.canStart).accessibilityIdentifier("calibration.job-start")
+                            .help(model.busy ? t("任务进行中", "A task is running") : !model.canStart ? t("请完成全部母片分配并核对参数", "Complete all master assignments and verify settings") : t("开始校准（Return）", "Start calibration (Return)"))
+                    }
+                } else {
+                    taskActions
+                }
             }
+        }
+        .task { if model.directory != nil { model.refresh() } }
+        .onDisappear { model.cancel() }
+        .interactiveDismissDisabled(model.busy)
+        .sheet(item: $batchLaunch) { launch in
+            CalibrationBatchView(library: model.library, launch: launch, chinese: chinese, openProject: openProject)
+        }
+        .sheet(isPresented: $stacking) {
+            if let directory = model.directory, let report = model.report {
+                CalibrationStackProjectView(library: model.library, directory: directory, report: report, chinese: chinese, openProject: openProject)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .photonStackProcessingProgress).receive(on: RunLoop.main)) { notification in
+            if let event = notification.object as? ProcessingProgressEvent { model.accept(event) }
+        }
     }
     private var progressText: String {
         if model.cancelling { return t("等待当前进程结束，随后核对已保存帧…", "Waiting for the process to exit, then checking saved frames…") }
@@ -92,17 +108,17 @@ struct CalibrationJobView: View {
                 Button(t("保存草稿…", "Save draft…")) {
                     let panel = NSSavePanel(); panel.allowedContentTypes = [.json]; panel.nameFieldStringValue = "calibration-draft.json"
                     if panel.runModal() == .OK, let url = panel.url { model.saveDraft(to: url) }
-                }.disabled(model.busy).accessibilityIdentifier("calibration.save-draft")
+                }.disabled(model.busy).help(model.busy ? t("任务进行中", "A task is running") : "").accessibilityIdentifier("calibration.save-draft")
             }
             if let file = model.savedDraft { Text(t("已保存草稿：", "Draft saved: ") + file.lastPathComponent).font(.caption).foregroundStyle(.secondary) }
             HStack {
                 Button(t("选择坏像素图…", "Choose defect map…")) {
                     let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
                     if panel.runModal() == .OK, let url = panel.url { model.chooseBadPixels(url) }
-                }.disabled(model.busy).accessibilityIdentifier("calibration.choose-defects")
+                }.disabled(model.busy).help(model.busy ? t("任务进行中", "A task is running") : "").accessibilityIdentifier("calibration.choose-defects")
                 if let map = draft.badPixels {
                     Text(URL(fileURLWithPath: map.path).lastPathComponent).font(.caption)
-                    Button(t("移除", "Remove")) { model.draft?.badPixels = nil }.disabled(model.busy)
+                    Button(t("移除", "Remove")) { model.draft?.badPixels = nil }.disabled(model.busy).help(model.busy ? t("任务进行中", "A task is running") : "")
                 } else { Text(t("可选；标记的像素输出为无效值，不做插值。", "Optional; flagged pixels become missing samples, without interpolation.")).font(.caption).foregroundStyle(.secondary) }
             }
             HSplitView {
@@ -141,12 +157,14 @@ struct CalibrationJobView: View {
                                 ForEach(0..<3, id: \.self) { role in
                                     masterPicker(draft, role: role, frames: [frame], options: draft.candidates(frame: frame, role: role), id: "frame")
                                 }
-                                if let issue = draft.issue(frame: frame) { Text(issueText(issue)).font(.caption).foregroundStyle(.orange) }
+                                if let issue = draft.issue(frame: frame) { Text(issueText(issue)).font(.caption).foregroundStyle(PhotonStackTheme.warning) }
                             }
                         }
                         Divider()
-                        Text(t("仍含偏置的暗场直接从亮场扣除；已去偏置的暗场或仍含偏置的平场需要偏置母片。", "A bias-included dark is subtracted directly. A bias-removed dark or bias-included flat requires a bias master."))
-                            .font(.caption).foregroundStyle(.secondary)
+                        DisclosureGroup(t("关于母片分配", "About master assignments")) {
+                            Text(t("仍含偏置的暗场直接从亮场扣除；已去偏置的暗场或仍含偏置的平场需要偏置母片。", "A bias-included dark is subtracted directly. A bias-removed dark or bias-included flat requires a bias master."))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     }.padding(.leading, 12).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
@@ -158,10 +176,8 @@ struct CalibrationJobView: View {
                     ForEach([128, 256, 512, 1024, 2048], id: \.self) { Text("\($0) MiB").tag($0) }
                 }.frame(width: 135).labelsHidden()
                 Spacer()
-                Button(t("开始校准…", "Start calibration…")) { start() }.buttonStyle(.borderedProminent)
-                    .disabled(!model.canStart).accessibilityIdentifier("calibration.job-start")
             }.font(.callout)
-        }.disabled(model.busy)
+        }.disabled(model.busy).help(model.busy ? t("任务进行中", "A task is running") : "")
             .onChange(of: group) { _, value in if draft.review.groups.indices.contains(value) { frame = draft.review.groups[value].members.first } }
     }
     private func masterPicker(_ draft: CalibrationJobDraft, role: Int, frames: [Int], options: [Int], id: String) -> some View {
@@ -196,6 +212,7 @@ struct CalibrationJobView: View {
                     Spacer()
                     Button(t("在访达中显示", "Show in Finder")) { NSWorkspace.shared.activateFileViewerSelecting([directory]) }
                         .disabled(!FileManager.default.fileExists(atPath: directory.path))
+                        .help(FileManager.default.fileExists(atPath: directory.path) ? t("在访达中显示任务目录", "Reveal the task folder in Finder") : t("任务目录尚不存在", "The task folder does not exist yet"))
                 }
             }
             if let report = model.report {
@@ -240,25 +257,33 @@ struct CalibrationJobView: View {
                     description: Text(t("已有完成帧会保留。查看错误信息，或重新打开任务文件夹核对。", "Completed frames are retained. Review the error or reopen the task folder to verify it.")))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            HStack {
-                if model.stopped { Text(t("已停止，完成帧已保留。", "Stopped; completed frames retained.")).font(.caption).foregroundStyle(.secondary) }
-                Spacer()
-                if let report = model.report, let directory = model.directory {
-                    Button(t("批量校准与堆栈…", "Batch calibrate and stack…")) {
-                        batchLaunch = .init(calibration: directory, expected: report)
-                    }.disabled(model.busy).accessibilityIdentifier("calibration.job-batch")
-                }
-                if let report = model.report, report.completed >= 3 {
-                    Button(t("进入堆栈…", "Continue to stacking…")) { stacking = true }.disabled(model.busy)
-                        .accessibilityIdentifier("calibration.job-stack")
-                }
-                if model.report == nil, model.draft != nil, let directory = model.directory, !FileManager.default.fileExists(atPath: directory.path) {
-                    Button(t("返回分配", "Back to assignments")) { model.retryPreparation() }.disabled(model.busy)
-                }
-                Button(t("重新核对产物", "Recheck products")) { model.refresh() }.disabled(model.busy).accessibilityIdentifier("calibration.job-refresh")
-                Button(model.report?.status == "complete" ? t("核对全部来源", "Verify all sources") : t("继续校准", "Resume calibration")) { model.resume() }
-                    .disabled(!model.canResume).buttonStyle(.borderedProminent).accessibilityIdentifier("calibration.job-resume")
+        }
+    }
+    private var continueToStackIsPrimary: Bool {
+        model.report?.status == "complete" && (model.report?.completed ?? 0) >= 3
+    }
+    private var taskActions: some View {
+        HStack {
+            if model.stopped { Text(t("已停止，完成帧已保留。", "Stopped; completed frames retained.")).font(.caption).foregroundStyle(.secondary) }
+            Spacer()
+            if let report = model.report, let directory = model.directory {
+                Button(t("批量校准与堆栈…", "Batch calibrate and stack…")) {
+                    batchLaunch = .init(calibration: directory, expected: report)
+                }.disabled(model.busy).help(model.busy ? t("任务进行中", "A task is running") : "").accessibilityIdentifier("calibration.job-batch")
             }
+            if let report = model.report, report.completed >= 3 {
+                Button(t("进入堆栈…", "Continue to stacking…")) { stacking = true }.disabled(model.busy)
+                    .toolPrimaryAction(when: continueToStackIsPrimary)
+                    .accessibilityIdentifier("calibration.job-stack")
+                    .help(model.busy ? t("任务进行中", "A task is running") : continueToStackIsPrimary ? t("进入堆栈（Return）", "Continue to stacking (Return)") : t("将已完成帧转入堆栈", "Continue to stacking with completed frames"))
+            }
+            if model.report == nil, model.draft != nil, let directory = model.directory, !FileManager.default.fileExists(atPath: directory.path) {
+                Button(t("返回分配", "Back to assignments")) { model.retryPreparation() }.disabled(model.busy).help(model.busy ? t("任务进行中", "A task is running") : "")
+            }
+            Button(t("重新核对产物", "Recheck products")) { model.refresh() }.disabled(model.busy).help(model.busy ? t("任务进行中", "A task is running") : "").accessibilityIdentifier("calibration.job-refresh")
+            Button(model.report?.status == "complete" ? t("核对全部来源", "Verify all sources") : t("继续校准", "Resume calibration")) { model.resume() }
+                .disabled(!model.canResume).toolPrimaryAction(when: !continueToStackIsPrimary).accessibilityIdentifier("calibration.job-resume")
+                .help(model.busy ? t("任务进行中", "A task is running") : !model.canResume ? t("请先打开有效的校准任务目录", "Open a valid calibration task folder first") : continueToStackIsPrimary ? t("核对全部来源", "Verify all sources") : t("继续或核对校准（Return）", "Resume or verify calibration (Return)"))
         }
     }
     private func start() {

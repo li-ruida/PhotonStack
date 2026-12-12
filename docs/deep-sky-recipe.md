@@ -9,12 +9,21 @@ photonstack deep-sky schema
 photonstack deep-sky --write-default-recipe recipe.txt --input /path/to/lights
 photonstack deep-sky --inspect-recipe recipe.txt
 photonstack deep-sky --recipe recipe.txt --output-dir /path/to/assessment --analyze-only
-photonstack deep-sky --recipe recipe.txt --output-dir /path/to/result
+photonstack deep-sky --recipe recipe.txt --output-dir /path/to/result \
+  --analysis-cache /path/to/assessment/analysis-cache.bin
 ```
 
 Use a new output directory for each run. The recipe is UTF-8 text beginning with `PHOTONSTACK_DEEP_SKY_RECIPE 1`, followed by setting names and double-quoted values. Repeat `input "absolute/path.fit"` for each light in sequence order. Backslashes and quotes are escaped with a backslash. Relative paths resolve against the recipe's directory. Unknown keys, duplicate settings, nonfinite numbers and incompatible settings are errors. Inspecting a recipe validates and canonicalizes it without processing images.
 
-The App's **Analyze** action registers the lights and reports quality without writing a full aligned sequence. Review individual exposures in the assessment tab and choose Auto, Keep or Reject. This changes inclusion in processing; it never deletes originals. A complete run reassesses the original data using the current recipe, so an earlier report cannot silently apply stale transforms or thresholds. The report remains available if the minimum-retention safeguard stops the run.
+The App's **Analyze** action registers the lights and reports quality without writing a full aligned sequence. Review individual exposures in the assessment tab and choose Auto, Keep or Reject. This changes inclusion in processing; it never deletes originals. A complete run applies the current selection rules, then combines only retained frames. The report remains available if the minimum-retention safeguard stops the run.
+
+### Reusing analysis
+
+Supported runs write a disposable `analysis-cache.bin` and its `.sha256` checksum beside the report. The desktop automatically offers the previous run's cache to the engine; the CLI accepts the optional `--analysis-cache` argument above. Omitting it performs a fresh analysis. Historical reports without a cache remain usable and rebuild normally.
+
+Before a hit, the engine checks the ordered source and calibration paths and their contents, decoding and measurement/registration parameters, engine build, and actual compute backend. A hit reuses native star measurements, registration transforms and bounded temporal samples. Selection thresholds and Auto/Keep/Reject decisions are evaluated again; excluded frames contribute no samples to the final stack. Retained sources still need full-resolution decoding and resampling for combination. The progress display distinguishes source verification, analysis reuse and retained-frame resampling from measurement of a fresh sequence.
+
+Missing, corrupt, oversized or stale caches fall back to fresh analysis. Current reuse supports CPU translation, similarity, affine and unregistered workflows; Metal, distortion, sensor-pattern correction, CFA drizzle and independent-noise workflows currently perform fresh analysis. The report records `analysisReused`, `analysisCacheStatus` and `analysisCacheMessage`, so a fallback is auditable. Changing the actual backend, including automatic GPU promotion, also invalidates reuse.
 
 ### Frame review in the desktop App
 

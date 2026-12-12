@@ -6,30 +6,45 @@ struct DeepSkySettingsView: View {
     @ObservedObject var model: PhotonStackWorkspaceModel
     @Binding var expandedGroups: Set<String>
     var onEditProtection: () -> Void
+    var body: some View {
+        var settings = model.displayedDeepSkySettings
+        settings.lastReport = nil
+        settings.overrides = [:]
+        return DeepSkySettingsContent(model: model, expandedGroups: $expandedGroups, onEditProtection: onEditProtection,
+            schema: model.deepSkySchema, settings: settings, language: model.language,
+            expanded: expandedGroups,
+            canEditProtection: model.canRefinishDeepSkyMaster && model.project.deepSkySettings?.lastReport?.crop != nil,
+            processing: model.isProcessing)
+            .equatable()
+    }
+}
+
+/// Rendering depends on parameter values, not jobs, progress, previews or the
+/// large report carried by DeepSkySettings. Writes still go through the model.
+private struct DeepSkySettingsContent: View, Equatable {
+    let model: PhotonStackWorkspaceModel
+    @Binding var expandedGroups: Set<String>
+    var onEditProtection: () -> Void
+    let schema: DeepSkySchema?
+    let settings: DeepSkySettings
+    let language: AppLanguage
+    let expanded: Set<String>
+    let canEditProtection: Bool
+    let processing: Bool
     @State private var query = ""
     @State private var showAdvanced = false
-    private var chinese: Bool { model.language == .simplifiedChinese }
+    private var chinese: Bool { language == .simplifiedChinese }
     private var searching: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
-    private var fields: [DeepSkySchema.Field] {
-        (model.deepSkySchema?.fields ?? []).filter { field in
-            guard field.key != "selection.overrides" else { return false }
-            if searching {
-                return [field.label, field.chineseLabel, field.key, groupName(field.group)]
-                    .contains { $0.localizedStandardContains(query.trimmingCharacters(in: .whitespacesAndNewlines)) }
-            }
-            // A non-default value always stays discoverable, even in the concise view.
-            let modified = model.deepSkySettings.values[field.key].map { $0 != field.defaultValue } ?? false
-            return showAdvanced || modified || Self.commonKeys.contains(field.key)
-        }
-    }
-
-    private var groups: [String] {
-        var seen = Set<String>()
-        return fields.map(\.group).filter { seen.insert($0).inserted }
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.schema == rhs.schema && lhs.settings == rhs.settings &&
+            lhs.language == rhs.language && lhs.canEditProtection == rhs.canEditProtection &&
+            lhs.processing == rhs.processing && lhs.expanded == rhs.expanded
     }
 
     var body: some View {
+        let groups = DeepSkySettingsFields(fields: schema?.fields ?? [], values: settings.values,
+                                           query: query, advanced: showAdvanced, chinese: chinese).groups
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -51,15 +66,16 @@ struct DeepSkySettingsView: View {
                      : (chinese ? "显示常用参数和已修改的参数。" : "Showing common and modified settings."))
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if model.deepSkySchema == nil {
+            if schema == nil {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if fields.isEmpty {
+            } else if groups.isEmpty {
                 ContentUnavailableView(chinese ? "没有匹配的参数" : "No matching settings", systemImage: "magnifyingglass",
                                        description: Text(query))
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        ForEach(groups, id: \.self) { group in
+                        ForEach(groups) { section in
+                            let group = section.id
                             DisclosureGroup(isExpanded: Binding(
                                 get: { searching || expandedGroups.contains(group) },
                                 set: { if $0 { expandedGroups.insert(group) } else { expandedGroups.remove(group) } }
@@ -67,16 +83,16 @@ struct DeepSkySettingsView: View {
                                 VStack(alignment: .leading, spacing: 12) {
                                     Text(groupGuidance(group)).font(.caption).foregroundStyle(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
-                                    if group == "stack", model.deepSkySettings.values["stack.cfa-drizzle"] == "on" {
+                                    if group == "stack", settings.values["stack.cfa-drizzle"] == "on" {
                                         DisclosureGroup(chinese ? "CFA Drizzle 使用条件" : "CFA Drizzle requirements") {
                                             Text(chinese ? "需要足够的拍摄位移。采用平均合成，不剔除异常像素；缺失颜色不补洞，结果附逐色权重。去马赛克仅用于星点分析。" : "Requires sufficient dithering. Uses averaging without outlier rejection; missing colors remain invalid. Per-color weights are saved. Demosaicing is used only for star analysis.").font(.caption).foregroundStyle(.secondary)
                                         }
                                     }
-                                    ForEach(fields.filter { $0.group == group }) { field in
+                                    ForEach(section.fields) { field in
                                         fieldControl(field)
                                         if field.key == "background.exclusions" {
                                             Button(chinese ? "编辑保护区…" : "Edit regions on image…", action: onEditProtection)
-                                                .disabled(!model.canRefinishDeepSkyMaster || model.deepSkySettings.lastReport?.crop == nil)
+                                                .disabled(!canEditProtection)
                                                 .accessibilityIdentifier("background-protection.open")
                                         }
                                     }
@@ -89,11 +105,11 @@ struct DeepSkySettingsView: View {
                     }.padding(8)
                 }
             }
-        }.disabled(model.isProcessing)
+        }.disabled(processing)
     }
 
     private func groupGuidance(_ group: String) -> String {
-        if group == "stack", model.deepSkySettings.values["stack.cfa-drizzle"] == "on" {
+        if group == "stack", settings.values["stack.cfa-drizzle"] == "on" {
             return chinese ? "直接用彩色原片的采样点重建 RGB。请先校准亮场，并清空此处的暗场、偏置和平场路径。" : "Accumulate original CFA samples per color. Dithering is required; RGB weights are saved and missing colors remain invalid. Average only, without pixel rejection. Calibrate lights first in Calibration Management and clear master paths here. Demosaicing is used only for star analysis."
         }
         return switch group {
@@ -110,22 +126,9 @@ struct DeepSkySettingsView: View {
         }
     }
 
-    private static let commonKeys: Set<String> = [
-        "calibration.darks", "calibration.biases", "calibration.flats",
-        "decode.debayer", "decode.demosaic", "registration.mode",
-        "selection.apply", "selection.maximum-fwhm-ratio", "selection.maximum-eccentricity",
-        "selection.maximum-noise-ratio", "selection.minimum-kept",
-        "stack.cfa-drizzle", "stack.drizzle-scale", "stack.drizzle-pixfrac",
-        "stack.method", "stack.normalize-background", "stack.sigma-low", "stack.sigma-high",
-        "background.model", "background.exclusions", "background.polynomial-strength",
-        "background.grid-strength", "crop.coverage",
-        "denoise.multiscale-luminance", "denoise.multiscale-chroma", "denoise.background-strength",
-        "develop.curve", "develop.background", "develop.brightness", "develop.saturation",
-        "develop.lock-denoise-stretch", "develop.color-transfer", "output.save-denoise-stages"
-    ]
 
     private func binding(_ field: DeepSkySchema.Field) -> Binding<String> {
-        Binding(get: { model.deepSkySettings.values[field.key] ?? field.defaultValue }, set: { model.setDeepSkyValue($0, for: field.key) })
+        Binding(get: { settings.values[field.key] ?? field.defaultValue }, set: { model.setDeepSkyValue($0, for: field.key) })
     }
     @ViewBuilder private func fieldControl(_ field: DeepSkySchema.Field) -> some View {
         let title = chinese ? field.chineseLabel : field.label
@@ -139,9 +142,9 @@ struct DeepSkySettingsView: View {
             } else if field.type == "choice" {
                 Picker(title, selection: binding(field)) {
                     ForEach(field.choices, id: \.self) { choice in
-                        Text(model.language.deepSkyChoiceTitle(choice, field: field)).tag(choice)
+                        Text(language.deepSkyChoiceTitle(choice, field: field)).tag(choice)
                             .disabled(field.key == "denoise.noise-model" && choice == "independent-luminance" &&
-                                model.deepSkySchema.map { model.deepSkySettings.effectiveValue("stack.method", schema: $0) } != "sigma")
+                                schema.map { settings.effectiveValue("stack.method", schema: $0) } != "sigma")
                     }
                 }.labelsHidden().frame(width: 260)
             } else {
@@ -152,7 +155,7 @@ struct DeepSkySettingsView: View {
             }
             Spacer(minLength: 0)
         }.accessibilityIdentifier(field.key)
-            .disabled(model.deepSkySchema.map { !model.deepSkySettings.fieldIsApplicable(field.key, schema: $0) } ?? false)
+            .disabled(schema.map { !settings.fieldIsApplicable(field.key, schema: $0) } ?? false)
             .help(field.key == "output.save-denoise-stages"
                 ? (chinese ? "默认关闭，节省磁盘空间。开启后额外保存各个已启用降噪阶段的全尺寸 FITS，供排查涂抹和噪点使用；不改变处理效果。线性母片、背景校正图和最终成片始终保留。"
                     : "Off by default to save disk space. Saves full-size FITS for each enabled denoising stage for diagnosis; does not change processing. The linear master, background-corrected image and final result are always retained.")
@@ -181,6 +184,56 @@ struct DeepSkySettingsView: View {
         }
     }
     private func groupName(_ group: String) -> String {
+        DeepSkySettingsFields.groupName(group, chinese: chinese)
+    }
+}
+
+/// Build sections once per parameter update, retaining schema order. In
+/// particular, a group must not re-filter all fields and re-read asset settings.
+struct DeepSkySettingsFields {
+    struct Group: Identifiable {
+        let id: String
+        var fields: [DeepSkySchema.Field]
+    }
+    let groups: [Group]
+
+    init(fields: [DeepSkySchema.Field], values: [String: String], query: String, advanced: Bool, chinese: Bool) {
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        var sections: [Group] = []
+        var positions: [String: Int] = [:]
+        for field in fields where field.key != "selection.overrides" {
+            let included: Bool
+            if !search.isEmpty {
+                included = [field.label, field.chineseLabel, field.key, Self.groupName(field.group, chinese: chinese)]
+                    .contains { $0.localizedStandardContains(search) }
+            } else {
+                included = advanced || values[field.key].map { $0 != field.defaultValue } == true || Self.commonKeys.contains(field.key)
+            }
+            guard included else { continue }
+            if let position = positions[field.group] { sections[position].fields.append(field) }
+            else {
+                positions[field.group] = sections.count
+                sections.append(Group(id: field.group, fields: [field]))
+            }
+        }
+        groups = sections
+    }
+
+    private static let commonKeys: Set<String> = [
+        "calibration.darks", "calibration.biases", "calibration.flats",
+        "decode.debayer", "decode.demosaic", "registration.mode",
+        "selection.apply", "selection.maximum-fwhm-ratio", "selection.maximum-eccentricity",
+        "selection.maximum-noise-ratio", "selection.minimum-kept",
+        "stack.cfa-drizzle", "stack.drizzle-scale", "stack.drizzle-pixfrac",
+        "stack.method", "stack.normalize-background", "stack.sigma-low", "stack.sigma-high",
+        "background.model", "background.exclusions", "background.polynomial-strength",
+        "background.grid-strength", "crop.coverage",
+        "denoise.multiscale-luminance", "denoise.multiscale-chroma", "denoise.background-strength",
+        "develop.curve", "develop.background", "develop.brightness", "develop.saturation",
+        "develop.lock-denoise-stretch", "develop.color-transfer", "output.save-denoise-stages"
+    ]
+
+    static func groupName(_ group: String, chinese: Bool) -> String {
         guard chinese else { return group.capitalized }
         return ["calibration": "暗场、偏置与平场校准", "decode": "FITS 与 RAW 解码", "registration": "星点对齐", "stack": "堆栈与像素剔除", "selection": "整帧质量筛选", "background": "背景校正", "crop": "覆盖率裁边", "denoise": "结构保护降噪", "develop": "色彩与显影", "output": "输出文件"][group] ?? group
     }

@@ -14,8 +14,14 @@ if pgrep -f '/PhotonStackQualityQA.app/Contents/MacOS/PhotonStackQualityQA$' >/d
 fi
 qa_cli="$qa_root/build/release/apps/PhotonStackCLI/photonstack"
 [[ -x "$qa_cli" ]] || { echo 'Build the CLI first.' >&2; exit 1; }
-swift build --package-path "$qa_root" --product PhotonStackQualityQA
-qa_bin="$(swift build --package-path "$qa_root" --show-bin-path)/PhotonStackQualityQA"
+# A preserved baseline can supply its already-built executable. It is still
+# staged into a separate QA bundle; the production app is never replaced.
+qa_bin="${PHOTONSTACK_QA_EXECUTABLE:-}"
+if [[ -z "$qa_bin" ]]; then
+  swift build --package-path "$qa_root" --product PhotonStackQualityQA
+  qa_bin="$(swift build --package-path "$qa_root" --show-bin-path)/PhotonStackQualityQA"
+fi
+[[ -x "$qa_bin" ]] || { echo 'QA executable is missing.' >&2; exit 1; }
 mkdir -p "$qa_root/artifacts"
 qa_run="$(mktemp -d "$qa_root/artifacts/quality-qa-XXXXXXXX")"
 qa_bundle="$qa_run/PhotonStackQualityQA.app"
@@ -24,6 +30,9 @@ cp "$qa_bin" "$qa_bundle/Contents/MacOS/PhotonStackQualityQA"
 cp "$qa_cli" "$qa_bundle/Contents/MacOS/photonstack"
 cp "$qa_root/tools/PhotonStackQualityQA/Info.plist" "$qa_bundle/Contents/Info.plist"
 plutil -insert PhotonStackQADataRoot -string "$qa_run/data" "$qa_bundle/Contents/Info.plist"
+# Default Foundation paths are isolated as well as explicit repositories.
+mkdir -p "$qa_run/data/user" "$qa_run/data/tmp"
+plutil -insert LSEnvironment -json "{\"CFFIXED_USER_HOME\":\"$qa_run/data/user\",\"TMPDIR\":\"$qa_run/data/tmp/\",\"PHOTONSTACK_CALIBRATION_LIBRARY\":\"$qa_run/data/calibration-library\"}" "$qa_bundle/Contents/Info.plist"
 codesign --force --sign - "$qa_bundle"
 echo "$qa_bundle"
 if [[ "$qa_mode" == run ]]; then /usr/bin/open -n "$qa_bundle"; fi

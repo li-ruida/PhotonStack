@@ -165,6 +165,78 @@ func deepSkyReviewRAWMatchesFullResolutionDecodeAndStretch() async throws {
 }
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"] != nil)) @MainActor
+func workspaceFITSRapidSelectionConvertsSettledFramesAndClearsFailedPixels() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("FITSBrowsing-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let inputs = (0...5).map { root.appendingPathComponent("frame-\($0).fits") }
+    for (i, url) in inputs.enumerated() { try writeDeepSkyTestLight(url, frame: i, bayer: true) }
+    let calls = root.appendingPathComponent("calls")
+    let engine = root.appendingPathComponent("renderer")
+    let cli = try #require(ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"])
+    try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("real-cli"),
+                                              withDestinationURL: URL(fileURLWithPath: cli))
+    let script = """
+    #!/bin/sh
+    basename "$3" >> calls
+    exec ./real-cli "$@"
+    """
+    try script.write(to: engine, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+    let service = CLIProcessingService(executableURL: engine, workingDirectoryURL: root)
+    let model = PhotonStackWorkspaceModel(autosaveEnabled: false, processingService: service, previewDirectory: root)
+    let store = DeepSkyReviewPreviewStore()
+    let interaction = CanvasInteractionController()
+    func canvas(_ input: URL) -> some View {
+        WorkspaceFITSPreview(model: model, previews: store, curves: model.interactiveCurve, input: input,
+                             magnification: .constant(1), fitToWindow: .constant(false))
+            .environment(\.canvasInteraction, interaction)
+            .frame(width: 280, height: 200)
+    }
+    let host = NSHostingView(rootView: canvas(inputs[0]))
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 280, height: 200), styleMask: .borderless,
+                          backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = host
+    defer { window.contentView = nil; window.close() }
+    func waitFor(_ ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(8)
+        repeat {
+            host.layoutSubtreeIfNeeded()
+            if ready() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        } while ContinuousClock.now < deadline
+        try #require(ready())
+    }
+    func attempts() -> [String] {
+        (try? String(contentsOf: calls, encoding: .utf8))?.split(separator: "\n").map(String.init) ?? []
+    }
+    try await waitFor { interaction.imageSize.width == 64 }
+    // Prime a warm navigation, then move the same canvas through adjacent
+    // panel children (the owner ID and the hosting window stay the same).
+    _ = try await store.load(inputs[0].path, model: model, browsing: true)
+    for url in inputs.dropFirst() {
+        host.rootView = canvas(url)
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(12))
+    }
+    try await waitFor { store.cachedURL(inputs[5].path, model: model) != nil && interaction.imageSize.width == 64 }
+    #expect(attempts() == [inputs[0].lastPathComponent, inputs[5].lastPathComponent])
+
+    let missing = root.appendingPathComponent("missing.fits")
+    host.rootView = canvas(missing)
+    try await waitFor { attempts().last == missing.lastPathComponent && !interaction.loading }
+    #expect(interaction.imageSize == .zero)
+    func hasImage(_ view: NSView) -> Bool {
+        (view as? NativePreviewImageView)?.displayedPixels != nil || view.subviews.contains(where: hasImage)
+    }
+    #expect(!hasImage(host))
+    host.rootView = canvas(inputs[0])
+    try await waitFor { interaction.imageSize.width == 64 }
+    #expect(attempts().count == 3)
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"] != nil)) @MainActor
 func deepSkyReviewPreviewPreservesOriginalResolutionAndEditorState() async throws {
     let cli = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"]))
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("PhotonStackReviewTest-\(UUID().uuidString)")
@@ -196,6 +268,15 @@ func deepSkyReviewPreviewPreservesOriginalResolutionAndEditorState() async throw
     try writeDeepSkyTestLight(input, frame: 3, bayer: true)
     let revised = try await store!.load(input.path, model: model)
     #expect(revised != mono)
+    let modified = try #require(FileManager.default.attributesOfItem(atPath: input.path)[.modificationDate] as? Date)
+    try original.write(to: input, options: .atomic)
+    try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: input.path)
+    #expect(store!.cachedURL(input.path, model: model) == nil)
+    let replaced = try await store!.load(input.path, model: model)
+    #expect(replaced != revised)
+    store!.invalidate(input.path, model: model)
+    #expect(!FileManager.default.fileExists(atPath: replaced.path))
+    #expect(store!.cachedURL(input.path, model: model) == nil)
     store = nil
     #expect(!FileManager.default.fileExists(atPath: preview.deletingLastPathComponent().path))
 }
@@ -428,6 +509,8 @@ func deepSkyAppWorkflowMatchesCLIAndReopensRecipe() async throws {
     await model.runDeepSkyWorkflow(analyzeOnly: true)
     #expect(model.errorMessage == nil)
     #expect(model.deepSkySettings.lastReport?.selectedCount == inputs.count)
+    let analysisCache = try #require(model.deepSkySettings.lastReport?.analysisCache)
+    #expect(FileManager.default.fileExists(atPath: analysisCache))
     #expect(model.journeyAnalysisIsCurrent)
     #expect(!model.journeyResultIsCurrent)
     #expect(model.journeyKeptCount == inputs.count)
@@ -435,6 +518,8 @@ func deepSkyAppWorkflowMatchesCLIAndReopensRecipe() async throws {
     #expect(model.errorMessage == nil)
     let report = try #require(model.deepSkySettings.lastReport)
     #expect(report.success && !report.analysisOnly)
+    #expect(report.analysisReused == true)
+    #expect(report.analysisCache == analysisCache)
     #expect(model.journeyResultIsCurrent)
     #expect(report.crop?.width == 64 && report.crop?.height == 64)
     #expect(report.masterSHA256?.count == 64)

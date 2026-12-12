@@ -19,8 +19,10 @@ struct SerImportView:View {
         return value.isValid(total:info.frames) ? value:nil
     }
     var body:some View {
-        VStack(alignment:.leading,spacing:14) {
-            Text(zh ? "导入 SER 视频":"Import SER video").font(.headline)
+        ToolSheetShell(id: "ser-import", title: zh ? "导入 SER 视频" : "Import SER video",
+                       size: .compact, chinese: zh, onClose: { dismiss() }, header: { EmptyView() }) {
+            ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
             Text(zh ? "将视频逐帧转为 FITS，并加入当前项目。原视频不变。":"Extract FITS frames into the current project, retaining pixel codes, Bayer pattern and available per-frame UTC times. The original video is preserved.").font(.callout).foregroundStyle(.secondary)
             Button(zh ? "选择 SER 文件…":"Choose SER…") {
                 let panel=NSOpenPanel();panel.allowsMultipleSelection=false
@@ -44,10 +46,13 @@ struct SerImportView:View {
                 }
                 Text(zh ? "每次最多导入 10000 帧。导入后可校准、筛片和堆栈。":"Up to 10000 frames per import. Review, select and stack them in the workspace. Extraction does not perform sensor calibration.").font(.caption).foregroundStyle(.secondary)
             }
-            if let error {ProcessingErrorNotice(message:error,chinese:zh)}
-            ToolActionBar {
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } footer: {
+            VStack(alignment: .leading, spacing: 8) {
+            if let error { StatusBanner(kind: .error, message: error, chinese: zh) }
+            HStack {
                 Spacer()
-                Button(zh ? "取消":"Cancel") {dismiss()}.keyboardShortcut(.cancelAction)
                 Button(zh ? "导出并导入…":"Extract & import…") {
                     guard let options else{return}
                     let panel=NativeFilePanels.makeBatchOutputDirectoryPanel(message:zh ? "选择存放 FITS 序列的目录":"Choose a parent folder for the FITS sequence")
@@ -55,8 +60,10 @@ struct SerImportView:View {
                     let output=parent.appendingPathComponent("SER-"+UUID().uuidString.prefix(8))
                     model.startSERImport(options,output:output);dismiss()
                 }.disabled(options==nil || inspecting || model.hasActiveProcessing).toolPrimaryAction().accessibilityIdentifier("ser.import")
+                    .help(model.hasActiveProcessing ? (zh ? "任务进行中" : "A task is running") : options == nil ? (zh ? "请选择文件并填写有效的抽帧范围" : "Choose a file and a valid frame range") : (zh ? "导出并导入（Return）" : "Extract & import (Return)"))
             }
-        }.padding(24).frame(width:580)
+            }
+        }
         .task(id:(input?.path ?? "")+":"+byteOrder) {
             guard let input else{return};info=nil;inspecting=true;defer{inspecting=false}
             do {

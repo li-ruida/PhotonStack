@@ -49,6 +49,25 @@ int main() {
         require(b.pixels[i+3]==1);
     }
     require(eb<ea*.5);
+    // The mono and RGB specializations use the same order and clamp as
+    // opaque RGBA, including signed values and a fractional transform.
+    for (unsigned channels : {1U, 3U}) {
+        ImageBuffer plane;
+        plane.width = source.width; plane.height = source.height; plane.channels = channels;
+        plane.pixels.resize(plane.sampleCount());
+        for (std::size_t p = 0; p < source.pixelCount(); ++p)
+            std::copy_n(source.pixels.data() + p * 4, channels, plane.pixels.data() + p * channels);
+        const auto warped = sharp.applySimilarity(plane, transform);
+        require(warped.pixels.size() == plane.pixels.size());
+        for (std::size_t p = 0; p < plane.pixelCount(); ++p)
+            for (unsigned c = 0; c < channels; ++c)
+                require(warped.pixels[p * channels + c] == b.pixels[p * 4 + c]);
+    }
+    for (auto index : {std::size_t(0), std::size_t(4095), std::size_t(4096), source.sampleCount() - 1}) {
+        auto corrupt = source;
+        corrupt.pixels[index] = std::numeric_limits<float>::infinity();
+        require(sharp.applySimilarity(corrupt, transform).empty());
+    }
     require(sharp.renderSimilarityRows(source,transform,[&](std::uint32_t y,const float* row,std::size_t n){
         for(std::size_t i=0;i<n;++i) require(row[i]==b.pixels[y*n+i]);
         return true;

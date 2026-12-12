@@ -32,6 +32,7 @@ class Stretch {
   public:
     StretchResult apply(const ImageBuffer& image, const StretchOptions& options) const;
     StretchResult applyAuto(const ImageBuffer& image, const AutoStretchOptions& options = {}) const;
+    StretchResult applyAuto(ImageBuffer&& image, const AutoStretchOptions& options = {}) const;
     StretchOptions estimateAuto(const ImageBuffer& image, const AutoStretchOptions& options = {}) const;
 };
 

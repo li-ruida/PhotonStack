@@ -26,13 +26,14 @@ struct AdjustmentsInspectorSection: View {
                         selectedTab = tab
                     } label: {
                         Text(tab.shortTitle(chinese: chinese))
-                            .font(.system(size: 12, weight: selectedTab == tab ? .semibold : .regular))
+                            .font(.callout.weight(selectedTab == tab ? .semibold : .regular))
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(selectedTab == tab ? .primary : .secondary)
                             .frame(maxWidth: .infinity, minHeight: 28)
                             .contentShape(Rectangle())
                             .overlay(alignment: .bottom) {
                                 if selectedTab == tab {
-                                    Capsule().fill(Color.accentColor).frame(width: 22, height: 2)
+                                    Capsule().fill(PhotonStackTheme.accent).frame(width: 22, height: 2)
                                 }
                             }
                     }
@@ -55,12 +56,16 @@ struct AdjustmentsInspectorSection: View {
                 Text(chinese ? "请选择可读取的图像或图像图层。" : "Select an available image or image layer.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if selectedTab != .basic && selectedTab != .composition {
+            if selectedTab != .basic {
                 PhotoDraftNotice(draft: photoDraft, chinese: chinese) { selectedTab = .basic }
             }
             selectedContent
-                .disabled(!model.canModifyProcessingConfiguration ||
-                          (selectedTab != .export && (!model.canProcessCurrentInput || model.editGraphNeedsReplay)))
+                .disabled(selectedTab != .advanced &&
+                          (!model.canModifyProcessingConfiguration || !model.canProcessCurrentInput || model.editGraphNeedsReplay))
+                .help(model.canModifyProcessingConfiguration
+                      ? (model.editGraphNeedsReplay ? (chinese ? "请先重放编辑历史" : "Replay the edit history first")
+                         : (chinese ? "调整当前图像" : "Adjust the current image"))
+                      : (chinese ? "任务进行中" : "A task is running"))
         }
         .controlSize(.small)
 
@@ -69,17 +74,15 @@ struct AdjustmentsInspectorSection: View {
     @ViewBuilder
     private var selectedContent: some View {
         switch selectedTab {
-        case .basic, .composition:
+        case .basic:
             if let input = model.currentInputURL {
-                PhotoAdjustmentEditor(model: model, input: input, draft: photoDraft, composition: selectedTab == .composition)
+                PhotoAdjustmentEditor(model: model, input: input, draft: photoDraft)
                     .id(input)
             }
         case .curves:
             HistogramCurvesSection(model: model, parameters: $parameters)
         case .detail:
             ParametersSection(parameters: $parameters, model: model, tool: $detailTool)
-        case .export:
-            ExportSettingsSection(model: model)
         case .advanced:
             AdvancedProcessingSection(model: model, parameters: $parameters, settings: advanced)
         }
@@ -87,27 +90,23 @@ struct AdjustmentsInspectorSection: View {
 }
 
 private enum AdjustmentInspectorTab: String, CaseIterable {
-    case basic, curves, detail, composition, advanced, export
+    case basic, curves, detail, advanced
 
     func title(chinese: Bool) -> String {
         switch self {
         case .basic: chinese ? "明暗与色彩" : "Light & color"
         case .curves: chinese ? "直方图 / 曲线" : "Histogram / curves"
         case .detail: chinese ? "细节与星点" : "Detail & stars"
-        case .composition: chinese ? "裁切与旋转" : "Crop & rotate"
         case .advanced: chinese ? "高级处理" : "Advanced"
-        case .export: chinese ? "导出设置" : "Export settings"
         }
     }
 
     func shortTitle(chinese: Bool) -> String {
         switch self {
-        case .basic: chinese ? "调色" : "Tone"
+        case .basic: chinese ? "基础" : "Basic"
         case .curves: chinese ? "曲线" : "Curves"
         case .detail: chinese ? "细节" : "Detail"
-        case .composition: chinese ? "构图" : "Crop"
-        case .advanced: chinese ? "高级" : "Tools"
-        case .export: chinese ? "导出" : "Export"
+        case .advanced: chinese ? "高级" : "Advanced"
         }
     }
 }
@@ -131,6 +130,8 @@ private struct ParametersSection: View {
     @Binding var parameters: ProcessingParameters
     @ObservedObject var model: PhotonStackWorkspaceModel
     @Binding var tool: DetailTool
+    private let defaults = ProcessingParameters()
+    private var resetLabel: String { model.language == .simplifiedChinese ? "重置" : "Reset" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -139,26 +140,34 @@ private struct ParametersSection: View {
             }
             switch tool {
             case .stretch:
-                ParameterSlider(title: model.localized(.targetBackground), value: $parameters.stretchTargetBackground, range: 0.05...0.65)
+                ParameterSlider(title: model.localized(.targetBackground), value: $parameters.stretchTargetBackground, range: 0.05...0.65,
+                                resetValue: defaults.stretchTargetBackground, resetLabel: resetLabel)
                     .accessibilityIdentifier("parameters.stretch-target")
             case .denoise:
-                ParameterSlider(title: model.localized(.denoiseParameter), value: $parameters.denoiseAmount, range: 0...1)
-                ParameterSlider(title: model.localized(.chromaDenoiseParameter), value: $parameters.denoiseChromaAmount, range: 0...1)
+                ParameterSlider(title: model.localized(.denoiseParameter), value: $parameters.denoiseAmount, range: 0...1,
+                                resetValue: defaults.denoiseAmount, resetLabel: resetLabel)
+                ParameterSlider(title: model.localized(.chromaDenoiseParameter), value: $parameters.denoiseChromaAmount, range: 0...1,
+                                resetValue: defaults.denoiseChromaAmount, resetLabel: resetLabel)
                 Stepper("\(model.localized(.denoiseRadius))  \(parameters.denoiseRadius)", value: $parameters.denoiseRadius, in: 1...8)
             case .sharpen:
-                ParameterSlider(title: model.localized(.sharpenParameter), value: $parameters.sharpenAmount, range: 0...1)
+                ParameterSlider(title: model.localized(.sharpenParameter), value: $parameters.sharpenAmount, range: 0...1,
+                                resetValue: defaults.sharpenAmount, resetLabel: resetLabel)
                 Stepper("\(model.localized(.sharpenRadius))  \(parameters.sharpenRadius)", value: $parameters.sharpenRadius, in: 1...8)
             case .contrast:
-                ParameterSlider(title: model.localized(.localContrast), value: $parameters.localContrastAmount, range: 0...1)
+                ParameterSlider(title: model.localized(.localContrast), value: $parameters.localContrastAmount, range: 0...1,
+                                resetValue: defaults.localContrastAmount, resetLabel: resetLabel)
                 Stepper("\(model.localized(.contrastRadius))  \(parameters.localContrastRadius)", value: $parameters.localContrastRadius, in: 1...64)
             case .stars:
-                ParameterSlider(title: model.localized(.starReduction), value: $parameters.starReductionAmount, range: 0...1)
+                ParameterSlider(title: model.localized(.starReduction), value: $parameters.starReductionAmount, range: 0...1,
+                                resetValue: defaults.starReductionAmount, resetLabel: resetLabel)
                 Toggle(model.localized(.profileAwareStars), isOn: $parameters.profileAwareStarReduction)
                 Toggle(model.localized(.edgeAwareStars), isOn: $parameters.edgeAwareStarReduction)
             case .coma:
-                ParameterSlider(title: model.localized(.comaReduction), value: $parameters.comaReductionAmount, range: 0...1)
+                ParameterSlider(title: model.localized(.comaReduction), value: $parameters.comaReductionAmount, range: 0...1,
+                                resetValue: defaults.comaReductionAmount, resetLabel: resetLabel)
                 Stepper("\(model.localized(.comaRadius))  \(parameters.comaReductionRadius)", value: $parameters.comaReductionRadius, in: 2...16)
-                ParameterSlider(title: model.localized(.comaEccentricity), value: $parameters.comaReductionEccentricity, range: 0.1...0.9)
+                ParameterSlider(title: model.localized(.comaEccentricity), value: $parameters.comaReductionEccentricity, range: 0.1...0.9,
+                                resetValue: defaults.comaReductionEccentricity, resetLabel: resetLabel)
                 Toggle(model.localized(.edgeAwareComa), isOn: $parameters.edgeAwareComaReduction)
             }
             Button(model.language == .simplifiedChinese ? "应用" + model.localized(tool.name) : "Apply " + model.localized(tool.name)) {
@@ -171,75 +180,12 @@ private struct ParametersSection: View {
                 case .coma: model.startReduceComaPreview()
                 }
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.bordered)
             .accessibilityIdentifier("finish.apply-detail")
             Divider()
             Stepper("\(model.localized(.previewWidth))  \(parameters.previewWidth) px", value: $parameters.previewWidth, in: 320...4096, step: 256)
         }
-    }
-}
-
-private struct ExportSettingsSection: View {
-    @ObservedObject var model: PhotonStackWorkspaceModel
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(model.localized(.exportSettingsSection))
-                .font(.headline)
-
-            Picker(
-                model.localized(.exportBitDepth),
-                selection: Binding(
-                    get: { model.exportOptions.bitDepth },
-                    set: { model.setExportBitDepth($0) }
-                )
-            ) {
-                ForEach(ExportBitDepth.allCases) { bitDepth in
-                    Text(model.exportBitDepthName(bitDepth))
-                        .tag(bitDepth)
-                }
-            }
-            .pickerStyle(.segmented)
-
-            Picker(
-                model.localized(.exportColorSpace),
-                selection: Binding(
-                    get: { model.exportOptions.colorSpace },
-                    set: { model.setExportColorSpace($0) }
-                )
-            ) {
-                ForEach(ExportColorSpace.allCases) { colorSpace in
-                    Text(model.exportColorSpaceName(colorSpace))
-                        .tag(colorSpace)
-                }
-            }
-            .pickerStyle(.menu)
-
-            ParameterSlider(
-                title: model.localized(.jpegQuality),
-                value: Binding(
-                    get: { model.exportOptions.jpegQuality },
-                    set: { model.setExportJPEGQuality($0) }
-                ),
-                range: 0.1...1.0
-            )
-
-            Picker(model.language == .simplifiedChinese ? "FITS 数值" : "FITS values", selection: Binding(
-                get: { model.exportOptions.fitsValueMode }, set: { model.setFITSValueMode($0) }
-            )) {
-                Text(model.language == .simplifiedChinese ? "显示范围" : "Display range").tag(FITSValueMode.display)
-                Text(model.language == .simplifiedChinese ? "原始数值" : "Scientific values").tag(FITSValueMode.scientific)
-            }
-            #if os(macOS)
-            Button(model.localized(.exportAction)) {
-                if let output = NativeFilePanels.exportImageURL(message: model.localized(.exportImageMessage)) {
-                    model.startExportCurrentImage(to: output)
-                }
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(!model.canExportCurrentImage)
-            #endif
-        }
+        .monospacedDigit()
     }
 }
 
@@ -253,16 +199,12 @@ private struct HistogramCurvesSection: View {
             Text(model.localized(.histogramCurvesSection))
                 .font(.headline)
 
-            Picker(
-                model.localized(.curveChannel),
-                selection: $parameters.curveChannel
-            ) {
-                ForEach(CurveChannel.allCases) { channel in
-                    Text(model.curveChannelName(channel))
-                        .tag(channel)
-                }
+            ViewThatFits(in: .horizontal) {
+                channelPicker
+                    .pickerStyle(.segmented)
+                    .fixedSize(horizontal: true, vertical: false)
+                channelPicker.pickerStyle(.menu)
             }
-            .pickerStyle(.segmented)
             .onChange(of: parameters.curveChannel) { _, _ in
                 model.startCurvePreview()
             }
@@ -323,35 +265,30 @@ private struct HistogramCurvesSection: View {
                     Text("\(model.language == .simplifiedChinese ? "最大" : "max") \(histogram.maximum, format: .number.precision(.fractionLength(3)))")
                 }
                 .font(.caption2)
+                .monospacedDigit()
                 .foregroundStyle(.secondary)
             }
 
-            HStack {
-                Button(model.localized(.refreshHistogram)) {
-                    model.startRefreshHistogram()
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    refreshHistogramButton
+                    previewCurveButton
+                    applyCurveButton
+                    Spacer(minLength: 0)
+                    resetCurveButton
                 }
-                .disabled(model.canProcessCurrentInput == false || model.isProcessing)
-
-                Button(model.localized(.previewAction)) {
-                    model.startCurvePreview()
+                .fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        refreshHistogramButton
+                        previewCurveButton
+                    }
+                    HStack {
+                        applyCurveButton
+                        Spacer(minLength: 0)
+                        resetCurveButton
+                    }
                 }
-                .disabled(model.canProcessCurrentInput == false || model.isProcessing)
-
-                Button(model.localized(.applyCurve)) {
-                    model.startApplyCurve()
-                }
-                .disabled(model.canProcessCurrentInput == false || model.isProcessing)
-
-                Spacer()
-
-                Button {
-                    model.resetCurveEditor()
-                    selectedCurvePointID = parameters.curveEditorPoints[1].id
-                } label: {
-                    Label(model.localized(.resetAction), systemImage: "arrow.counterclockwise")
-                        .labelStyle(.iconOnly)
-                }
-                .help(model.localized(.resetAction))
             }
             .buttonStyle(.bordered)
 
@@ -449,6 +386,40 @@ private struct HistogramCurvesSection: View {
             }
         }
     }
+
+    private var channelPicker: some View {
+        Picker(model.localized(.curveChannel), selection: $parameters.curveChannel) {
+            ForEach(CurveChannel.allCases) { channel in
+                Text(model.curveChannelName(channel)).tag(channel)
+            }
+        }
+    }
+
+    private var refreshHistogramButton: some View {
+        Button(model.localized(.refreshHistogram)) { model.startRefreshHistogram() }
+            .disabled(!model.canProcessCurrentInput || model.isProcessing)
+    }
+
+    private var previewCurveButton: some View {
+        Button(model.localized(.previewAction)) { model.startCurvePreview() }
+            .disabled(!model.canProcessCurrentInput || model.isProcessing)
+    }
+
+    private var applyCurveButton: some View {
+        Button(model.localized(.applyCurve)) { model.startApplyCurve() }
+            .disabled(!model.canProcessCurrentInput || model.isProcessing)
+    }
+
+    private var resetCurveButton: some View {
+        Button {
+            model.resetCurveEditor()
+            selectedCurvePointID = parameters.curveEditorPoints[1].id
+        } label: {
+            Label(model.localized(.resetAction), systemImage: "arrow.counterclockwise")
+                .labelStyle(.iconOnly)
+        }
+        .help(model.localized(.resetAction))
+    }
 }
 
 private struct CurveEditorView: View {
@@ -466,10 +437,10 @@ private struct CurveEditorView: View {
 
             ZStack {
                 RoundedRectangle(cornerRadius: 6)
-                    .fill(.quaternary)
+                    .fill(PhotonStackTheme.scopeWell)
                     .overlay {
                         RoundedRectangle(cornerRadius: 6)
-                            .stroke(.secondary.opacity(0.22), lineWidth: 1)
+                            .stroke(PhotonStackTheme.hairline, lineWidth: 0.5)
                     }
                     .contentShape(Rectangle())
                     .gesture(
@@ -481,7 +452,7 @@ private struct CurveEditorView: View {
 
                 Group {
                     gridPath(in: size)
-                        .stroke(.secondary.opacity(0.22), style: StrokeStyle(lineWidth: 1, dash: [3, 4]))
+                        .stroke(PhotonStackTheme.histogramStroke.opacity(0.3), style: StrokeStyle(lineWidth: 0.5, dash: [3, 4]))
 
                     if let snapshot, snapshot.bins.isEmpty == false {
                         let maximum = max(snapshot.bins.max() ?? 1, 1)
@@ -500,7 +471,7 @@ private struct CurveEditorView: View {
                             path.addLine(to: CGPoint(x: width, y: height))
                             path.closeSubpath()
                         }
-                        .fill(Color.accentColor.opacity(0.45))
+                        .fill(PhotonStackTheme.histogramFill)
 
                         Path { path in
                             let width = size.width
@@ -518,15 +489,11 @@ private struct CurveEditorView: View {
                                 }
                             }
                         }
-                        .stroke(Color.accentColor, lineWidth: 1.5)
-                    } else {
-                        Text(model.language == .simplifiedChinese ? "直方图" : "Histogram")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        .stroke(PhotonStackTheme.histogramStroke, lineWidth: 1)
                     }
 
                     referencePath(in: size)
-                        .stroke(.secondary.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                        .stroke(PhotonStackTheme.histogramStroke.opacity(0.5), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
 
                     curvePath(points: points, in: size)
                         .stroke(channelColor.opacity(0.95), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
@@ -537,13 +504,12 @@ private struct CurveEditorView: View {
                 ForEach(points) { point in
                     let selected = point.id == selectedPointID
                     Circle()
-                        .fill(selected ? channelColor : Color.primary)
-                        .frame(width: selected ? 15 : 12, height: selected ? 15 : 12)
+                        .fill(selected ? channelColor : PhotonStackTheme.scopeWell)
+                        .frame(width: 9, height: 9)
                         .overlay {
                             Circle()
-                                .stroke(Color.primary.opacity(selected ? 0.32 : 0.18), lineWidth: 2)
+                                .stroke(channelColor, lineWidth: 1)
                         }
-                        .shadow(radius: 2, y: 1)
                         .frame(width: 22, height: 22)
                         .contentShape(Rectangle())
                         .gesture(
@@ -562,6 +528,25 @@ private struct CurveEditorView: View {
                                 }
                         )
                         .position(position(for: point, in: size))
+                        .zIndex(1)
+                }
+
+                if snapshot?.bins.isEmpty != false {
+                    Button {
+                        model.startRefreshHistogram()
+                    } label: {
+                        Text(model.language == .simplifiedChinese ? "无直方图 · 点击刷新" : "No histogram · Click to refresh")
+                            .font(.caption)
+                            .foregroundStyle(PhotonStackTheme.canvasTextSecondary)
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 22)
+                            .background(PhotonStackTheme.scopeWell, in: RoundedRectangle(cornerRadius: 4))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!model.canProcessCurrentInput || model.isProcessing)
+                    .help(model.localized(.refreshHistogram))
+                    // Keep the central default handle unobscured and draggable.
+                    .offset(y: 24)
                 }
             }
             .coordinateSpace(name: "curve-editor")
@@ -583,15 +568,15 @@ private struct CurveEditorView: View {
     private var channelColor: Color {
         switch parameters.curveChannel {
         case .rgb:
-            return .accentColor
+            return PhotonStackTheme.canvasText
         case .red:
-            return .red
+            return PhotonStackTheme.channelRed
         case .green:
-            return .green
+            return PhotonStackTheme.channelGreen
         case .blue:
-            return .blue
+            return PhotonStackTheme.channelBlue
         case .luminance:
-            return .primary
+            return PhotonStackTheme.canvasText
         }
     }
 
@@ -732,126 +717,4 @@ private struct CurveEditorView: View {
         let dy = point.output - output
         return dx * dx + dy * dy
     }
-}
-
-struct ParameterSlider: View {
-    let title: String
-    @Binding var value: Double
-    let range: ClosedRange<Double>
-
-    var continuous = false
-    var resetValue: Double? = nil
-    var resetLabel = "Reset"
-    var fractionLength: ClosedRange<Int> = 2...2
-    @State private var dragValue: Double?
-    @FocusState private var editingNumber: Bool
-    @FocusState private var trackFocused: Bool
-    @Environment(\.layoutDirection) private var direction
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Text(title)
-                .font(.system(size: 11))
-                .frame(width: 84, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-            track
-                .disabled(range.lowerBound == range.upperBound)
-
-            TextField(title, value: Binding(
-                get: { dragValue ?? value },
-                set: { if $0.isFinite { value = min(max($0, range.lowerBound), range.upperBound) } }
-            ), format: .number.precision(.fractionLength(fractionLength)))
-                .labelsHidden()
-                .textFieldStyle(.plain)
-                .font(.system(size: 11).monospacedDigit())
-                .multilineTextAlignment(.trailing)
-                .focused($editingNumber)
-                .padding(.horizontal, 3)
-                .frame(width: 48, height: 22)
-                .background(alignment: .bottom) {
-                    Rectangle().fill(editingNumber ? Color.accentColor : Color.secondary.opacity(0.24))
-                        .frame(height: 1)
-                }
-                .accessibilityLabel(title)
-            if let resetValue {
-                Button { value = resetValue } label: {
-                    Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 10))
-                        .frame(width: 18, height: 22)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .accessibilityLabel("\(resetLabel) \(title)")
-                .help("\(resetLabel) \(title)")
-                .disabled(value == resetValue)
-                .opacity(value == resetValue ? 0 : 1)
-                .accessibilityHidden(value == resetValue)
-            }
-        }
-        .frame(minHeight: 24)
-    }
-    private var track: some View {
-        GeometryReader { geometry in
-            let radius: CGFloat = 4.5
-            let length = max(1, geometry.size.width - 2 * radius)
-            let midY = geometry.size.height / 2
-            let span = range.upperBound - range.lowerBound
-            let position: (Double) -> CGFloat = { setting in
-                let fraction = span > 0 ? min(1, max(0, (setting - range.lowerBound) / span)) : 0
-                return radius + (direction == .rightToLeft ? 1 - fraction : fraction) * length
-            }
-            let thumb = position(dragValue ?? value)
-            let origin = position(resetValue ?? range.lowerBound)
-            let setting: (CGFloat) -> Double = { x in
-                let fraction = min(1, max(0, (x - radius) / length))
-                return range.lowerBound + (direction == .rightToLeft ? 1 - fraction : fraction) * span
-            }
-
-            ZStack {
-                Capsule().fill(.secondary.opacity(0.32))
-                    .frame(width: length, height: 2)
-                Capsule().fill(Color.accentColor)
-                    .frame(width: abs(thumb - origin), height: 2)
-                    .position(x: (origin + thumb) / 2, y: midY)
-                if let resetValue, range.lowerBound < resetValue, resetValue < range.upperBound {
-                    Rectangle().fill(.secondary)
-                        .frame(width: 1, height: 6)
-                        .position(x: origin, y: midY)
-                }
-                Circle().fill(.primary)
-                    .frame(width: 2 * radius, height: 2 * radius)
-                    .position(x: thumb, y: midY)
-            }
-            .frame(width: geometry.size.width, height: geometry.size.height)
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
-                .onChanged { gesture in
-                    if dragValue == nil { trackFocused = true }
-                    let next = setting(gesture.location.x)
-                    dragValue = next
-                    if continuous && value != next { value = next }
-                }
-                .onEnded { gesture in
-                    let final = setting(gesture.location.x)
-                    if value != final { value = final }
-                    dragValue = nil
-                })
-        }
-        .frame(height: 24)
-        .focusable()
-        .focused($trackFocused)
-        .onKeyPress(keys: [.leftArrow, .rightArrow]) { event in
-            let increases = (event.key == .rightArrow) == (direction == .leftToRight)
-            let step = (range.upperBound - range.lowerBound) / 100
-            value = min(range.upperBound, max(range.lowerBound, value + (increases ? step : -step)))
-            return .handled
-        }
-        .accessibilityRepresentation {
-            Slider(value: $value, in: range.lowerBound == range.upperBound ? range.lowerBound...(range.lowerBound + 1) : range) {
-                Text(title)
-            }
-        }
-    }
-
 }

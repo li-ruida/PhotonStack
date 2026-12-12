@@ -7,7 +7,7 @@ struct WorkspaceStorageView: View {
     @ObservedObject var model: PhotonStackWorkspaceModel
     @State private var snapshot: WorkspaceStorageSnapshot?
     @State private var isLoading = false
-    @State private var failure: String?
+    @Binding var failure: String?
     @State private var refreshGeneration = UUID()
     private var chinese: Bool { model.language == .simplifiedChinese }
     private var refreshKey: RefreshKey {
@@ -31,7 +31,8 @@ struct WorkspaceStorageView: View {
                 }
                 .buttonStyle(.borderless)
                 .disabled(isLoading)
-                .help(chinese ? "只读取文件大小和引用状态，不删除文件" : "Read sizes and references without deleting files")
+                .help(isLoading ? (chinese ? "正在统计存储" : "Measuring storage")
+                      : (chinese ? "只读取文件大小和引用状态，不删除文件" : "Read sizes and references without deleting files"))
                 .accessibilityIdentifier("workspace.storage.refresh")
             }
             if let snapshot {
@@ -52,6 +53,7 @@ struct WorkspaceStorageView: View {
                     model.requestPreviewCacheCleanup()
                 }
                 .disabled(isLoading || snapshot.reclaimableFileCount == 0 || model.hasActiveProcessing)
+                .help(model.hasActiveProcessing ? (chinese ? "任务进行中" : "A task is running") : isLoading ? (chinese ? "正在统计存储" : "Measuring storage") : snapshot.reclaimableFileCount == 0 ? (chinese ? "没有可清理缓存" : "No reclaimable cache") : (chinese ? "先核对引用，再确认清理" : "Review references before confirming cleanup"))
                 .accessibilityIdentifier("workspace.storage.cleanup")
                 Text(chinese
                      ? "保留内容包括项目引用与未知归属的文件；目录外文件不计入。清理前会重新核对引用。"
@@ -64,10 +66,6 @@ struct WorkspaceStorageView: View {
                     ProgressView().controlSize(.mini)
                     Text(chinese ? "正在统计…" : "Measuring storage…").font(.caption)
                 }
-            }
-            if let failure {
-                Text(failure).font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .accessibilityIdentifier("workspace.storage")
@@ -108,7 +106,9 @@ struct WorkspaceStorageView: View {
         } catch is CancellationError {
             // A different project or newer refresh owns the next presentation.
         } catch {
-            guard key == refreshKey else { return }
+            // A cancelled information page must not publish a late filesystem
+            // failure into the parent after a newer page has started its scan.
+            guard !Task.isCancelled, key == refreshKey else { return }
             failure = (chinese ? "无法读取存储统计：" : "Could not measure storage: ") + error.localizedDescription
         }
     }

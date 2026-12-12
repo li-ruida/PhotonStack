@@ -10,103 +10,159 @@ struct DeepSkyReviewFrameDetail: View {
     let hasPrevious: Bool
     let hasNext: Bool
     let navigate: (Int) -> Void
+    @SceneStorage("review.detail.reasons.expanded") private var reasonsExpanded = false
+    @SceneStorage("review.detail.observations.expanded") private var observationsExpanded = false
+    @SceneStorage("review.detail.measurements.expanded") private var measurementsExpanded = false
     private var chinese: Bool { model.language == .simplifiedChinese }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(alignment: .top) {
-                        Text("#\(frame.index + 1)  " + URL(fileURLWithPath: frame.input).lastPathComponent)
-                            .font(.headline).fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled).help(frame.input)
-                            .accessibilityIdentifier("review.detail.filename")
-                        Spacer(minLength: 4)
-                        Button { navigate(-1) } label: { Image(systemName: "chevron.up") }
-                            .keyboardShortcut(.upArrow, modifiers: .option).disabled(!hasPrevious)
-                            .accessibilityLabel(chinese ? "上一帧" : "Previous frame").help("⌥↑")
-                        Button { navigate(1) } label: { Image(systemName: "chevron.down") }
-                            .keyboardShortcut(.downArrow, modifiers: .option).disabled(!hasNext)
-                            .accessibilityLabel(chinese ? "下一帧" : "Next frame").help("⌥↓")
-                    }.id("review.detail.top")
-                    decision
-                    if !evidence.reasons.isEmpty {
-                        evidenceGroup(exclusionHeading, items: evidence.reasons)
-                            .accessibilityIdentifier("review.detail.reasons")
-                    }
-                    if !evidence.warnings.isEmpty {
-                        DisclosureGroup {
-                            evidenceItems(evidence.warnings)
-                        } label: {
-                            Text((chinese ? "观察提醒 · " : "Observations · ") + evidence.warnings.map(\.title).joined(separator: chinese ? "、" : ", "))
-                                .font(.callout).fixedSize(horizontal: false, vertical: true)
-                        }.accessibilityIdentifier("review.detail.observations")
-                    }
-                    Divider()
+                VStack(alignment: .leading, spacing: 12) {
+                    header.id("review.detail.top")
                     DeepSkyFramePreview(model: model, frame: frame, reference: reference)
                         .frame(height: previewHeight)
+                    metrics
+                    decision
+                    if !evidence.reasons.isEmpty {
+                        DisclosureGroup(isExpanded: $reasonsExpanded) {
+                            evidenceItems(evidence.reasons)
+                        } label: {
+                            Text(exclusionHeading + " · " + evidenceCount(evidence.reasons.count))
+                                .font(.callout).monospacedDigit()
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .accessibilityIdentifier("review.detail.reasons")
+                    }
+                    if !evidence.warnings.isEmpty {
+                        DisclosureGroup(isExpanded: $observationsExpanded) {
+                            evidenceItems(evidence.warnings)
+                        } label: {
+                            Text((chinese ? "观测提醒 · " : "Observations · ") + evidenceCount(evidence.warnings.count))
+                                .font(.callout).monospacedDigit()
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .accessibilityIdentifier("review.detail.observations")
+                    }
                     measurements
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.trailing, 5)
+                .padding(.trailing, 4)
             }
             .onChange(of: frame.input) { _, _ in proxy.scrollTo("review.detail.top", anchor: .top) }
         }
     }
 
+    private var header: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text("#\(frame.index + 1)  " + URL(fileURLWithPath: frame.input).lastPathComponent)
+                .font(.callout.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled).help(frame.input)
+                .accessibilityIdentifier("review.detail.filename")
+            Spacer(minLength: 0)
+            Button { navigate(-1) } label: {
+                Image(systemName: "chevron.up").frame(minWidth: 22, minHeight: 22)
+            }
+            .keyboardShortcut(.upArrow, modifiers: .option).disabled(!hasPrevious)
+            .accessibilityLabel(chinese ? "上一帧" : "Previous frame")
+            .help(hasPrevious ? (chinese ? "上一帧（⌥↑）" : "Previous frame (⌥↑)")
+                  : (chinese ? "已是列表第一帧" : "Already at the first listed frame"))
+            Button { navigate(1) } label: {
+                Image(systemName: "chevron.down").frame(minWidth: 22, minHeight: 22)
+            }
+            .keyboardShortcut(.downArrow, modifiers: .option).disabled(!hasNext)
+            .accessibilityLabel(chinese ? "下一帧" : "Next frame")
+            .help(hasNext ? (chinese ? "下一帧（⌥↓）" : "Next frame (⌥↓)")
+                  : (chinese ? "已是列表最后一帧" : "Already at the last listed frame"))
+        }
+        .buttonStyle(.bordered).controlSize(.small)
+    }
+
     private var exclusionHeading: String {
-        if !frame.usable { return chinese ? "不可用依据" : "Why this frame is unusable" }
+        if !frame.usable { return chinese ? "不可用依据" : "Unusable-frame evidence" }
         if evidence.kept || evidence.decision == .manuallyExcluded || evidence.decision == .recordedExcluded {
-            return chinese ? "引擎建议排除的依据" : "Why the engine recommended exclusion"
+            return chinese ? "引擎建议排除的依据" : "Engine exclusion evidence"
         }
         return chinese ? "整帧排除依据" : "Whole-frame exclusion evidence"
     }
 
-    private var decision: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack {
-                Label(evidence.decisionTitle, systemImage: !frame.usable ? "exclamationmark.octagon" :
-                        evidence.kept ? "checkmark.circle.fill" : "minus.circle.fill")
-                    .font(.callout.weight(.semibold)).foregroundStyle(evidence.kept ? Color.green : .orange)
-                if frame.reference {
-                    Label(chinese ? "参考帧" : "Reference frame", systemImage: "star").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            Text(evidence.decisionDetail).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-        }.accessibilityIdentifier("review.detail.decision")
+    private func evidenceCount(_ count: Int) -> String {
+        chinese ? "\(count) 条依据" : "\(count) evidence entries"
     }
 
-    private func evidenceGroup(_ title: String, items: [DeepSkyReviewEvidence.Item]) -> some View {
+    private var decision: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.subheadline.weight(.semibold))
-            evidenceItems(items)
+            HStack(spacing: 8) {
+                Label(evidence.decisionTitle, systemImage: !frame.usable ? "exclamationmark.octagon" :
+                        evidence.kept ? "checkmark.circle.fill" : "minus.circle.fill")
+                    .font(.callout.weight(.semibold)).foregroundStyle(!frame.usable ? PhotonStackTheme.error :
+                        evidence.kept ? PhotonStackTheme.success : PhotonStackTheme.warning)
+                if frame.reference {
+                    Label(chinese ? "参考帧" : "Reference frame", systemImage: "star")
+                        .font(.caption).foregroundStyle(PhotonStackTheme.textSecondary)
+                }
+            }
+            Text(evidence.decisionDetail).font(.caption)
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
         }
+        .accessibilityIdentifier("review.detail.decision")
+    }
+
+    private var metrics: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), alignment: .leading)], alignment: .leading, spacing: 8) {
+            metric("FWHM", frame.reviewFWHM.map { String(format: "%.2f", $0) } ?? "—",
+                   unit: "px", id: "fwhm", codes: ["broad-stars"])
+            metric(chinese ? "偏心率" : "Eccentricity", frame.reviewEccentricity.map { String(format: "%.3f", $0) } ?? "—",
+                   id: "eccentricity", codes: ["elongated-stars", "elongated-stars-absolute"])
+            metric(chinese ? "噪声倍率" : "Noise ratio", frame.reviewNoiseRatio.map { String(format: "%.2f", $0) } ?? "—",
+                   unit: "×", id: "noise", codes: ["high-noise"])
+            metric(chinese ? "有效覆盖" : "Coverage", frame.reviewCoverage.map { String(format: "%.1f", $0 * 100) } ?? "—",
+                   unit: "%", id: "coverage", codes: ["low-coverage"])
+            metric(chinese ? "星点检测" : "Star detections", DeepSkyReview.starCountText(frame), id: "stars", codes: ["few-stars"],
+                   additionalHelp: DeepSkyReview.starCountHelp(frame, chinese: chinese))
+            metric(chinese ? "匹配星对" : "Matched pairs", frame.reference ? "—" : "\(frame.matches)", id: "matches", codes: ["RegistrationRejected"])
+        }
+        .accessibilityIdentifier("review.detail.metrics")
+    }
+
+    private func metric(_ title: String, _ value: String, unit: String = "", id: String,
+                        codes: Set<String>, additionalHelp: String = "") -> some View {
+        // Color only already-recorded evidence. Never compare historical
+        // measurements with the current editable recipe's thresholds.
+        let items = (evidence.reasons + evidence.warnings).filter { codes.contains($0.code) }
+        let status: MetricStatus = value != "—" && !items.isEmpty ? .warning : .normal
+        let description = items.map { [$0.title, $0.detail].filter { !$0.isEmpty }.joined(separator: ": ") }.joined(separator: "\n")
+        return MetricBadge(label: title, value: value, unit: unit, chinese: chinese, status: status)
+            .accessibilityValue(([value, unit] + items.map(\.title)).filter { !$0.isEmpty }.joined(separator: ", "))
+            .help([description, additionalHelp].filter { !$0.isEmpty }.joined(separator: "\n"))
+            .accessibilityIdentifier("review.metric." + id)
     }
 
     private func evidenceItems(_ items: [DeepSkyReviewEvidence.Item]) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 8) {
             ForEach(items) { item in
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(item.title).font(.callout.weight(.medium))
                     if !item.detail.isEmpty {
-                        Text(item.detail).font(.caption).foregroundStyle(.secondary)
+                        Text(item.detail).font(.caption).foregroundStyle(PhotonStackTheme.textSecondary)
                     }
-                }.fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                .help(item.code)
             }
-        }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 4)
+    }
+
+    private var measurementDetailCount: Int {
+        (frame.fwhmEstimator == "native-gaussian-v1" || frame.starsMeasured ? 1 : 0)
+            + (frame.temporalAvailable ? 1 : 0) + (frame.stackComparedSamples > 0 ? 1 : 0)
     }
 
     private var measurements: some View {
-        DisclosureGroup(chinese ? "逐帧测量与像素剔除" : "Frame measurements and pixel rejection") {
+        DisclosureGroup(isExpanded: $measurementsExpanded) {
             VStack(alignment: .leading, spacing: 8) {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), alignment: .leading)], alignment: .leading, spacing: 7) {
-                    metric(chinese ? "星点宽度" : "Star width", frame.starsMeasured && frame.fwhm > 0 ? String(format: "%.2f px", frame.fwhm) : "—")
-                    metric(chinese ? "偏心率" : "Eccentricity", frame.starsMeasured && frame.fwhm > 0 ? String(format: "%.3f", frame.eccentricity) : "—")
-                    metric(chinese ? "噪声倍率" : "Noise ratio", frame.usable ? String(format: "%.2f×", frame.noiseRatio) : "—")
-                    metric(chinese ? "有效覆盖" : "Coverage", frame.usable ? String(format: "%.1f%%", frame.coverage * 100) : "—")
-                    metric(chinese ? "星点检测" : "Star detections", DeepSkyReview.starCountText(frame)).help(DeepSkyReview.starCountHelp(frame, chinese: chinese))
-                    metric(chinese ? "匹配星对" : "Matched pairs", frame.reference ? "—" : "\(frame.matches)")
-                }
                 if frame.fwhmEstimator == "native-gaussian-v1" {
                     Text(chinese ? "原尺寸高斯拟合 · \(frame.starShapeCount ?? 0) 颗有效星形样本" :
                             "Native Gaussian fits · \(frame.starShapeCount ?? 0) star-shape samples")
@@ -121,14 +177,16 @@ struct DeepSkyReviewFrameDetail: View {
                     Text(chinese ? "高侧 / 低侧像素样本剔除 · \(frame.rejectedHighSamples) / \(frame.rejectedLowSamples)" :
                             "Rejected high / low pixel samples · \(frame.rejectedHighSamples) / \(frame.rejectedLowSamples)")
                 }
-            }.font(.caption).textSelection(.enabled).padding(.vertical, 4)
-        }.font(.callout)
-    }
-
-    private func metric(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.callout.monospacedDigit())
+                if measurementDetailCount == 0 {
+                    Text(chinese ? "报告未提供额外测量详情" : "No additional measurement details in this report")
+                }
+            }
+            .font(.caption).monospacedDigit().textSelection(.enabled).padding(.vertical, 4)
+        } label: {
+            Text((chinese ? "测量与像素剔除 · " : "Measurements & pixel rejection · ")
+                 + (chinese ? "\(measurementDetailCount) 条记录" : "\(measurementDetailCount) records"))
+                .font(.callout).monospacedDigit().fixedSize(horizontal: false, vertical: true)
         }
+        .accessibilityIdentifier("review.detail.measurements")
     }
 }

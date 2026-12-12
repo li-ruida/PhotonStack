@@ -83,14 +83,20 @@ struct MosaicSection: View {
                 }
             }
 
-            Picker(model.localized(.mosaicAlignment), selection: $parameters.mosaicAlignment) {
-                ForEach(MosaicAlignmentMode.allCases) { alignment in
-                    Text(model.mosaicAlignmentName(alignment))
-                        .tag(alignment)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(model.localized(.mosaicAlignment))
+                Picker(model.localized(.mosaicAlignment), selection: $parameters.mosaicAlignment) {
+                    ForEach(MosaicAlignmentMode.allCases) { alignment in
+                        Text(model.mosaicAlignmentName(alignment))
+                            .tag(alignment)
+                    }
                 }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("mosaic.alignment")
             }
-            .pickerStyle(.segmented)
-            .accessibilityIdentifier("mosaic.alignment")
 
             Picker(model.localized(.mosaicBlend), selection: $parameters.mosaicBlendMode) {
                 ForEach(MosaicBlendMode.allCases) { blendMode in
@@ -148,7 +154,7 @@ struct MosaicSection: View {
 
                         if plan.hasHeightMismatch {
                             Text(model.localized(.mosaicHeightMismatch))
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(PhotonStackTheme.warning)
                         }
                     }
                     .font(.caption)
@@ -241,7 +247,7 @@ struct MosaicSection: View {
                         Label(model.localized(.runMosaic), systemImage: "rectangle.3.group")
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .disabled(model.canRunMosaic == false || model.isProcessing)
                 }
             }
@@ -364,7 +370,7 @@ private struct MosaicLayoutPreviewView: View {
 
             ZStack(alignment: .leading) {
                 RoundedRectangle(cornerRadius: 6)
-                    .fill(.quaternary)
+                    .fill(PhotonStackTheme.card)
                     .overlay {
                         RoundedRectangle(cornerRadius: 6)
                             .stroke(.secondary.opacity(0.22), lineWidth: 1)

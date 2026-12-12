@@ -29,6 +29,9 @@ struct DeepSkyWorkflowOptions {
     // -1 selects a reference by measured stellar width/shape and coverage.
     int referenceIndex = -1;
     bool analysisOnly = false;
+    // Optional previous analysis cache; invalid/incompatible caches fall back.
+    // Supported cold runs publish a new cache in their own output directory.
+    std::filesystem::path analysisCache;
     // Execution limit for frame measurement and alignment. Zero selects a budget from
     // hardware and FITS geometry; one forces serial scheduling. Not a recipe field.
     std::size_t analysisWorkers = 0;
@@ -85,6 +88,9 @@ struct DeepSkyFrameReport {
 struct DeepSkyWorkflowResult {
     bool ok = false;
     bool masterReused = false;
+    bool analysisReused = false;
+    std::filesystem::path analysisCache;
+    std::string analysisCacheStatus = "not-requested", analysisCacheMessage;
     std::vector<DeepSkyFrameReport> frames;
     std::size_t selectedCount = 0;
     std::size_t referenceIndex = 0;

@@ -15,16 +15,24 @@ enum DeepSkyReviewFilter: String, CaseIterable {
 }
 
 enum DeepSkyReviewSort: String, CaseIterable {
-    case attention, capture, fwhm, noise, coverage
-    func title(chinese: Bool) -> String {
+    case attention, capture, fwhm, eccentricity, noise, coverage
+    func title(chinese: Bool, reversed: Bool = false) -> String {
         switch self {
         case .attention: chinese ? "异常优先" : "Attention first"
-        case .capture: chinese ? "拍摄顺序" : "Capture order"
-        case .fwhm: chinese ? "星点从大到小" : "Largest stars first"
-        case .noise: chinese ? "噪声从高到低" : "Noisiest first"
-        case .coverage: chinese ? "覆盖率从低到高" : "Lowest coverage first"
+        case .capture: reversed ? (chinese ? "拍摄倒序" : "Reverse capture order") : (chinese ? "拍摄顺序" : "Capture order")
+        case .fwhm: reversed ? (chinese ? "星点从小到大" : "Smallest stars first") : (chinese ? "星点从大到小" : "Largest stars first")
+        case .eccentricity: reversed ? (chinese ? "偏心率从低到高" : "Least elongated first") : (chinese ? "偏心率从高到低" : "Most elongated first")
+        case .noise: reversed ? (chinese ? "噪声从低到高" : "Quietest first") : (chinese ? "噪声从高到低" : "Noisiest first")
+        case .coverage: reversed ? (chinese ? "覆盖率从高到低" : "Highest coverage first") : (chinese ? "覆盖率从低到高" : "Lowest coverage first")
         }
     }
+}
+
+extension DeepSkyReport.Frame {
+    var reviewFWHM: Double? { starsMeasured && fwhm.isFinite && fwhm > 0 ? fwhm : nil }
+    var reviewEccentricity: Double? { reviewFWHM != nil && eccentricity.isFinite ? eccentricity : nil }
+    var reviewNoiseRatio: Double? { usable && noiseRatio.isFinite ? noiseRatio : nil }
+    var reviewCoverage: Double? { usable && coverage.isFinite ? coverage : nil }
 }
 
 /// Snapshot the selection when opening the workbench or starting analysis.
@@ -47,24 +55,38 @@ struct DeepSkyReviewOpeningScope {
 /// A current plan follows live overrides. A historical report retains its
 /// recorded decisions even if the project now has different lights or settings.
 struct DeepSkyReviewSelection {
+    /// Finishing, stack options and the last report cannot change review
+    /// decisions. Keep them out of the list's invalidation key.
+    struct Configuration: Equatable {
+        let apply: String?
+        let overrides: [String: String]
+
+        init(settings: DeepSkySettings) {
+            apply = settings.values["selection.apply"]
+            overrides = settings.overrides
+        }
+    }
     private let current: DeepSkySettings?
     private let recordedOverrides: [Substring]?
+    private let identities: DeepSkyReviewIdentityPaths?
     let appliesRecommendations: Bool?
     var isCurrent: Bool { current != nil }
 
-    init(settings: DeepSkySettings) {
+    init(settings: DeepSkySettings, identities: DeepSkyReviewIdentityPaths? = nil) {
         current = settings
         recordedOverrides = nil
+        self.identities = identities
         appliesRecommendations = settings.values["selection.apply"] != "off"
     }
 
-    init(report: DeepSkyReport, settings: DeepSkySettings, isCurrent: Bool) {
-        if isCurrent { self.init(settings: settings); return }
+    init(report: DeepSkyReport, settings: DeepSkySettings, isCurrent: Bool, identities: DeepSkyReviewIdentityPaths? = nil) {
+        if isCurrent { self.init(settings: settings, identities: identities); return }
         self.init(recorded: report)
     }
 
     private init(recorded report: DeepSkyReport) {
         current = nil
+        identities = nil
         let lines = report.recipe.split(separator: "\n")
         func field(_ key: String) -> Substring? {
             let prefix = key + " \""
@@ -85,7 +107,7 @@ struct DeepSkyReviewSelection {
     }
 
     func decision(_ frame: DeepSkyReport.Frame) -> String {
-        if let current { return DeepSkyReview.decision(frame, settings: current) }
+        if let current { return DeepSkyReview.decision(frame, settings: current, identities: identities) }
         if frame.reasons.contains("user-excluded") { return "reject" }
         if let recordedOverrides {
             if recordedOverrides.isEmpty { return "auto" }
@@ -104,6 +126,28 @@ struct DeepSkyReviewSelection {
         case "reject": return false
         default: return appliesRecommendations == false || frame.recommendedKeep
         }
+    }
+}
+
+/// Report-scoped memoization of the existing alias fallback. Exact override
+/// keys never touch the filesystem; sparse overrides resolve each other path
+/// at most once while sorting, searching and rendering that report. A new
+/// report gets a fresh cache; execution still resolves current input identities.
+final class DeepSkyReviewIdentityPaths {
+    private var paths: [String: String] = [:]
+    private let resolve: (String) -> String
+
+    init(resolve: @escaping (String) -> String = {
+        PhotonStackProject.assetIdentityPath(for: URL(fileURLWithPath: $0))
+    }) {
+        self.resolve = resolve
+    }
+
+    func identity(for path: String) -> String {
+        if let cached = paths[path] { return cached }
+        let resolved = resolve(path)
+        paths[path] = resolved
+        return resolved
     }
 }
 
@@ -148,10 +192,12 @@ enum DeepSkyReview {
     static func manual(_ frame: DeepSkyReport.Frame, settings: DeepSkySettings) -> Bool {
         ["keep", "reject"].contains(decision(frame, settings: settings))
     }
-    static func decision(_ frame: DeepSkyReport.Frame, settings: DeepSkySettings) -> String {
+    static func decision(_ frame: DeepSkyReport.Frame, settings: DeepSkySettings,
+                         identities: DeepSkyReviewIdentityPaths? = nil) -> String {
         guard !settings.overrides.isEmpty else { return "auto" }
         return settings.overrides[frame.input]
-            ?? settings.overrides[PhotonStackProject.assetIdentityPath(for: URL(fileURLWithPath: frame.input))]
+            ?? settings.overrides[identities?.identity(for: frame.input)
+                ?? PhotonStackProject.assetIdentityPath(for: URL(fileURLWithPath: frame.input))]
             ?? "auto"
     }
     static func reason(_ code: String, chinese: Bool) -> String {
@@ -200,9 +246,15 @@ enum DeepSkyReview {
     }
 
     static func listing(_ frames: [DeepSkyReport.Frame], selection: DeepSkyReviewSelection,
-                        filter: DeepSkyReviewFilter, query: String, sort: DeepSkyReviewSort, index: [String: [String]] = [:]) -> Listing {
+                        filter: DeepSkyReviewFilter, query: String, sort: DeepSkyReviewSort, reversed: Bool = false, index: [String: [String]] = [:]) -> Listing {
         var counts: [DeepSkyReviewFilter: Int] = [.all: frames.count]
-        var visible: [(frame: DeepSkyReport.Frame, rank: Int)] = []
+        let ascending = switch sort {
+        case .attention: false
+        case .capture, .coverage: !reversed
+        default: reversed
+        }
+        let missingValue = ascending ? Double.infinity : -Double.infinity
+        var visible: [(offset: Int, captureIndex: Int, value: Double)] = []
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let prefixed = search.hasPrefix("#")
         let digits = prefixed ? search.dropFirst() : search[...]
@@ -210,7 +262,7 @@ enum DeepSkyReview {
         let frameNumber = number.flatMap { number in
             prefixed || frames.contains(where: { $0.index + 1 == number }) ? number : nil
         }
-        for frame in frames {
+        for (offset, frame) in frames.enumerated() {
             let override = selection.decision(frame)
             let manual = override == "keep" || override == "reject"
             let excluded = !selection.kept(frame, decision: override)
@@ -236,20 +288,21 @@ enum DeepSkyReview {
                 }
                 guard decisionMatches || terms.contains(where: { $0.localizedCaseInsensitiveContains(search) }) else { continue }
             }
-            visible.append((frame, rank))
+            let value = switch sort {
+            case .attention: Double(rank)
+            case .capture: Double(frame.index)
+            case .fwhm: frame.reviewFWHM ?? missingValue
+            case .eccentricity: frame.reviewEccentricity ?? missingValue
+            case .noise: frame.reviewNoiseRatio ?? missingValue
+            case .coverage: frame.reviewCoverage ?? missingValue
+            }
+            visible.append((offset, frame.index, value))
         }
         visible.sort { lhs, rhs in
-            let a = lhs.frame, b = rhs.frame
-            switch sort {
-            case .attention: if lhs.rank != rhs.rank { return lhs.rank > rhs.rank }
-            case .fwhm: if a.fwhm != b.fwhm { return a.fwhm > b.fwhm }
-            case .noise: if a.noiseRatio != b.noiseRatio { return a.noiseRatio > b.noiseRatio }
-            case .coverage: if a.coverage != b.coverage { return a.coverage < b.coverage }
-            case .capture: break
-            }
-            return a.index < b.index
+            if lhs.value == rhs.value { return lhs.captureIndex < rhs.captureIndex }
+            return ascending ? lhs.value < rhs.value : lhs.value > rhs.value
         }
-        return Listing(frames: visible.map(\.frame), counts: counts)
+        return Listing(frames: visible.map { frames[$0.offset] }, counts: counts)
     }
     /// Recipe equality alone does not prove a failed run completed analysis.
     static func analysisIsCurrent(_ report: DeepSkyReport?, recipe: @autoclosure () -> String?) -> Bool {

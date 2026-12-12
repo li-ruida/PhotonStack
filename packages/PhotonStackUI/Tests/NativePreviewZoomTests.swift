@@ -46,6 +46,28 @@ import ImageIO
     try await Task.sleep(nanoseconds: 100_000_000)
     #expect(abs(Double(scrollView.magnification) * scale - 1) < 1e-6)
 }
+@Test @MainActor func nativePreviewFitsOversizedMosaicBelowTenPercent() {
+    let scroll = NativePreviewScrollView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+    let image = NativePreviewImageView(frame: CGRect(x: 0, y: 0, width: 24_000, height: 8_000))
+    scroll.allowsMagnification = true
+    scroll.documentView = image
+    let coordinator = NativeImagePreview.Coordinator()
+    coordinator.scrollView = scroll
+    coordinator.imageView = image
+    coordinator.naturalImageSize = image.frame.size
+
+    coordinator.applyZoom(magnification: 1, fitToWindow: true) { _ in }
+    let fit = scroll.magnification
+    #expect(abs(fit * image.frame.width - scroll.contentSize.width) < 1)
+    #expect(fit * image.frame.height <= scroll.contentSize.height)
+
+    let scale = NativeImagePreview.Coordinator.backingScale(for: scroll)
+    coordinator.applyZoom(magnification: fit * scale * 1.25, fitToWindow: false) { _ in }
+    #expect(abs(scroll.magnification - fit * 1.25) < 1e-6)
+    coordinator.applyZoom(magnification: 1, fitToWindow: false) { _ in }
+    #expect(abs(scroll.magnification * scale - 1) < 1e-6)
+}
+
 private func writePreviewFixture(_ url: URL, width: Int) throws {
     let context = try #require(CGContext(data: nil, width: width, height: 16, bitsPerComponent: 8,
         bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
@@ -71,6 +93,12 @@ private func writePreviewFixture(_ url: URL, width: Int) throws {
     #expect(first === reused)
     _ = try await loader.load(urls[2])
     #expect(try await loader.load(urls[0]) === first) // true LRU, not insertion order
+    // An atomic replacement can retain the original timestamp and size.
+    let date = try #require(FileManager.default.attributesOfItem(atPath: urls[0].path)[.modificationDate] as? Date)
+    try Data(contentsOf: urls[0]).write(to: urls[0], options: .atomic)
+    try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: urls[0].path)
+    let replacement = try #require(try await loader.load(urls[0]))
+    #expect(replacement !== first)
     try writePreviewFixture(urls[0], width: 64)
     let changed = try #require(try await loader.load(urls[0]))
     #expect(changed.width == 64 && changed !== first)
@@ -212,11 +240,21 @@ private func writePreviewFixture(_ url: URL, width: Int) throws {
     let input = root.appendingPathComponent("wide.png")
     try writePreviewFixture(input, width: 4000)
     let loader = NativePreviewImageLoader()
-    let fit = try #require(try await loader.load(input, maximumPixelSize: 512))
-    #expect(fit.width == 512)
-    #expect(await loader.sourceSize(input) == CGSize(width: 4000, height: 16))
+    let fit = try #require(try await loader.loadFrame(input, resolution: .viewport(512)))
+    #expect(fit.pixels.width == 512)
+    #expect(fit.sourceSize == CGSize(width: 4000, height: 16))
     let native = try #require(try await loader.load(input))
-    #expect(native.width == 4000 && native !== fit)
-    #expect(try await loader.load(input, maximumPixelSize: 512) === fit)
+    #expect(native.width == 4000 && native !== fit.pixels)
+    #expect(try await loader.loadFrame(input, resolution: .viewport(512))?.pixels === fit.pixels)
+
+    let quarter = try #require(try await loader.loadFrame(input, resolution: .forZoom(0.25)))
+    #expect(quarter.pixels.width == 1000)
+    #expect(quarter.pixels.height == 4)
+    #expect(quarter.sourceSize == fit.sourceSize)
+    #expect(try await loader.loadFrame(input, resolution: .forZoom(0.2))?.pixels === quarter.pixels)
+    let next = try #require(try await loader.loadFrame(input, resolution: .forZoom(0.26)))
+    #expect(next.pixels.width == 2000)
+    #expect(NativePreviewResolution.forZoom(1) == .native)
+    #expect(NativePreviewResolution.forZoom(2) == .native)
 }
 #endif

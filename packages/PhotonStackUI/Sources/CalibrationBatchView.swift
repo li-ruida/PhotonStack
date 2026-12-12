@@ -64,64 +64,79 @@ struct CalibrationBatchView: View {
     }
     private func t(_ zh: String, _ en: String) -> String { chinese ? zh : en }
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(t("校准与分组堆栈", "Calibration and grouped stacking")).font(.headline)
-                Spacer()
-                if model.busy {
-                    ProgressView().controlSize(.small)
-                    Button(model.stopping ? t("正在停止…", "Stopping…") : t("停止并保留进度", "Stop and keep progress")) { model.cancel() }.disabled(model.stopping)
-                        .accessibilityIdentifier("calibration.batch-stop")
-                }
-                Button(t("关闭", "Close")) { dismiss() }.disabled(model.busy).keyboardShortcut(.cancelAction)
-            }
-            Text(t("先校准，再按目标分组堆栈。每组保存为独立项目。", "Resume calibration → group matching targets and settings → register, select, stack and develop → save editable projects."))
-                .foregroundStyle(.secondary)
-            if let batch = model.batch {
-                Text(batch.complete ? t("全部分组已完成", "All groups complete") : batch.calibrated ? t("校准完成；可继续未完成的分组", "Calibration complete; unfinished groups can resume") : t("先完成校准，再准备分组", "Finish calibration before preparing groups"))
-                    .accessibilityIdentifier("calibration.batch-summary")
-                List(batch.items) { item in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(item.title + " · \(item.count) " + t("帧", "frames"))
-                            Text(status(item.status)).font(.caption).foregroundStyle(item.status == "failed" ? .red : .secondary)
-                            if !item.message.isEmpty { Text(item.message).font(.caption).textSelection(.enabled) }
+        ToolSheetShell(
+            id: "calibration-batch", title: t("校准与分组堆栈", "Calibration and grouped stacking"),
+            size: .standard, chinese: chinese, busy: model.busy, onClose: { dismiss() }
+        ) {
+            EmptyView()
+        } content: {
+            VStack(alignment: .leading, spacing: 12) {
+                if let batch = model.batch {
+                    Text(batch.complete ? t("全部分组已完成", "All groups complete") : batch.calibrated ? t("校准完成；可继续未完成的分组", "Calibration complete; unfinished groups can resume") : t("先完成校准，再准备分组", "Finish calibration before preparing groups"))
+                        .accessibilityIdentifier("calibration.batch-summary")
+                    List(batch.items) { item in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(item.title + " · \(item.count) " + t("帧", "frames"))
+                                Text(status(item.status)).font(.caption).foregroundStyle(item.status == "failed" ? PhotonStackTheme.error : .secondary)
+                                if !item.message.isEmpty { Text(item.message).font(.caption).textSelection(.enabled) }
+                            }
+                            Spacer()
+                            if let attempt = item.attempt, let root = model.directory, FileManager.default.fileExists(atPath: root.appendingPathComponent(attempt + "/project/project.json").path) {
+                                Button(item.status == "complete" ? t("打开项目", "Open project") : t("检查素材项目", "Review input project")) { openProject(root.appendingPathComponent(attempt + "/project")) }.disabled(model.busy).help(model.busy ? t("任务进行中", "A task is running") : t("打开已保存项目", "Open the saved project"))
+                            }
                         }
-                        Spacer()
-                        if let attempt = item.attempt, let root = model.directory, FileManager.default.fileExists(atPath: root.appendingPathComponent(attempt + "/project/project.json").path) {
-                            Button(item.status == "complete" ? t("打开项目", "Open project") : t("检查素材项目", "Review input project")) { openProject(root.appendingPathComponent(attempt + "/project")) }.disabled(model.busy)
-                        }
-                    }
-                }.listStyle(.bordered)
-            } else {
-                Picker(t("计算后端", "Compute backend"), selection: $model.backend) {
-                    Text(t("自动", "Automatic")).tag(DeepSkyComputeBackend.automatic)
-                    Text("CPU").tag(DeepSkyComputeBackend.cpu)
-                    Text("Metal").tag(DeepSkyComputeBackend.metal)
-                }.frame(width: 260).disabled(model.busy)
-                Text(t("使用默认堆栈设置。同目标、同拍摄条件可跨日期合并，每组需 3–2000 张。", "Uses default deep-sky settings without applying calibration twice. Matching targets/settings across dates combine; groups outside 3–2000 frames remain with an explanation."))
-                    .font(.caption).foregroundStyle(.secondary)
-                Spacer()
-            }
-            if let error = model.error { ProcessingErrorNotice(message:error,chinese:chinese) }
-            HStack {
-                if let root = model.directory {
-                    Button(t("查看批处理文件夹", "Reveal batch folder")) { NSWorkspace.shared.activateFileViewerSelecting([root]) }
-                    Spacer()
-                    Button(t("核对记录", "Verify journal")) { model.load() }.disabled(model.busy)
-                    Button(t("运行 / 继续", "Run / resume")) { model.run() }.disabled(model.busy || model.batch == nil || model.batch?.complete == true)
-                        .buttonStyle(.borderedProminent).accessibilityIdentifier("calibration.batch-run")
+                    }.listStyle(.bordered)
                 } else {
+                    Picker(t("计算后端", "Compute backend"), selection: $model.backend) {
+                        Text(t("自动", "Automatic")).tag(DeepSkyComputeBackend.automatic)
+                        Text("CPU").tag(DeepSkyComputeBackend.cpu)
+                        Text("Metal").tag(DeepSkyComputeBackend.metal)
+                    }.frame(width: 260).disabled(model.busy).help(model.busy ? t("任务进行中", "A task is running") : "")
                     Spacer()
-                    Button(t("保存批处理…", "Save batch…")) {
-                        let panel = NSSavePanel(); panel.nameFieldStringValue = "Calibration batch"
-                        if panel.runModal() == .OK, let url = panel.url { model.create(at: url) }
-                    }.disabled(model.busy).buttonStyle(.borderedProminent).accessibilityIdentifier("calibration.batch-save")
+                }
+                DisclosureGroup(t("关于此方法", "About this method")) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(t("先校准，再按目标分组堆栈。每组保存为独立项目。", "Resume calibration → group matching targets and settings → register, select, stack and develop → save editable projects."))
+                        Text(t("使用默认堆栈设置。同目标、同拍摄条件可跨日期合并，每组需 3–2000 张。", "Uses default deep-sky settings without applying calibration twice. Matching targets/settings across dates combine; groups outside 3–2000 frames remain with an explanation."))
+                        Text(t("可从校准库继续任务。已完成的组会跳过，失败的组可重试。", "Reopen from the calibration library. Completed products are verified and skipped; failed/interrupted groups retry in new directories."))
+                    }.font(.caption).foregroundStyle(.secondary)
                 }
             }
-            Text(t("可从校准库继续任务。已完成的组会跳过，失败的组可重试。", "Reopen from the calibration library. Completed products are verified and skipped; failed/interrupted groups retry in new directories."))
-                .font(.caption).foregroundStyle(.secondary)
-        }.padding(18).frame(width: 850, height: 570).task { model.load() }
+        } footer: {
+            VStack(alignment: .leading, spacing: 8) {
+                if let error = model.error {
+                    let summary = ProcessingFailureSummary.message(error, chinese: chinese)
+                    StatusBanner(kind: .error, message: summary, chinese: chinese, details: summary == error ? nil : error)
+                }
+                HStack {
+                    if model.busy {
+                        ProgressView().controlSize(.small)
+                        Button(model.stopping ? t("正在停止…", "Stopping…") : t("停止并保留进度", "Stop and keep progress")) { model.cancel() }.disabled(model.stopping)
+                            .accessibilityIdentifier("calibration.batch-stop")
+                            .help(model.stopping ? t("正在等待当前进程结束", "Waiting for the current process to stop") : t("停止并保留已完成的进度", "Stop and retain completed progress"))
+                    }
+                    if let root = model.directory {
+                        Button(t("查看批处理文件夹", "Reveal batch folder")) { NSWorkspace.shared.activateFileViewerSelecting([root]) }
+                            .toolPrimaryAction(when: model.batch?.complete == true)
+                            .help(model.batch?.complete == true ? t("查看已完成的批处理结果（Return）", "Reveal completed batch results (Return)") : t("查看批处理文件夹", "Reveal batch folder"))
+                        Spacer()
+                        Button(t("核对记录", "Verify journal")) { model.load() }.disabled(model.busy)
+                            .help(model.busy ? t("任务进行中", "A task is running") : t("重新核对批处理记录", "Recheck the batch journal"))
+                        Button(t("运行 / 继续", "Run / resume")) { model.run() }.disabled(model.busy || model.batch == nil || model.batch?.complete == true)
+                            .toolPrimaryAction(when: model.batch?.complete != true).accessibilityIdentifier("calibration.batch-run")
+                            .help(model.busy ? t("任务进行中", "A task is running") : model.batch == nil ? t("请先核对批处理记录", "Verify the batch journal first") : model.batch?.complete == true ? t("全部分组已完成", "All groups are complete") : t("运行或继续批处理（Return）", "Run or resume the batch (Return)"))
+                    } else {
+                        Spacer()
+                        Button(t("保存批处理…", "Save batch…")) {
+                            let panel = NSSavePanel(); panel.nameFieldStringValue = "Calibration batch"
+                            if panel.runModal() == .OK, let url = panel.url { model.create(at: url) }
+                        }.disabled(model.busy).toolPrimaryAction().accessibilityIdentifier("calibration.batch-save")
+                            .help(model.busy ? t("任务进行中", "A task is running") : t("保存批处理（Return）", "Save batch (Return)"))
+                    }
+                }
+            }
+        }.task { model.load() }
             .onDisappear { model.cancel() }.interactiveDismissDisabled(model.busy)
     }
     private func status(_ value: String) -> String {

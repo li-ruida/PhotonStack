@@ -6,6 +6,9 @@ extension AppLanguage {
         return switch stage {
         case "calibrate": zh ? "校准原片" : "Calibrating frames"
         case "measure": zh ? "测量原片" : "Measuring frames"
+        case "analysis-cache-validate": zh ? "核验原片与分析缓存" : "Verifying sources and analysis cache"
+        case "analysis-cache-reuse": zh ? "已复用星点测量与配准" : "Reusing star measurements and registration"
+        case "align-selected": zh ? "对齐保留原片" : "Resampling retained frames"
         case "assess": zh ? "评估帧质量" : "Assessing frames"
         case "align": zh ? "星点对齐" : "Aligning stars"
         case "sensor-pattern-estimate": zh ? "估计传感器固定纹理" : "Estimating the sensor pattern"

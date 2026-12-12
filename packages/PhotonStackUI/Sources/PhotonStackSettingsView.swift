@@ -47,6 +47,25 @@ public struct PhotonStackSettingsView: View {
     public var body: some View {
         Form {
             Section {
+                Picker(language == .simplifiedChinese ? "外观" : "Appearance", selection: Binding(
+                    get: { commandState.snapshot.appearance },
+                    set: { commandState.requestAppearance($0) }
+                )) {
+                    Text(language == .simplifiedChinese ? "暗房" : "Darkroom").tag(PhotonStackAppearance.darkroom)
+                    Text(language == .simplifiedChinese ? "跟随系统" : "System").tag(PhotonStackAppearance.system)
+                    Text(language == .simplifiedChinese ? "浅色" : "Light").tag(PhotonStackAppearance.light)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("settings.appearance")
+                Picker(language == .simplifiedChinese ? "画布背景" : "Canvas background", selection: Binding(
+                    get: { commandState.snapshot.canvasBackground },
+                    set: { commandState.requestCanvasBackground($0) }
+                )) {
+                    Text(language == .simplifiedChinese ? "近黑" : "Near black").tag(PhotonStackCanvasBackground.nearBlack)
+                    Text(language == .simplifiedChinese ? "深灰" : "Dark gray").tag(PhotonStackCanvasBackground.darkGray)
+                    Text(language == .simplifiedChinese ? "中灰" : "Middle gray").tag(PhotonStackCanvasBackground.middleGray)
+                }
+                .accessibilityIdentifier("settings.canvasBackground")
                 Picker(
                     language == .simplifiedChinese ? "界面语言" : "Interface language",
                     selection: selectedLanguage
@@ -112,9 +131,24 @@ public struct PhotonStackSettingsView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            Section {
+                let identity = PhotonStackBuildIdentity.current
+                LabeledContent(language == .simplifiedChinese ? "版本" : "Version", value: identity.version)
+                LabeledContent(language == .simplifiedChinese ? "构建" : "Build", value: identity.build)
+                LabeledContent(language == .simplifiedChinese ? "提交" : "Commit", value: identity.commit)
+                    .monospaced()
+                LabeledContent(language == .simplifiedChinese ? "构建日期" : "Build date", value: identity.buildDate)
+            } header: {
+                Label(language == .simplifiedChinese ? "关于 PhotonStack" : "About PhotonStack", systemImage: "info.circle")
+            }
+            .accessibilityIdentifier("settings.about")
         }
         .formStyle(.grouped)
+        .monospacedDigit()
+        .scrollContentBackground(.hidden)
         .frame(width: 560, height: 530)
+        .photonStackTheme(appearance: commandState.snapshot.appearance, canvasBackground: commandState.snapshot.canvasBackground)
     }
 
     private var updateSection: some View {

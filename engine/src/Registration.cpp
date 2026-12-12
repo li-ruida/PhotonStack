@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -18,6 +19,23 @@
 #include "photonstack/StarCentroid.hpp"
 
 namespace photonstack {
+
+// The prepared catalogue owns the image and stable brightness-ranked indices.
+// Fit only stars that actually reach refinement, sharing failures as well.
+struct detail::ReferenceCentroids {
+    struct Entry {
+        std::once_flag once;
+        StarCentroidFit fit;
+    };
+    std::vector<Entry> entries;
+    explicit ReferenceCentroids(std::size_t n) : entries(n) {}
+    StarCentroidFit get(const ImageBuffer& image, const Star& star, std::size_t index) {
+        auto& entry = entries[index];
+        std::call_once(entry.once, [&] { entry.fit = fitStarCentroid(image, star.x, star.y); });
+        return entry.fit;
+    }
+};
+
 namespace {
 
 constexpr std::size_t kPolynomialFitTermCount = 6;
@@ -40,10 +58,16 @@ bool validImageStructure(const ImageBuffer& image) {
 }
 
 bool validImageBuffer(const ImageBuffer& image) {
-    return validImageStructure(image) &&
-           std::all_of(image.pixels.begin(), image.pixels.end(), [](float value) {
-               return std::isfinite(value);
-           });
+    if (!validImageStructure(image)) return false;
+    // Reduce a block at a time so the finite scan can use SIMD without
+    // sacrificing early exit on a corrupt image.
+    for (std::size_t i = 0; i < image.pixels.size();) {
+        const auto end = i + std::min<std::size_t>(4096, image.pixels.size() - i);
+        unsigned invalid = 0;
+        for (; i < end; ++i) invalid |= !std::isfinite(image.pixels[i]);
+        if (invalid) return false;
+    }
+    return true;
 }
 
 bool finiteSimilarityTransform(const SimilarityTransform& transform) {
@@ -92,10 +116,6 @@ float sampleNearest(const ImageBuffer& image, int x, int y, std::uint16_t channe
         .pixels[(static_cast<std::size_t>(y) * image.width + static_cast<std::uint32_t>(x)) * image.channels + channel];
 }
 
-float sampleBilinear(const ImageBuffer& image, float x, float y, std::uint16_t channel) {
-    return detail::sampleBilinearStraightAlpha(image, x, y, channel, false);
-}
-
 // Catmull-Rom reconstruction with a central-cell range clamp. Use the
 // existing straight-alpha bilinear sampler near boundaries or incomplete
 // coverage; negative kernel weights must never extrapolate through masks.
@@ -113,43 +133,52 @@ void sampleRegisteredPixel(const ImageBuffer& image, float x, float y, Registrat
                                     -.5*t*t + .5*t*t*t};
     };
     const auto wx = weights(x-ix), wy = weights(y-iy);
-    // The alpha sample is always bilinear. It can round below unity even
-    // when all four contributing alphas are one.
-    if (image.channels == 4) out[3] = sampleBilinear(image, x, y, 3);
-    const unsigned colors = image.channels == 4 ? 3 : image.channels;
-    // Visit each stencil position once for RGB, keeping each channel's
-    // accumulation order identical to the scalar sampler.
-    for (unsigned base = 0; base < colors; base += 4) {
-        const unsigned count = std::min(4U, colors - base);
-        std::array<double, 4> sums{};
-        std::array<float, 4> lows, highs;
-        lows.fill(std::numeric_limits<float>::infinity());
-        highs.fill(-std::numeric_limits<float>::infinity());
-        std::array<bool, 4> valid{true, true, true, true};
-        for (int j = 0; j < 4; ++j) {
-            const auto* source = image.pixels.data() + ((std::size_t(iy + j - 1) * image.width + ix - 1) * image.channels);
-            for (int i = 0; i < 4; ++i, source += image.channels) {
-                const double weight = wx[i] * wy[j];
-                const bool covered = image.channels != 4 || source[3] == 1.F;
-                for (unsigned c = 0; c < count; ++c) {
-                    const float v = source[base + c];
-                    valid[c] = valid[c] && covered && std::isfinite(v);
-                    sums[c] += weight * v;
-                    if (i >= 1 && i <= 2 && j >= 1 && j <= 2) {
-                        lows[c] = std::min(lows[c], v); highs[c] = std::max(highs[c], v);
+    // renderMappedRows has already validated every source sample. Specialize
+    // the contiguous RGB stencil so the compiler can vectorize across channels
+    // without changing the order of the 16 double-precision additions.
+    const auto stencil = [&]<unsigned stride, unsigned colors>() {
+        const auto step = stride ? stride : image.channels;
+        const auto row = std::size_t(image.width) * step;
+        const auto* origin = image.pixels.data() + (iy - 1) * row + std::size_t(ix - 1) * step;
+        for (unsigned base = 0; base < (stride ? colors : image.channels); base += colors) {
+            std::array<double, colors> sums{};
+            for (int j = 0; j < 4; ++j) {
+                for (int i = 0; i < 4; ++i) {
+                    const auto* source = origin + j * row + i * step + base;
+                    if constexpr (stride == 4) {
+                        if (source[3] != 1.F) {
+                            detail::sampleBilinearPixel(image, x, y, false, out);
+                            return;
+                        }
                     }
+                    const double weight = wx[i] * wy[j];
+                    for (unsigned c = 0; c < colors; ++c) sums[c] += weight * source[c];
                 }
             }
+            for (unsigned c = 0; c < colors; ++c) {
+                const auto* cell = origin + row + step + base + c;
+                const auto lo = std::min({cell[0], cell[step], cell[row], cell[row + step]});
+                const auto hi = std::max({cell[0], cell[step], cell[row], cell[row + step]});
+                out[base + c] = std::clamp(float(sums[c]), lo, hi);
+            }
         }
-        for (unsigned c = 0; c < count; ++c)
-            out[base + c] = valid[c] ? std::clamp(float(sums[c]), lows[c], highs[c])
-                                  : sampleBilinear(image, x, y, base + c);
-    }
+        if constexpr (stride == 4) {
+            // The four float bilinear weights can sum to slightly less than
+            // unity even on a completely opaque stencil.
+            const float tx = x - ix, ty = y - iy;
+            out[3] = float(double((1.F - tx) * (1.F - ty)) + double(tx * (1.F - ty)) +
+                           double((1.F - tx) * ty) + double(tx * ty));
+        }
+    };
+    if (image.channels == 4) stencil.operator()<4, 3>();
+    else if (image.channels == 3) stencil.operator()<3, 3>();
+    else stencil.operator()<0, 1>();
 }
 
 struct MatchedStarPair {
     Star reference;
     Star moving;
+    std::size_t referenceIndex = 0;
 };
 
 struct OffsetBin {
@@ -1098,15 +1127,17 @@ struct RegistrationCatalogs {
     std::vector<Star> ownedMovingStars;
     std::span<const Star> movingStars;
     RegistrationResult status;
+    detail::ReferenceCentroids* centroids = nullptr;
 
     RegistrationCatalogs(const RegistrationCatalogs& dense, std::size_t limit)
         : reference(dense.reference), moving(dense.moving),
           referenceStars(dense.referenceStars.first(std::min(limit, dense.referenceStars.size()))),
-          movingStars(dense.movingStars.first(std::min(limit, dense.movingStars.size()))), status(dense.status) {}
+          movingStars(dense.movingStars.first(std::min(limit, dense.movingStars.size()))), status(dense.status),
+          centroids(dense.centroids) {}
 
     RegistrationCatalogs(const ImageBuffer& ref, const ImageBuffer& target, const RegistrationOptions& options,
-                         const StarDetectionResult* prepared = nullptr)
-        : reference(ref), moving(target) {
+                         const StarDetectionResult* prepared = nullptr, detail::ReferenceCentroids* cache = nullptr)
+        : reference(ref), moving(target), centroids(cache) {
         const bool referenceValid = prepared && prepared->ok ? validImageStructure(reference) : validImageBuffer(reference);
         if (!referenceValid || !validImageBuffer(moving) || reference.channels != moving.channels) {
             status = registrationError("ImageBufferInvalid", "Reference and moving images must be finite matching buffers");
@@ -1303,7 +1334,7 @@ RegistrationResult detectSimilarityProjectedPairs(const RegistrationCatalogs& ca
         const int currentAssignment = referenceAssignments[bestReferenceIndex];
         if (currentAssignment < 0) {
             referenceAssignments[bestReferenceIndex] = static_cast<int>(pairs.size());
-            pairs.push_back({.reference = referenceStars[bestReferenceIndex], .moving = movingStar});
+            pairs.push_back({.reference = referenceStars[bestReferenceIndex], .moving = movingStar, .referenceIndex = bestReferenceIndex});
             continue;
         }
 
@@ -1313,6 +1344,7 @@ RegistrationResult detectSimilarityProjectedPairs(const RegistrationCatalogs& ca
             pairs[static_cast<std::size_t>(currentAssignment)] = {
                 .reference = referenceStars[bestReferenceIndex],
                 .moving = movingStar,
+                .referenceIndex = bestReferenceIndex,
             };
         }
     }
@@ -1355,9 +1387,12 @@ bool refineSimilarityCentroids(const RegistrationCatalogs& catalogs,
         const int cellY = std::clamp(static_cast<int>(pair.reference.y / reference.height * grid), 0, grid - 1);
         auto& count = cellCounts[cellY * grid + cellX];
         if (count >= perCell) continue;
-        const auto a = fitStarCentroid(reference, pair.reference.x, pair.reference.y);
+        const auto a = catalogs.centroids
+            ? catalogs.centroids->get(reference, pair.reference, pair.referenceIndex)
+            : fitStarCentroid(reference, pair.reference.x, pair.reference.y);
+        if (!a.ok) continue;
         const auto b = fitStarCentroid(moving, pair.moving.x, pair.moving.y);
-        if (!a.ok || !b.ok) continue;
+        if (!b.ok) continue;
         pair.reference.x = a.x; pair.reference.y = a.y;
         pair.moving.x = b.x; pair.moving.y = b.y;
         if (similarityResidual(pair, fit.transform) > local.matchTolerance) continue;
@@ -2205,7 +2240,8 @@ constexpr std::size_t distortionStarLimit = 6000;
 
 RegistrationResult matchDistortion(const ImageBuffer& reference, const ImageBuffer& moving,
                                    DistortionTransform& transform, const RegistrationOptions& options,
-                                   const StarDetectionResult* prepared = nullptr, std::size_t preparedLimit = 0) {
+                                   const StarDetectionResult* prepared = nullptr, std::size_t preparedLimit = 0,
+                                   detail::ReferenceCentroids* centroids = nullptr) {
     const detail::StageScope timer(detail::Stage::Solve);
     if (!validRegistrationOptions(options)) {
         return registrationError("ArgumentInvalid", "Registration options are outside valid ranges");
@@ -2213,8 +2249,9 @@ RegistrationResult matchDistortion(const ImageBuffer& reference, const ImageBuff
     RegistrationOptions localOptions = options;
     localOptions.matchTolerance = std::max(options.matchTolerance * 12.0F, 36.0F);
     localOptions.starDetection.maxStars = std::max(localOptions.starDetection.maxStars, distortionStarLimit);
-    const RegistrationCatalogs catalogs(reference, moving, localOptions,
-                                        preparedLimit >= localOptions.starDetection.maxStars ? prepared : nullptr);
+    const bool reuse = prepared && preparedLimit >= localOptions.starDetection.maxStars;
+    const RegistrationCatalogs catalogs(reference, moving, localOptions, reuse ? prepared : nullptr,
+                                        reuse ? centroids : nullptr);
     if (!catalogs.status.ok) return catalogs.status;
     const RegistrationCatalogs coarse(catalogs, options.starDetection.maxStars);
     const auto globalResult = matchSimilarity(coarse, options);
@@ -2453,6 +2490,8 @@ PreparedRegistrationReference Registration::prepareReference(ImageBuffer&& image
         reference.detection_.message = "Reference and moving images must be finite matching buffers";
     } else if (validRegistrationOptions(options)) {
         reference.detection_ = StarDetector().detect(reference.image_, detection);
+        if (options.refineSimilarityCentroids && reference.detection_.ok)
+            reference.centroids_ = std::make_shared<detail::ReferenceCentroids>(reference.detection_.stars.size());
     }
     return reference;
 }
@@ -2494,20 +2533,23 @@ RegistrationResult Registration::estimateTranslation(const PreparedRegistrationR
 RegistrationResult Registration::estimateSimilarity(const PreparedRegistrationReference& reference, const ImageBuffer& moving) const {
     if (!validRegistrationOptions(reference.options_))
         return registrationError("ArgumentInvalid", "Registration options are outside valid ranges");
-    const RegistrationCatalogs catalogs(reference.image_, moving, reference.options_, &reference.detection_);
+    const RegistrationCatalogs catalogs(reference.image_, moving, reference.options_, &reference.detection_,
+                                        reference.centroids_.get());
     return catalogs.status.ok ? matchSimilarity(catalogs, reference.options_) : catalogs.status;
 }
 
 RegistrationResult Registration::estimateAffine(const PreparedRegistrationReference& reference, const ImageBuffer& moving) const {
     if (!validRegistrationOptions(reference.options_))
         return registrationError("ArgumentInvalid", "Registration options are outside valid ranges");
-    const RegistrationCatalogs catalogs(reference.image_, moving, reference.options_, &reference.detection_);
+    const RegistrationCatalogs catalogs(reference.image_, moving, reference.options_, &reference.detection_,
+                                        reference.centroids_.get());
     return catalogs.status.ok ? matchAffine(catalogs, reference.options_) : catalogs.status;
 }
 
 RegistrationResult Registration::estimateDistortion(const PreparedRegistrationReference& reference, const ImageBuffer& moving,
                                                    DistortionTransform& transform) const {
-    return matchDistortion(reference.image_, moving, transform, reference.options_, &reference.detection_, reference.detectionLimit_);
+    return matchDistortion(reference.image_, moving, transform, reference.options_, &reference.detection_,
+                           reference.detectionLimit_, reference.centroids_.get());
 }
 
 namespace {

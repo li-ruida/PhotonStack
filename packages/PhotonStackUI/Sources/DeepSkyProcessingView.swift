@@ -54,7 +54,7 @@ struct DeepSkyProcessingView: View {
     var body: some View {
         VStack(alignment: compact ? .leading : .center, spacing: compact ? 6 : 16) {
             if !compact {
-                Image(systemName: "photo.stack").font(.system(size: 42)).foregroundStyle(.secondary)
+                Image(systemName: "photo.stack").font(.largeTitle).foregroundStyle(.secondary)
                 Text(presentation.title).font(.title3.weight(.semibold))
                     .accessibilityIdentifier("deep-sky.processing.title")
             }

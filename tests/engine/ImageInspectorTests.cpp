@@ -1007,7 +1007,7 @@ void testExactStellarMedian() {
         const auto expected = .5 * (double(ordered[upper]) + ordered[lower]);
         assert(photonstack::detail::stellarMedian(samples) == expected);
     };
-    for (auto count : {65536U, 65537U}) {
+    for (auto count : {65536U, 65537U, 524288U, 786437U}) {
         std::vector<float> samples(count);
         std::uint32_t state = 724U;
         for (auto& value : samples) {
@@ -5792,7 +5792,7 @@ void testAutoStretchExactOrderStatistics() {
     // Compare with a deliberately sorted reference (including ties, signed
     // values, odd/even populations, and excluded pixels), not another nth_element.
     for (bool withMask : {false, true})
-    for (unsigned count : {3U, 4U, 65U, 128U, 4097U}) {
+    for (unsigned count : {3U, 4U, 65U, 128U, 4097U, 524288U, 524301U}) {
         photonstack::ImageBuffer image;
         image.width = count + (withMask ? 1 : 0); image.height = 1; image.channels = 4;
         image.pixels.resize(image.sampleCount());
@@ -5827,6 +5827,16 @@ void testAutoStretchExactOrderStatistics() {
             assert(actual.midPoint == mid);
         }
     }
+    // Select on both sides of the median partition and at the median.
+    photonstack::ImageBuffer ramp;
+    ramp.width = 9;
+    ramp.height = 1;
+    ramp.channels = 1;
+    ramp.pixels = {0.5F, 1.0F, 0.25F, 0.875F, 0.0F, 0.625F, 0.125F, 0.75F, 0.375F};
+    for (float clip : {0.25F, 0.5F, 0.875F}) {
+        const auto options = photonstack::Stretch().estimateAuto(ramp, {.highlightClip = clip});
+        assert(options.whitePoint == clip);
+    }
 }
 
 void testAutoStretch() {
@@ -5853,6 +5863,14 @@ void testAutoStretch() {
     assert(result.image.pixels[15] == 0.0F);
     assert(result.image.pixels[16] == 0.0F);
     assert(result.image.pixels[19] == 0.0F);
+
+    auto movable = image;
+    const auto originalStorage = movable.pixels.data();
+    const auto owned = stretch.applyAuto(std::move(movable));
+    assert(owned.ok);
+    assert(owned.image.pixels.data() == originalStorage);
+    assert(owned.image.pixels == result.image.pixels);
+    assert(image.pixels[13] == 100.0F);
 
     auto visibleNonFinite = image;
     visibleNonFinite.pixels[19] = 1.0F;

@@ -13,6 +13,20 @@ extension PhotonStackWorkspaceModel {
 
     @discardableResult
     public func importAssets(from urls: [URL]) -> Bool {
+        // Finder and drag-and-drop share this entry point. A project must
+        // never be expanded as a folder of lights or a mosaic panel.
+        if urls.contains(where: { $0.pathExtension.lowercased() == ProjectRepository.packageExtension }) {
+            guard urls.count == 1, let directory = urls.first else {
+                errorMessage = language == .simplifiedChinese ? "请单独打开一个项目。" : "Open one project at a time."
+                return false
+            }
+            guard canImportAssetsImmediately else {
+                errorMessage = language == .simplifiedChinese ? "请在处理结束后打开项目。" : "Open the project after processing finishes."
+                return false
+            }
+            requestOpenProject(from: directory)
+            return false
+        }
         if usesMosaicWorkflow {
             let folders = urls.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
             if !folders.isEmpty {

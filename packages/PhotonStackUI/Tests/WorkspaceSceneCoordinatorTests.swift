@@ -61,3 +61,25 @@ import PhotonStackAppCore
     #expect(!store.canUndo)
 }
 #endif
+
+#if os(macOS)
+import PhotonStackProcessing
+
+@Test @MainActor func finderOpenRoutesPackagesThroughProjectTransitions() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let package = root.appendingPathComponent("Observation.photonstack", isDirectory: true)
+    let project = PhotonStackProject(name: "Saved")
+    try await ProjectRepository().save(project, to: package)
+    let model = PhotonStackWorkspaceModel(autosaveEnabled: false,
+        processingService: CLIProcessingService(executableURL: root.appendingPathComponent("no-worker")),
+        previewDirectory: root.appendingPathComponent("preview"))
+    #expect(!model.importAssets(from: [package]))
+    await model.activeTask?.value
+    #expect(model.project.id == project.id)
+    #expect(model.project.assets.isEmpty)
+    #expect(!model.importAssets(from: [package, root.appendingPathComponent("frame.fit")]))
+    #expect(model.errorMessage != nil)
+    #expect(model.project.id == project.id)
+}
+#endif

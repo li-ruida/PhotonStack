@@ -93,6 +93,7 @@ enum NativeFilePanels {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
+        panel.treatsFilePackagesAsDirectories = true
         panel.allowsMultipleSelection = false
         panel.message = message
         return panel

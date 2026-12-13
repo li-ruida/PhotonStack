@@ -23,6 +23,7 @@ public actor ProjectRepository {
     public static let maximumDocumentBytes: UInt64 = 256 * 1_024 * 1_024
 
     private let encoder: JSONEncoder
+    private let packageEncoder: JSONEncoder
     private let compactEncoder: JSONEncoder
     private let decoder: JSONDecoder
     private let fileManager: FileManager
@@ -73,11 +74,14 @@ public actor ProjectRepository {
         self.fileManager = fileManager
         self.maximumDocumentBytes = maximumDocumentBytes
         self.encoder = JSONEncoder()
+        self.packageEncoder = JSONEncoder()
         self.compactEncoder = JSONEncoder()
         self.decoder = JSONDecoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         compactEncoder.dateEncodingStrategy = .iso8601
+        packageEncoder.outputFormatting = [.sortedKeys]
+        packageEncoder.dateEncodingStrategy = .iso8601
         decoder.dateDecodingStrategy = .iso8601
     }
 
@@ -102,15 +106,15 @@ public actor ProjectRepository {
         if existing || (directory.pathExtension.lowercased() == Self.packageExtension &&
                         !fileManager.fileExists(atPath: legacy.path)) {
             let journal = try ProjectJournal(at: database, create: true, limit: maximumDocumentBytes)
-            let previous: ProjectPackage?
-            if existing, !(try journal.history()).isEmpty {
-                previous = try decoder.decode(ProjectPackage.self, from: journal.read())
+            let previous: ProjectPackage.Index?
+            if existing, try journal.hasRevisions() {
+                previous = try decoder.decode(ProjectPackage.Index.self, from: journal.read())
                 guard previous?.project.id == project.id else { throw JournalError.wrongProject }
             } else {
                 previous = nil
             }
             let snapshot = try ProjectPackage.archive(project, in: directory, previous: previous)
-            let data = try self.encoder.encode(snapshot)
+            let data = try packageEncoder.encode(snapshot)
             try BoundedDocumentIO.requireFits(data, maximumBytes: maximumDocumentBytes)
             var records = project.assets.map { ProjectRecord("asset", $0.id, $0.originalURL.path) }
             records += project.editGraph.operations.map { ProjectRecord("edit", $0.id, $0.kind.rawValue) }

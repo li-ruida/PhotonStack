@@ -200,6 +200,10 @@ public final class ProjectJournal {
         }
     }
 
+    public func hasRevisions() throws -> Bool {
+        try scalar("SELECT EXISTS(SELECT 1 FROM revisions)") != 0
+    }
+
     public func history() throws -> [SavedRevision] {
         try statement("SELECT id,created,automatic,length(document) FROM revisions ORDER BY id DESC") { query in
             var entries: [SavedRevision] = []

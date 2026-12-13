@@ -529,7 +529,8 @@ public struct PhotonStackRootView: View {
                 return
             }
             photonStackUILogger.notice("Importing \(urls.count, privacy: .public) asset URL(s) from app-open event")
-            PhotonStackApplicationActivity.enqueueExternalFileImports(urls)
+            // AppDelegate enqueues before posting. Startup may already have
+            // drained this event, so never enqueue the same package twice.
             let pendingURLs = PhotonStackApplicationActivity.drainPendingExternalFileImports()
             guard pendingURLs.isEmpty == false else {
                 return

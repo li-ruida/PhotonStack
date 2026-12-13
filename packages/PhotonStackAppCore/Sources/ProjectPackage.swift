@@ -5,6 +5,14 @@ import PhotonStorage
 /// The original asset URLs stay external. Only rendered products and the
 /// auxiliary files needed to interpret a scientific master are archived.
 struct ProjectPackage: Codable {
+    /// Incremental writes only need product generations and the owning ID.
+    /// Read and checksum the whole revision, but skip decoding its edit history.
+    struct Index: Decodable {
+        struct Owner: Decodable { let id: UUID }
+        let project: Owner
+        let products: [String: Product]
+    }
+
     struct Product: Codable {
         let folder: UUID
         let digest: String
@@ -47,7 +55,7 @@ struct ProjectPackage: Codable {
         return url
     }
 
-    static func archive(_ project: PhotonStackProject, in root: URL, previous: Self?) throws -> Self {
+    static func archive(_ project: PhotonStackProject, in root: URL, previous: Index?) throws -> Self {
         let fm = FileManager.default
         let originals = Set(project.assets.map { $0.originalURL.standardizedFileURL.path })
         var files = Set<URL>()

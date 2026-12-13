@@ -3828,12 +3828,18 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         }
     }
 
-    public func loadProject(from directory: URL) async {
+    func openRevisionCopy(from directory: URL, revision: Int64) {
+        guard !hasUnsavedChanges, !hasActiveProcessing else { return }
+        clearPendingAssetImports()
+        launch { await self.loadProject(from: directory, revision: revision) }
+    }
+
+    public func loadProject(from directory: URL, revision: Int64? = nil) async {
         await runLocalJob(title: "Open Project", kind: .inspect) {
             self.cancelMetadataRefresh()
             self.clearPendingAssetImports()
             await self.waitForPendingAutosave()
-            var loaded = try await self.projectRepository.load(from: directory)
+            var loaded = try await self.projectRepository.load(from: directory, revision: revision)
             if loaded.mosaicWorkflow ?? (loaded.template == .mosaic) { loaded.regroupMosaicLightSequences() }
             try Task.checkCancellation()
             self.clearProjectTransientState()
@@ -3851,13 +3857,15 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 self.project.updatedAt = Date()
             }
             self.restorePersistedRawOptions(for: self.selectedAsset)
-            self.currentProjectDirectory = directory
+            // Opening an older revision is non-destructive. The next save
+            // chooses a fresh destination and never autosaves over the source.
+            self.currentProjectDirectory = revision == nil ? directory : nil
             self.clearPreviewHistory()
             self.clearEditGraphHistory()
-            self.markRecentProject(directory: directory)
+            if revision == nil { self.markRecentProject(directory: directory) }
             self.projectChangeGeneration += 1
-            self.hasUnsavedChanges = repairedOperationLayerVisibility
-            if repairedOperationLayerVisibility {
+            self.hasUnsavedChanges = repairedOperationLayerVisibility || revision != nil
+            if repairedOperationLayerVisibility && revision == nil {
                 self.scheduleAutosaveIfNeeded()
             }
             return "\(self.localized(.openedProject)): \(directory.path)"
@@ -4434,15 +4442,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     private func currentResultGraphFingerprint() -> String {
-        struct State: Encodable { let graph: EditGraph; let layers: [ProcessingLayer]; let masks: [ProcessingArtifact] }
-        let maskIDs = Set(project.layers.compactMap(\.maskArtifactID))
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        // Match project persistence, which intentionally omits subsecond dates.
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(State(graph: project.editGraph, layers: project.layers,
-            masks: project.artifacts.filter { maskIDs.contains($0.id) })) else { return "" }
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        project.resultGraphFingerprint()
     }
 
     private func rememberCurrentResult() {
@@ -5816,6 +5816,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         var recipes: Set<String> = []
         if let currentProjectDirectory {
             paths.insert(currentProjectDirectory.appendingPathComponent(ProjectRepository.projectFileName).path)
+            paths.insert(currentProjectDirectory.appendingPathComponent(ProjectRepository.databaseName).path)
         }
         func addSourcePath(_ path: String) {
             if path.hasPrefix("/") { paths.insert(path) }

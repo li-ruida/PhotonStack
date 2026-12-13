@@ -1,0 +1,213 @@
+import Foundation
+import CryptoKit
+import PhotonStorage
+
+/// The original asset URLs stay external. Only rendered products and the
+/// auxiliary files needed to interpret a scientific master are archived.
+struct ProjectPackage: Codable {
+    struct Product: Codable {
+        let folder: UUID
+        let digest: String
+        let generation: String
+    }
+    let project: PhotonStackProject
+    let products: [String: Product]
+
+    private static func generation(_ file: URL) throws -> String {
+        let values = try FileManager.default.attributesOfItem(atPath: file.path)
+        guard values[.type] as? FileAttributeType == .typeRegular,
+              let inode = values[.systemFileNumber] as? NSNumber,
+              let bytes = values[.size] as? NSNumber,
+              let time = values[.modificationDate] as? Date else { throw JournalError.damagedRevision }
+        return "\(inode):\(bytes):\(time.timeIntervalSince1970.bitPattern)"
+    }
+
+    private static func digest(_ file: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var hash = SHA256()
+        while let part = try handle.read(upToCount: 1 << 20), !part.isEmpty {
+            try Task.checkCancellation()
+            hash.update(data: part)
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func productURL(_ source: String, folder: UUID, in root: URL) throws -> URL {
+        let name = URL(fileURLWithPath: source).lastPathComponent
+        guard source.hasPrefix("/"), !name.isEmpty, name != ".", name != "..", !name.contains("/") else {
+            throw JournalError.damagedRevision
+        }
+        let base = root.resolvingSymlinksInPath().standardizedFileURL
+        let url = base.appendingPathComponent("Products", isDirectory: true)
+            .appendingPathComponent(folder.uuidString, isDirectory: true).appendingPathComponent(name)
+        guard url.resolvingSymlinksInPath().standardizedFileURL.path == url.path else {
+            throw JournalError.damagedRevision
+        }
+        return url
+    }
+
+    static func archive(_ project: PhotonStackProject, in root: URL, previous: Self?) throws -> Self {
+        let fm = FileManager.default
+        let originals = Set(project.assets.map { $0.originalURL.standardizedFileURL.path })
+        var files = Set<URL>()
+        for artifact in project.artifacts where [.stackMaster, .editedImage, .mask, .meteorLayer, .starLayer].contains(artifact.kind) {
+            files.formUnion(artifact.outputURLs)
+        }
+        if let preview = project.workspaceState?.previewURL { files.insert(preview) }
+        if let result = project.workspaceState?.lastResult { files.insert(result.previewURL) }
+        files.formUnion(project.layers.compactMap(\.inputURL))
+        var auxiliary = Set<String>()
+        if let report = project.deepSkySettings?.lastReport {
+            let paths = [report.master, report.backgroundMaster, report.developed, report.rejectionHigh, report.rejectionLow]
+            auxiliary = Set(report.noiseReferencePaths + report.drizzlePaths + [report.sensorPatternReport ?? ""])
+            for path in paths + auxiliary where path.hasPrefix("/") { files.insert(URL(fileURLWithPath: path)) }
+        }
+
+        // Keep original reports and reuse evidence byte-for-byte. Rewriting
+        // them after a package move would invalidate their recorded hashes.
+        var evidence = Set<URL>()
+        func retainEvidence(for output: URL) {
+            let parent = output.deletingLastPathComponent()
+            let appReport = parent.appendingPathComponent("app-report.json")
+            let receipt = parent.appendingPathComponent("app-result-reuse.json")
+            if fm.fileExists(atPath: receipt.path) || previous?.products[receipt.path] != nil {
+                evidence.insert(receipt)
+                evidence.insert(appReport)
+            }
+        }
+        if let developed = project.deepSkySettings?.lastReport?.developed, developed.hasPrefix("/") {
+            retainEvidence(for: URL(fileURLWithPath: developed))
+        }
+        for op in project.editGraph.operations where op.kind == .stack && op.parameters["mode"] == "deepSkyRecipe" {
+            if let path = op.parameters["output"], path.hasPrefix("/") {
+                let output = URL(fileURLWithPath: path)
+                files.insert(output)
+                retainEvidence(for: output)
+            }
+        }
+        files.formUnion(evidence)
+        let groups = Dictionary(grouping: files.filter { url in
+            guard url.isFileURL, !originals.contains(url.standardizedFileURL.path) else { return false }
+            return evidence.contains(url) || [.fits, .tiff, .png, .jpeg, .heif].contains(AssetKind.detect(from: url)) ||
+                (auxiliary.contains(url.path) && ["txt","json","csv"].contains(url.pathExtension.lowercased()))
+        }, by: { $0.deletingLastPathComponent().standardizedFileURL.path })
+
+        var prior = previous?.products ?? [:]
+        for (path, product) in previous?.products ?? [:] {
+            let archived = try productURL(path, folder: product.folder, in: root)
+            prior[archived.path] = product
+        }
+        var products: [String: Product] = [:]
+        for group in groups.values {
+            var retained: [String: Product] = [:]
+            var inputs: [String: URL] = [:]
+            for file in group {
+                let path = file.path
+                let exists = fm.fileExists(atPath: path)
+                if let old = prior[path] {
+                    let archived = try productURL(path, folder: old.folder, in: root)
+                    if fm.fileExists(atPath: archived.path),
+                       !exists || archived.path == path || (try? generation(file)) == old.generation {
+                        retained[path] = old
+                        inputs[path] = archived
+                        continue
+                    }
+                }
+                if exists { inputs[path] = file }
+                else if evidence.contains(file) { throw JournalError.damagedRevision }
+            }
+            if retained.count == inputs.count && Set(retained.values.map(\.folder)).count <= 1 {
+                products.merge(retained) { old, _ in old }
+                continue
+            }
+
+            // Publish immutable siblings together. An interrupted save can only
+            // leave an unreferenced folder, never mutate a committed revision.
+            let folder = UUID()
+            for (path, file) in inputs {
+                try Task.checkCancellation()
+                let original = try generation(file)
+                let target = try productURL(path, folder: folder, in: root)
+                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.copyItem(at: file, to: target)
+                let hash = try digest(target)
+                guard try generation(file) == original else { throw JournalError.damagedRevision }
+                products[path] = Product(folder: folder, digest: hash, generation: retained[path]?.generation ?? original)
+            }
+        }
+        return Self(project: project, products: products)
+    }
+
+    func restore(in root: URL) throws -> PhotonStackProject {
+        var resolved: [String: URL] = [:]
+        for (path, product) in products {
+            let file = try Self.productURL(path, folder: product.folder, in: root)
+            _ = try Self.generation(file)
+            guard try Self.digest(file) == product.digest else { throw JournalError.damagedRevision }
+            resolved[path] = file
+        }
+        func relocate(_ url: URL) -> URL { resolved[url.path] ?? url }
+        func path(_ value: String) -> String { resolved[value]?.path ?? value }
+        func parameters(_ values: [String: String]) -> [String: String] {
+            values.mapValues(path)
+        }
+        var copy = project
+        for i in copy.layers.indices {
+            copy.layers[i].inputURL = copy.layers[i].inputURL.map(relocate)
+            copy.layers[i].parameters = parameters(copy.layers[i].parameters)
+        }
+        for i in copy.artifacts.indices {
+            var artifact = copy.artifacts[i]
+            artifact.outputURLs = artifact.outputURLs.map(relocate)
+            artifact.parameters = parameters(artifact.parameters)
+            for j in artifact.frames.indices {
+                artifact.frames[j].outputURL = artifact.frames[j].outputURL.map(relocate)
+                artifact.frames[j].sourceURL = artifact.frames[j].sourceURL.map(relocate)
+            }
+            copy.artifacts[i] = artifact
+        }
+        for i in copy.editGraph.operations.indices {
+            copy.editGraph.operations[i].parameters = parameters(copy.editGraph.operations[i].parameters)
+        }
+        if var state = copy.workspaceState {
+            state.previewURL = state.previewURL.map(relocate)
+            if var last = state.lastResult {
+                last.previewURL = relocate(last.previewURL)
+                if last.graphFingerprint == project.resultGraphFingerprint() {
+                    last.graphFingerprint = copy.resultGraphFingerprint()
+                }
+                state.lastResult = last
+            }
+            copy.workspaceState = state
+        }
+        if var report = copy.deepSkySettings?.lastReport {
+            report.master = path(report.master)
+            report.backgroundMaster = path(report.backgroundMaster)
+            report.developed = path(report.developed)
+            report.rejectionHigh = path(report.rejectionHigh)
+            report.rejectionLow = path(report.rejectionLow)
+            report.noiseReference = report.noiseReference.map(path)
+            report.noiseReferenceManifest = report.noiseReferenceManifest.map(path)
+            report.noiseReferenceInputs = report.noiseReferenceInputs.map(path)
+            report.drizzleWeights = report.drizzleWeights.map(path)
+            report.drizzleProvenance = report.drizzleProvenance.map(path)
+            report.sensorPatternReport = report.sensorPatternReport.map(path)
+            copy.deepSkySettings?.lastReport = report
+        }
+        return copy
+    }
+}
+
+extension PhotonStackProject {
+    public func resultGraphFingerprint() -> String {
+        struct State: Encodable { let graph: EditGraph; let layers: [ProcessingLayer]; let masks: [ProcessingArtifact] }
+        let ids = Set(layers.compactMap(\.maskArtifactID))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(State(graph: editGraph, layers: layers,
+            masks: artifacts.filter { ids.contains($0.id) })) else { return "" }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}

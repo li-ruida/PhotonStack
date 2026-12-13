@@ -1,6 +1,7 @@
 #if os(macOS)
 import AppKit
 import Foundation
+import PhotonStackAppCore
 import UniformTypeIdentifiers
 
 @MainActor
@@ -105,14 +106,24 @@ enum NativeFilePanels {
     static func makeSaveProjectPanel(message: String) -> NSSavePanel {
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
-        panel.nameFieldStringValue = "PhotonStack Project"
+        panel.nameFieldStringValue = "PhotonStack Project." + ProjectRepository.packageExtension
         panel.message = message
         return panel
     }
 
     static func saveProjectDirectory(message: String) -> URL? {
         let panel = makeSaveProjectPanel(message: message)
-        return panel.runModal() == .OK ? panel.url : nil
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        if url.pathExtension.lowercased() == ProjectRepository.packageExtension { return url }
+        let destination = url.appendingPathExtension(ProjectRepository.packageExtension)
+        guard !FileManager.default.fileExists(atPath: destination.path) else {
+            let alert = NSAlert()
+            alert.messageText = destination.lastPathComponent
+            alert.informativeText = CocoaError(.fileWriteFileExists).localizedDescription
+            alert.runModal()
+            return nil
+        }
+        return destination
     }
 
     static func makeExportImagePanel(message: String, format: WorkspaceExportFormat? = nil) -> NSSavePanel {

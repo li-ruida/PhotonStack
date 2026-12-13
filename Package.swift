@@ -17,11 +17,12 @@ let package = Package(
         .executable(name: "PhotonStackQualityQA", targets: ["PhotonStackQualityQA"]),
     ],
     targets: [
+        .target(name: "PhotonStorage", path: "packages/PhotonStorage/Sources"),
         .target(name: "PhotonGraph", path: "packages/PhotonGraph/Sources"),
         .testTarget(name: "PhotonGraphTests", dependencies: ["PhotonGraph"], path: "packages/PhotonGraph/Tests"),
         .target(
             name: "PhotonStackAppCore",
-            dependencies: ["PhotonGraph"],
+            dependencies: ["PhotonGraph", "PhotonStorage"],
             path: "packages/PhotonStackAppCore/Sources"
         ),
         .testTarget(

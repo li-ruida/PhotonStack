@@ -69,3 +69,11 @@ Every frame report and output image digest matched. Longer runs benefit from red
 The desktop scheduler admits CLI subprocesses across workspaces using separate interactive and image lanes. Large sequence commands consume the image lane and share the existing native CPU pool and device budgets within the child process. Queue order respects task priority, with FIFO at equal priority. Cancellation removes queued work or triggers the active child's termination handler.
 
 For a foreground deep-sky workflow the parent connects a private socket to the child's standard input. The coordinator honors pause and resume at progress boundaries. Already issued work can finish. A paused process retains memory, scheduler admission and temporary products. Cancellation is still available. A lost controller releases the wait. Normal CLI calls leave stdin untouched. This control is independent of durable recovery after process termination.
+
+## Project packages
+
+New macOS project saves use a `.photonstack` directory. Plain directories containing `project.json` keep their original format. To migrate one, open it and use **Save Project As…** with a new destination. **Open Revision as Copy…** reads an earlier revision into an unsaved workspace, leaving the selected history unchanged. Save or discard pending edits before opening a different revision.
+
+- `project.sqlite` uses full synchronous commits, foreign keys, an application identifier, a versioned schema, per-revision SHA-256 and ordered asset, edit, artifact and layer records. Manual versions are retained along with the twelve latest autosaves. Identical automatic revisions are coalesced.
+- `Products/<UUID>/` holds immutable groups of rendered images, masters, auxiliary diagnostics and available source receipts. Original lights and calibration data remain linked. Moving a package remaps the generated product URLs. Reopening checks their content. A verified export or refinish additionally checks the original report and source evidence.
+- A failed or interrupted save cannot replace an earlier committed revision. A failed copy or expired revision can leave an unreferenced product folder. Do not remove these folders without checking every retained revision. Historical data recovery depends on an intact SQLite database and the referenced product files.

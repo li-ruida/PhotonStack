@@ -60,6 +60,7 @@ add_library(photonstack_engine STATIC
   src/ScientificDisplayBridge.cpp
   src/StageProfile.cpp
   src/WorkerPool.cpp
+  src/Storage/FrameTileReader.cpp
   src/Stacker.cpp
   src/StarDetector.cpp
   src/StarCentroid.cpp

@@ -6,7 +6,8 @@
 #endif
 #include "RegisteredStackCache.hpp"
 #include "photonstack/WorkingMemory.hpp"
-#include <cstring>
+#include "photonstack/Runtime/TilePipeline.hpp"
+#include "photonstack/Storage/FrameTileReader.hpp"
 #include "photonstack/WorkerPool.hpp"
 #include "photonstack/StageProfile.hpp"
 #include "photonstack/Stacker.hpp"
@@ -28,12 +29,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
-#if defined(__unix__) || defined(__APPLE__)
-#include <sys/resource.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <cerrno>
-#endif
+
 
 #include "photonstack/FrameQualityAnalyzer.hpp"
 #include "photonstack/ImageCodec.hpp"
@@ -1274,17 +1270,6 @@ void processRobustTile(const PixelStorage& tileData, std::size_t frameCount, std
     }
 }
 
-std::size_t robustTilePixelCount(const ImageBuffer& image, std::size_t frameCount, std::size_t budget) {
-    const auto sampleBytesPerPixel = static_cast<std::size_t>(image.channels) * sizeof(float);
-    if (sampleBytesPerPixel == 0 || frameCount == 0 ||
-        frameCount > std::numeric_limits<std::size_t>::max() / sampleBytesPerPixel) return 0;
-    const auto allFramesPixelBytes = sampleBytesPerPixel * frameCount;
-    const auto pixelCapacity = std::min(image.pixelCount(), budget / allFramesPixelBytes);
-    // Preserve full-row batches when they fit. Very wide/long sequences split
-    // rows instead of silently exceeding the shared tile's memory budget.
-    return pixelCapacity >= image.width ? (pixelCapacity / image.width) * image.width : pixelCapacity;
-}
-
 StackResult stackCachedRobustFrames(const std::vector<std::filesystem::path>& paths,
                                     const std::vector<detail::RegisteredFrame>& registered,
                                     const StackOptions& options, const std::vector<std::size_t>& inputOrder,
@@ -1292,124 +1277,23 @@ StackResult stackCachedRobustFrames(const std::vector<std::filesystem::path>& pa
                                     StackProgressReporter& progress, double start, double end) {
     const detail::StageScope timer(detail::Stage::Combine);
     const auto frameCount = paths.size();
-    const auto tilePixels = robustTilePixelCount(output, frameCount, options.combineTileBytes);
-    if (tilePixels == 0)
-        return stackError("StackTileBudgetInsufficient", "Robust tile budget must hold at least one pixel from every frame");
-
-    const auto bytesPerFrameTile = tilePixels * output.channels * sizeof(float);
-    // Large sequences interleave hundreds of independent reads per tile.
-    // Keep several reads in flight, bounded by the same combine worker limit
-    // as CPU reduction. Tiny or single-worker jobs retain buffered serial I/O.
-    const auto readerCount = frameCount >= 16 && bytesPerFrameTile >= 16384
-        ? std::clamp<std::size_t>(options.combineWorkers ? options.combineWorkers : 8, 1, 8) : 1;
-    constexpr std::size_t readBufferBudget = 64ULL * 1024ULL * 1024ULL;
-    const auto proposedBuffer = std::min<std::size_t>(256 * 1024, readBufferBudget / frameCount) / 4096 * 4096;
-    std::size_t readBufferSize = proposedBuffer >= 8192 ? proposedBuffer : 0;
-    std::size_t openLimit = 128;
-#if defined(__unix__) || defined(__APPLE__)
-    struct FileDescriptors {
-        std::vector<int> values;
-        ~FileDescriptors() { for (const int fd : values) if (fd >= 0) ::close(fd); }
-    } descriptors;
-    const auto frameBytes = output.sampleCount() * sizeof(float);
-    std::size_t blockBytes = 0;
-    const bool directReads = bytesPerFrameTile >= 16384;
-    if (directReads) {
-        descriptors.values.resize(frameCount, -1);
-        readBufferSize = 0;
-        if (frameCount >= 64 && frameBytes > bytesPerFrameTile) {
-            // Interleaving hundreds of short sequential streams can trigger
-            // multi-terabyte speculative disk traffic on a single stack.
-            // Read adjacent tiles explicitly, sized to current available RAM.
-            const auto budget = detail::workingMemoryBudget() / 2;
-            const auto perFrame = std::min<std::size_t>({2U << 20, budget / frameCount, frameBytes});
-            if (perFrame / bytesPerFrameTile >= 2)
-                blockBytes = (perFrame / bytesPerFrameTile) * bytesPerFrameTile;
-            readBufferSize = blockBytes;
-        }
-    }
-    const auto openDirect = [&](std::size_t frame) {
-        const int fd = ::open(paths[frame].c_str(), O_RDONLY | O_CLOEXEC);
+    bool deviceReduction = false;
 #ifdef __APPLE__
-        if (fd >= 0 && frameCount >= 64) ::fcntl(fd, F_RDAHEAD, 0);
+    deviceReduction = options.preferMetalCombine && options.method == StackMethod::WinsorizedSigmaClip &&
+        output.channels == 4 && frameCount >= 8 && !options.collectNoiseDiagnostic &&
+        options.acceptedGroups.empty() && !options.collectAcceptedWeights;
 #endif
-        return fd;
-    };
-    struct rlimit limit{};
-    if (getrlimit(RLIMIT_NOFILE, &limit) == 0)
-        openLimit = std::min<std::uint64_t>(frameCount, limit.rlim_cur > 64 ? limit.rlim_cur - 64 : limit.rlim_cur / 2);
-#endif
-    std::vector<std::size_t> bufferSlots(frameCount);
-    std::size_t diskFrames = 0;
+    const auto plan = runtime::TilePlan::make(output.width, output.height, output.channels, frameCount,
+                                              options.combineTileBytes, options.combineWorkers, deviceReduction);
+    if (!plan.strips.pixels)
+        return stackError("StackTileBudgetInsufficient", "Robust tile budget must hold at least one pixel from every frame");
+    std::vector<storage::FrameSource> sources;
+    sources.reserve(frameCount);
     for (std::size_t i = 0; i < frameCount; ++i)
-        if (registered.empty() || !registered[i].resident) bufferSlots[i] = diskFrames++;
-    std::vector<char> readBuffers;
-    try {
-        readBuffers.resize(readBufferSize * diskFrames);
-    } catch (const std::bad_alloc&) {
-        // Continue with direct reads/default stream buffers under pressure.
-        readBufferSize = 0;
-#if defined(__unix__) || defined(__APPLE__)
-        blockBytes = 0;
-#endif
-    }
-    std::vector<std::ifstream> streams(frameCount);
-    for (std::size_t frame = 0; frame < std::min(frameCount, openLimit); ++frame) {
-        if (!registered.empty() && registered[frame].resident) continue;
-#if defined(__unix__) || defined(__APPLE__)
-        if (directReads) {
-            descriptors.values[frame] = openDirect(frame);
-            if (descriptors.values[frame] >= 0) continue;
-            if (errno == EMFILE) break;
-            return stackError("TemporaryStorageReadFailed", "Unable to open stack cache file: " + paths[frame].string());
-        }
-#endif
-        if (readBufferSize) streams[frame].rdbuf()->pubsetbuf(readBuffers.data() + bufferSlots[frame] * readBufferSize,
-                                                               static_cast<std::streamsize>(readBufferSize));
-        streams[frame].open(paths[frame], std::ios::binary);
-        if (!streams[frame]) return stackError("TemporaryStorageReadFailed",
-                                               "Unable to open stack cache file: " + paths[frame].string());
-    }
-    const auto readFrameTile = [&](std::size_t frame, std::size_t offset, char* destination, std::size_t bytes) {
-        if (!registered.empty() && registered[frame].resident) {
-            const auto& samples = *registered[frame].resident;
-            const auto size = samples.size() * sizeof(float);
-            if (offset > size || bytes > size - offset) return false;
-            std::memcpy(destination, reinterpret_cast<const char*>(samples.data()) + offset, bytes);
-            return true;
-        }
-#if defined(__unix__) || defined(__APPLE__)
-        if (directReads) {
-            const auto inBlock = blockBytes ? offset % blockBytes : 0;
-            char* buffer = blockBytes ? readBuffers.data() + bufferSlots[frame] * blockBytes : destination;
-            if (inBlock) {
-                std::memcpy(destination, buffer + inBlock, bytes);
-                return true;
-            }
-            const auto readBytes = blockBytes ? std::min(blockBytes, frameBytes - offset) : bytes;
-            const bool transient = descriptors.values[frame] < 0;
-            const int fd = transient ? openDirect(frame) : descriptors.values[frame];
-            if (fd < 0) return false;
-            std::size_t done = 0;
-            while (done < readBytes) {
-                const auto n = ::pread(fd, buffer + done, readBytes - done, static_cast<off_t>(offset + done));
-                if (n > 0) done += static_cast<std::size_t>(n);
-                else if (n != -1 || errno != EINTR) break;
-            }
-            if (transient) ::close(fd);
-            if (done != readBytes) return false;
-            if (blockBytes) std::memcpy(destination, buffer, bytes);
-            return true;
-        }
-#endif
-        auto& stream = streams[frame];
-        if (stream.is_open()) return bool(stream.read(destination, static_cast<std::streamsize>(bytes)));
-        std::ifstream overflow(paths[frame], std::ios::binary);
-        return bool(overflow.seekg(static_cast<std::streamoff>(offset)).read(destination,
-                     static_cast<std::streamsize>(bytes)));
-    };
-
-    PixelStorage tileData;
+        sources.push_back({paths[i], registered.empty() ? nullptr : registered[i].resident});
+    storage::FrameTileReader reader(std::move(sources), output.sampleCount(), plan.strips.pixels * output.channels,
+                                    detail::workingMemoryBudget() / 2);
+    const auto readerCount = plan.readers;
     if (options.collectAcceptedWeights) metrics.acceptedWeights = output;
     if (!options.acceptedGroups.empty()) {
         if (output.colorEncoding != ColorEncoding::Linear || (output.channels != 3 && output.channels != 4))
@@ -1440,20 +1324,17 @@ StackResult stackCachedRobustFrames(const std::vector<std::filesystem::path>& pa
     }
     progress.report(StackProgressStage::Combining, start, 0, 0, output.height);
 
-    for (std::size_t startPixel = 0; startPixel < output.pixelCount(); startPixel += tilePixels) {
-        const auto pixelCount = std::min(tilePixels, output.pixelCount() - startPixel);
-        const auto tileSamples = pixelCount * output.channels;
+    std::size_t failed = frameCount;
+    const auto load = [&](image::Strip strip, PixelStorage& tileData) {
+        const auto tileSamples = strip.pixels * output.channels;
         tileData.resize(tileSamples * frameCount);
-        const auto byteCount = tileSamples * sizeof(float);
-
         std::array<std::size_t, 8> errors;
         errors.fill(frameCount);
         detail::runWorkers(readerCount, [&](std::size_t worker) {
             for (std::size_t frame = frameCount * worker / readerCount;
                  frame < frameCount * (worker + 1) / readerCount; ++frame) {
                 auto* samples = tileData.data() + frame * tileSamples;
-                if (!readFrameTile(frame, startPixel * output.channels * sizeof(float),
-                                   reinterpret_cast<char*>(samples), byteCount)) {
+                if (!reader.read(frame, strip.first * output.channels, {samples, tileSamples})) {
                     errors[worker] = frame;
                     break;
                 }
@@ -1467,25 +1348,29 @@ StackResult stackCachedRobustFrames(const std::vector<std::filesystem::path>& pa
                 }
             }
         });
-        const auto failed = *std::min_element(errors.begin(), errors.end());
-        if (failed < frameCount)
-            return stackError("TemporaryStorageReadFailed", "Unable to read stack cache file: " + paths[failed].string());
-
-        processRobustTile(tileData, frameCount, pixelCount, output.channels,
-                          startPixel, options, inputOrder, output,
+        failed = *std::min_element(errors.begin(), errors.end());
+        return failed == frameCount;
+    };
+    const auto reduce = [&](image::Strip strip, const PixelStorage& tileData) {
+        processRobustTile(tileData, frameCount, strip.pixels, output.channels,
+                          strip.first, options, inputOrder, output,
                           options.collectRejectionMaps ? &metrics : nullptr,
                           options.collectNoiseDiagnostic ? &metrics.noiseDiagnostic : nullptr,
                           options.acceptedGroups.empty() ? nullptr : &metrics,
                           options.collectAcceptedWeights ? &metrics.acceptedWeights : nullptr);
-        const auto completedRows = static_cast<std::uint32_t>((startPixel + pixelCount) / output.width);
-        const auto previousRows = static_cast<std::uint32_t>(startPixel / output.width);
+    };
+    const auto publish = [&](image::Strip strip) {
+        const auto completedRows = static_cast<std::uint32_t>((strip.first + strip.pixels) / output.width);
+        const auto previousRows = static_cast<std::uint32_t>(strip.first / output.width);
         const auto interval = std::max<std::uint32_t>(1, output.height / 100);
         if (completedRows == output.height || completedRows / interval != previousRows / interval) {
             const double fraction = static_cast<double>(completedRows) / output.height;
             progress.report(StackProgressStage::Combining, start + (end - start) * fraction,
                             0, completedRows, output.height);
         }
-    }
+    };
+    if (!runtime::runTiles(plan, load, reduce, publish))
+        return stackError("TemporaryStorageReadFailed", "Unable to read stack cache file: " + paths.at(failed).string());
 
     progress.report(StackProgressStage::Finalizing, end);
     metrics.image = std::move(output);
@@ -1545,7 +1430,8 @@ StackResult streamRobustFiles(const std::vector<std::filesystem::path>& inputs, 
         return result;
     }
 
-    if (robustTilePixelCount(referenceResult.image, inputs.size(), options.combineTileBytes) == 0)
+    if (!image::StripLayout::fit(referenceResult.image.width, referenceResult.image.height,
+                                referenceResult.image.channels, inputs.size(), options.combineTileBytes).pixels)
         return stackError("StackTileBudgetInsufficient", "Robust tile budget must hold at least one pixel from every frame");
 
     TemporaryFrameCache cache;

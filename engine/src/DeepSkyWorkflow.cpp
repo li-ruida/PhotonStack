@@ -19,7 +19,7 @@
 #include "photonstack/NonlocalDenoiser.hpp"
 
 #include <algorithm>
-#include <atomic>
+#include "photonstack/Runtime/FrameResources.hpp"
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -447,32 +447,6 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         const bool streamSelected = !directCache && !o.sensorPattern && !o.cfaDrizzle;
         const auto suffix = directCache ? ".f32" : ".fits";
         std::vector<detail::RegisteredFrame> registered(inputs.size());
-        std::atomic<std::uint64_t> residentBytes{0};
-        std::uint64_t registeredCacheBudget = 0;
-        std::mutex cacheWriter;
-        const auto saveAligned = [&](std::size_t index, auto&& image) {
-            if (o.quality.overrides.size() == inputs.size() &&
-                o.quality.overrides[index] == FrameSelectionOverride::Reject) return;
-            if (o.cfaDrizzle || streamSelected) return; // Only the measured transform is used; raw CFA is accumulated later.
-            aligned[index] = work.path / (std::to_string(index) + suffix);
-            if (directCache) {
-                const auto bytes = image.pixels.size() * sizeof(float);
-                auto used = residentBytes.load();
-                bool resident = false;
-                while (bytes <= registeredCacheBudget - used) {
-                    if (residentBytes.compare_exchange_weak(used, used + bytes)) { resident = true; break; }
-                }
-                // Avoid concurrent large writes contending for the same
-                // volume while other workers are reading and registering.
-                std::unique_lock writer(cacheWriter, std::defer_lock);
-                if (!resident) writer.lock();
-                const auto r = detail::writeRegisteredFrame(aligned[index], std::forward<decltype(image)>(image),
-                                                             o.stack.normalizeBackground,
-                                                             registered[index], resident);
-                if (resident && !registered[index].resident) residentBytes.fetch_sub(bytes);
-                ensure(r.ok, r.errorCode, r.message);
-            } else write(image, aligned[index]);
-        };
         const bool assessNativeGrid = !alignFrames;
         // Analysis ends after assessment. Reserve the stack/finish range only
         // for full runs, so the review progress bar uses its full scale.
@@ -493,21 +467,33 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         // The translation vote tie path can retain a hash bin for every pair.
         const auto matchingBytes = stars > 8192 ? available : std::max<std::uint64_t>(128ULL << 20, 128 * stars * stars);
         const auto unreserved = available > reserved ? available - reserved : 0;
-        const auto cacheBudget = (!alignFrames && (!streamSelected || o.analysisOnly)) ? 0 :
-            std::min<std::uint64_t>(unreserved / 8, 2ULL << 30);
-        // Registered frames are immutable and revisited by every stack tile.
-        // Retain a bounded subset rather than an LRU that would cycle the full sequence.
-        registeredCacheBudget = directCache && !o.analysisOnly ? std::min<std::uint64_t>(unreserved / 8, 2ULL << 30) : 0;
-        const auto memoryBudget = unreserved - cacheBudget - registeredCacheBudget;
-        // Transfer decoded cache reservations to the registered cache as
-        // frames leave it. In-flight pixels are covered by frameCapacity.
-        const bool shareCache = registeredCacheBudget && cacheBudget && alignFrames;
-        if (shareCache) registeredCacheBudget += cacheBudget;
-        std::uint64_t retainedBytes = 0;
+        runtime::FrameResources resources(inputs.size(), unreserved,
+            alignFrames || (streamSelected && !o.analysisOnly), directCache && !o.analysisOnly);
+        const auto memoryBudget = resources.transientBytes();
+        std::mutex cacheWriter;
+        const auto saveAligned = [&](std::size_t index, auto&& image) {
+            if (o.quality.overrides.size() == inputs.size() &&
+                o.quality.overrides[index] == FrameSelectionOverride::Reject) return;
+            if (o.cfaDrizzle || streamSelected) return; // Only the measured transform is used; raw CFA is accumulated later.
+            aligned[index] = work.path / (std::to_string(index) + suffix);
+            if (directCache) {
+                const auto bytes = image.pixels.size() * sizeof(float);
+                const bool resident = resources.retainRegistered(index, bytes);
+                // Avoid concurrent large writes contending for the same
+                // volume while other workers are reading and registering.
+                std::unique_lock writer(cacheWriter, std::defer_lock);
+                if (!resident) writer.lock();
+                const auto r = detail::writeRegisteredFrame(aligned[index], std::forward<decltype(image)>(image),
+                                                             o.stack.normalizeBackground,
+                                                             registered[index], resident);
+                if (resident && !registered[index].resident) resources.releaseRegistered(index);
+                ensure(r.ok, r.errorCode, r.message);
+            } else write(image, aligned[index]);
+        };
         std::vector<ImageReadResult> decodedCache(inputs.size());
         const auto takeLight = [&](std::size_t i) {
             if (decodedCache[i].image.empty()) return readLight(i);
-            if (shareCache) residentBytes.fetch_sub(decodedCache[i].image.pixels.size() * sizeof(float));
+            resources.releaseDecoded(i);
             return std::move(decodedCache[i]);
         };
         const auto frameCapacity = [&](std::size_t i, std::uint64_t referencePixels) -> std::size_t {
@@ -606,7 +592,7 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                 auto native = analyzer.sample(decoded.image, o.quality, {}, assessNativeGrid);
                 if (native.ok && assessNativeGrid && !o.analysisOnly && !o.sensorPattern)
                     saveAligned(i, decoded.image);
-                return {std::move(native), {}, {}, cacheBudget ? std::move(decoded) : ImageReadResult{}};
+                return {std::move(native), {}, {}, resources.cachesDecoded() ? std::move(decoded) : ImageReadResult{}};
             };
             const auto recordMeasurement = [&](std::size_t i, Measurement measured) {
                 auto& f = result.frames[i];
@@ -614,10 +600,8 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                 if (!measured.readError.empty()) { f.errorCode = measured.readError; f.message = measured.readMessage; return; }
                 f.native = std::move(measured.native);
                 const auto bytes = measured.decoded.image.pixels.size() * sizeof(float);
-                if (f.native.ok && bytes && bytes <= cacheBudget - retainedBytes) {
+                if (f.native.ok && resources.retainDecoded(i, bytes)) {
                     decodedCache[i] = std::move(measured.decoded);
-                    retainedBytes += bytes;
-                    if (shareCache) residentBytes.fetch_add(bytes);
                 }
                 // Reports retain scalar evidence only. With alignment disabled,
                 // this is already the final temporal grid; move it into assessment.
@@ -949,6 +933,7 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         const auto releaseAligned = [&](std::size_t sourceIndex) {
             if (registered.at(sourceIndex).resident) {
                 registered[sourceIndex].resident.reset();
+                resources.releaseRegistered(sourceIndex);
                 return;
             }
             const auto& path = aligned.at(sourceIndex);
@@ -959,7 +944,10 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
             ensure(removed && !error, "TemporaryStorageReleaseFailed", "Unable to release aligned work file: " + path.string());
         };
         for (std::size_t i = 0; i < decodedCache.size(); ++i)
-            if (!result.frames[i].assessment.selected) decodedCache[i] = {};
+            if (!result.frames[i].assessment.selected) {
+                decodedCache[i] = {};
+                resources.releaseDecoded(i);
+            }
         // Rejected images are no longer needed. Selected ones are released only
         // when Stacker guarantees it has consumed every sample from that file.
         for (std::size_t i = 0; i < aligned.size(); ++i)

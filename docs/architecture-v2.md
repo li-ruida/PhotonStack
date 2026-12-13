@@ -77,3 +77,9 @@ New macOS project saves use a `.photonstack` directory. Plain directories contai
 - `project.sqlite` uses full synchronous commits, foreign keys, an application identifier, a versioned schema, per-revision SHA-256 and ordered asset, edit, artifact and layer records. Manual versions are retained along with the twelve latest autosaves. Identical automatic revisions are coalesced.
 - `Products/<UUID>/` holds immutable groups of rendered images, masters, auxiliary diagnostics and available source receipts. Original lights and calibration data remain linked. Moving a package remaps the generated product URLs. Reopening checks their content. A verified export or refinish additionally checks the original report and source evidence.
 - A failed or interrupted save cannot replace an earlier committed revision. A failed copy or expired revision can leave an unreferenced product folder. Do not remove these folders without checking every retained revision. Historical data recovery depends on an intact SQLite database and the referenced product files.
+
+## Registration
+
+`Registration/TransformGeometry.hpp` defines the shared point mappings and finite checks for fitting and rendering. `Registration/Resampler.cpp` owns the CPU row streaming, coordinate grid, interpolation, distortion warping and Metal dispatch. A prepared reference owns its centroid fits and at most two immutable matching indexes for the dense catalog and a brightness-ranked prefix. A cell stores a 32-bit chain head. Inserting in reverse preserves the previous traversal and tie order.
+
+On the same 32/64/272-frame recipes, the star-matching stage reported 0.015/0.038/0.180 seconds compared with 0.034/0.076/0.331 seconds on the reference. End-to-end times were 6.25/9.22/40.18 seconds. This change helps matching but the stage is a small part of the total. All frame reports and file hashes matched.

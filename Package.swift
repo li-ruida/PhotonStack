@@ -92,6 +92,7 @@ let package = Package(
                 "src/ReconstructionProtection.cpp",
                 "src/RawCodec.cpp",
                 "src/Registration.cpp",
+                "src/Registration/Resampler.cpp",
                 "src/ScientificDisplayBridge.cpp",
                 "src/StageProfile.cpp",
                 "src/WorkerPool.cpp",

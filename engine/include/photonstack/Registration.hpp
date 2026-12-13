@@ -12,7 +12,7 @@
 #include "photonstack/StarDetector.hpp"
 
 namespace photonstack {
-namespace detail { struct ReferenceCentroids; }
+namespace detail { struct ReferenceCatalogCache; }
 
 struct Translation {
     float dx = 0.0F;
@@ -119,7 +119,7 @@ class PreparedRegistrationReference {
     ImageBuffer image_;
     RegistrationOptions options_;
     StarDetectionResult detection_;
-    std::shared_ptr<detail::ReferenceCentroids> centroids_;
+    std::shared_ptr<detail::ReferenceCatalogCache> catalogCache_;
     std::size_t detectionLimit_ = 0;
 };
 

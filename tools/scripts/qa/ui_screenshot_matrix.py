@@ -14,18 +14,24 @@ import plistlib
 import subprocess
 
 
-def record_build_provenance(binary, output, *, resume):
+def executable_digest(binary):
     digest = hashlib.sha256()
     with binary.open("rb") as executable:
         for chunk in iter(lambda: executable.read(1024 * 1024), b""):
             digest.update(chunk)
-    binary_sha256 = digest.hexdigest()
+    return digest.hexdigest()
+
+
+def record_build_provenance(binary, output, *, resume):
+    binary_sha256 = executable_digest(binary)
+    cli_sha256 = executable_digest(binary.with_name("photonstack"))
     provenance_path = output / "build-provenance.json"
     has_captures = any(output.glob("*.png"))
     if provenance_path.exists():
         previous = json.loads(provenance_path.read_text())
-        if previous.get("binarySHA256") != binary_sha256 and (resume or has_captures):
-            raise ValueError("QA binary differs from this output's build provenance; use a fresh output directory")
+        if (resume or has_captures) and (previous.get("binarySHA256") != binary_sha256 or
+                                        previous.get("cliSHA256") != cli_sha256):
+            raise ValueError("QA binary or CLI differs from this output's build provenance; use a fresh output directory")
     elif has_captures:
         raise ValueError("Existing PNGs have no build provenance; use a fresh output directory")
     linked_build = subprocess.run(
@@ -35,6 +41,7 @@ def record_build_provenance(binary, output, *, resume):
     provenance = {
         "binaryPath": str(binary),
         "binarySHA256": binary_sha256,
+        "cliSHA256": cli_sha256,
         "linkedBuild": linked_build,
     }
     pending = output / "build-provenance.json.tmp"

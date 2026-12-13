@@ -259,12 +259,24 @@ func edit(_ field: AXUIElement, text: String, commit: Bool = true) throws {
     _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
     try click(field)
     try key(0, flags: .maskCommand)
+    // The input method can consume Cmd-A while committing marked text.
+    // Confirm selection before replacing content in a text editor.
+    if !commit, !value(field).isEmpty,
+       let selected = attribute(field, kAXSelectedTextAttribute) as? String, selected != value(field) {
+        try key(0, flags: .maskCommand)
+        try wait("full text selection", timeout: 3) {
+            (attribute(field, kAXSelectedTextAttribute) as? String) == value(field)
+        }
+    }
     if text.isEmpty { try key(51) } else { try type(text) }
     if commit { try key(36); try focusCanvas() }
 }
 func search(_ text: String) throws {
-    try edit(requireField("finish.advanced.search"), text: text, commit: false)
-    Thread.sleep(forTimeInterval: 0.25)
+    let identifier = "finish.advanced.search"
+    try edit(requireField(identifier), text: text, commit: false)
+    try wait("advanced search to contain exactly '\(text)'", timeout: 3) {
+        field(identifier).map(value) == text
+    }
 }
 func width() -> Double {
     guard let node = find("workspace.inspector.resize") else { return .nan }

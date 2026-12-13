@@ -1,10 +1,14 @@
 // Exercise the private fitting boundary without publishing an engine API solely for tests.
-#include "../../engine/src/Registration.cpp"
+#include "../../engine/src/Registration/TransformFit.hpp"
+#include "../../engine/src/Registration/SpatialPointIndex.hpp"
+#include <algorithm>
+#include <cmath>
 #include <stdexcept>
 #include <numeric>
 
 int main() {
     using namespace photonstack;
+    using namespace photonstack::registration;
     auto require = [](bool ok) { if (!ok) throw std::runtime_error("Non-finite registration fit regression"); };
     DistortionTransform transform; transform.useProjective = true; transform.projective.h20 = 1;
     std::vector<MatchedStarPair> pairs;

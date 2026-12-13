@@ -1,3 +1,4 @@
+#include "photonstack/Core/TileLayout.hpp"
 #include "photonstack/TileProcessor.hpp"
 
 #include <algorithm>
@@ -62,25 +63,11 @@ TileProcessResult TileProcessor::forEachTile(const ImageBuffer& image, const Til
     TileProcessResult result;
     result.ok = true;
 
-    for (std::uint32_t y = 0; y < image.height;) {
-        for (std::uint32_t x = 0; x < image.width;) {
-            const TileRect tile = {
-                .x = x,
-                .y = y,
-                .width = std::min(options.tileWidth, image.width - x),
-                .height = std::min(options.tileHeight, image.height - y),
-            };
-            callback(tile);
-            result.tiles += 1;
-            if (options.tileWidth >= image.width - x) {
-                break;
-            }
-            x += options.tileWidth;
-        }
-        if (options.tileHeight >= image.height - y) {
-            break;
-        }
-        y += options.tileHeight;
+    const image::TileLayout layout(image.width, image.height, options.tileWidth, options.tileHeight);
+    for (std::size_t index = 0; index < layout.count(); ++index) {
+        const auto tile = layout[index].output;
+        callback({tile.x, tile.y, tile.width, tile.height});
+        ++result.tiles;
     }
 
     return result;

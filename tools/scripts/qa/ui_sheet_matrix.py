@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise all registered real ToolSheetShell views in the isolated DEBUG QA bundle.
+"""Exercise all registered real ToolSheetShell views in the isolated instrumented QA bundle.
 
 Each case records initial, minimum, resized and reopened captures. Input comes
 from a separate AX/real mouse-event process; the app verifies native sheet geometry and Escape.
@@ -79,7 +79,7 @@ def main():
                 (output / (name + suffix)).unlink(missing_ok=True)
             width, height = args.size.split("x")
             with (output / (name + ".log")).open("w") as log:
-                process = subprocess.Popen([str(binary), "--qa-sheet", sheet, "--qa-language", language,
+                process = subprocess.Popen([str(binary), "-ApplePersistenceIgnoreState", "YES", "--qa-sheet", sheet, "--qa-language", language,
                     "--qa-appearance", appearance, "--qa-width", width, "--qa-height", height,
                     "--qa-output", str(output)], env=environment, stdout=log, stderr=log)
                 try:

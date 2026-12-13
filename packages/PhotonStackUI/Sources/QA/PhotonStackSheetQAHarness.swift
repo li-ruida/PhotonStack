@@ -1,9 +1,9 @@
-#if DEBUG && os(macOS)
+#if (DEBUG || PHOTONSTACK_QA) && os(macOS)
 import AppKit
 import PhotonStackAppCore
 import SwiftUI
 
-/// Debug-only host for the separately bundled QA application. It presents the
+/// Instrumented host for the separately bundled QA application. It presents the
 /// shipping views, so lifecycle evidence does not come from UI replicas.
 @MainActor
 public struct PhotonStackSheetQAHarness: View {

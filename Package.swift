@@ -17,8 +17,12 @@ let package = Package(
         .executable(name: "PhotonStackQualityQA", targets: ["PhotonStackQualityQA"]),
     ],
     targets: [
+        .target(name: "PhotonStorage", path: "packages/PhotonStorage/Sources"),
+        .target(name: "PhotonGraph", path: "packages/PhotonGraph/Sources"),
+        .testTarget(name: "PhotonGraphTests", dependencies: ["PhotonGraph"], path: "packages/PhotonGraph/Tests"),
         .target(
             name: "PhotonStackAppCore",
+            dependencies: ["PhotonGraph", "PhotonStorage"],
             path: "packages/PhotonStackAppCore/Sources"
         ),
         .testTarget(
@@ -88,10 +92,15 @@ let package = Package(
                 "src/ReconstructionProtection.cpp",
                 "src/RawCodec.cpp",
                 "src/Registration.cpp",
+                "src/Registration/TransformFit.cpp",
+                "src/Registration/Resampler.cpp",
                 "src/ScientificDisplayBridge.cpp",
                 "src/StageProfile.cpp",
                 "src/WorkerPool.cpp",
+                "src/Storage/FrameTileReader.cpp",
+                "src/Storage/PackedFrame.cpp",
                 "src/Stacker.cpp",
+                "src/Integration/RobustTile.cpp",
                 "src/StarDetector.cpp",
                 "src/StarCentroid.cpp",
                 "src/StarColorCalibrator.cpp",

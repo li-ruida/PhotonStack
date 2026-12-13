@@ -120,8 +120,36 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
   <string>${GIT_COMMIT}</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
+  <key>UTExportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>dev.photonstack.project</string>
+      <key>UTTypeDescription</key>
+      <string>PhotonStack Project</string>
+      <key>UTTypeConformsTo</key>
+      <array><string>com.apple.package</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>photonstack</string></array>
+      </dict>
+    </dict>
+  </array>
   <key>CFBundleDocumentTypes</key>
   <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>PhotonStack Project</string>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>LSHandlerRank</key>
+      <string>Owner</string>
+      <key>LSTypeIsPackage</key>
+      <true/>
+      <key>LSItemContentTypes</key>
+      <array><string>dev.photonstack.project</string></array>
+    </dict>
     <dict>
       <key>CFBundleTypeName</key>
       <string>PhotonStack Supported Images</string>

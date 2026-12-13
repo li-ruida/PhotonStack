@@ -12,14 +12,23 @@ if pgrep -f '/PhotonStackQualityQA.app/Contents/MacOS/PhotonStackQualityQA$' >/d
   echo 'A QA instance is already running; inspect or close that instance first.' >&2
   exit 1
 fi
-qa_cli="$qa_root/build/release/apps/PhotonStackCLI/photonstack"
+qa_cli="${PHOTONSTACK_QA_CLI:-$qa_root/build/release/apps/PhotonStackCLI/photonstack}"
 [[ -x "$qa_cli" ]] || { echo 'Build the CLI first.' >&2; exit 1; }
 # A preserved baseline can supply its already-built executable. It is still
 # staged into a separate QA bundle; the production app is never replaced.
 qa_bin="${PHOTONSTACK_QA_EXECUTABLE:-}"
 if [[ -z "$qa_bin" ]]; then
-  swift build --package-path "$qa_root" --product PhotonStackQualityQA
-  qa_bin="$(swift build --package-path "$qa_root" --show-bin-path)/PhotonStackQualityQA"
+  qa_build=(swift build --package-path "$qa_root")
+  case "${PHOTONSTACK_QA_CONFIGURATION:-debug}" in
+    debug) ;;
+    release)
+      # Keep instrumentation out of the shipping application's build cache.
+      qa_build+=(-c release --scratch-path "$qa_root/build/qa-swift" -Xswiftc -DPHOTONSTACK_QA)
+      ;;
+    *) echo 'PHOTONSTACK_QA_CONFIGURATION must be debug or release.' >&2; exit 2 ;;
+  esac
+  "${qa_build[@]}" --product PhotonStackQualityQA >&2
+  qa_bin="$("${qa_build[@]}" --show-bin-path)/PhotonStackQualityQA"
 fi
 [[ -x "$qa_bin" ]] || { echo 'QA executable is missing.' >&2; exit 1; }
 mkdir -p "$qa_root/artifacts"

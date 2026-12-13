@@ -7,7 +7,7 @@ extension QAAutomation {
     /// Rendering integration evidence, not a test of the curve algorithm or
     /// scientific image quality. The AX driver first opens the real Curves tab.
     func verifyFITSCurve(window: NSWindow, output: URL, name: String) async throws -> [String: Any] {
-        #if DEBUG
+        #if DEBUG || PHOTONSTACK_QA
         guard let input = model.currentInputURL, ["fit", "fits", "fts"].contains(input.pathExtension.lowercased()),
               window.attachedSheet == nil else { throw failure("FITS curve probe needs the main scientific canvas") }
         let assets = model.project.assets
@@ -64,11 +64,11 @@ extension QAAutomation {
         try writeJSON(report, to: reportURL)
         return report
         #else
-        throw failure("FITS curve inspection requires the DEBUG QA build")
+        throw failure("FITS curve inspection requires an instrumented QA build")
         #endif
     }
 
-    #if DEBUG
+    #if DEBUG || PHOTONSTACK_QA
     private struct CurveCanvasSample {
         let sha256: String
         let provenance: String

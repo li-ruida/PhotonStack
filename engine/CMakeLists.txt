@@ -56,11 +56,16 @@ add_library(photonstack_engine STATIC
   src/LocalContrast.cpp
   src/RawCodec.cpp
   src/Registration.cpp
+  src/Registration/TransformFit.cpp
+  src/Registration/Resampler.cpp
   src/ReconstructionProtection.cpp
   src/ScientificDisplayBridge.cpp
   src/StageProfile.cpp
   src/WorkerPool.cpp
+  src/Storage/FrameTileReader.cpp
+  src/Storage/PackedFrame.cpp
   src/Stacker.cpp
+  src/Integration/RobustTile.cpp
   src/StarDetector.cpp
   src/StarCentroid.cpp
   src/StarColorCalibrator.cpp

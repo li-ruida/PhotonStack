@@ -2,13 +2,39 @@
 
 `PhotonStackQualityQA` hosts the real `PhotonStackRootView` in its own bundle
 (`dev.photonstack.qualityqa`). It never installs, terminates, or replaces the
-production application. Build the Release CLI first, then stage the QA bundle:
+production application. Build the Release CLI before staging the QA bundle.
 
 ```sh
 tools/scripts/run-macos-quality-qa.sh --stage-only
 python3 tools/scripts/qa/ui_screenshot_matrix.py \
   --app /absolute/path/from/staging/PhotonStackQualityQA.app \
   --output artifacts/ui-redesign-phase1/after --updated-chrome
+```
+
+By default the staging script builds the Debug QA host. For optimized UI
+measurements, stage Release with inspection enabled in a separate build cache.
+Set `PHOTONSTACK_QA_CLI` to test a specific worker, for example
+
+```sh
+PHOTONSTACK_QA_CONFIGURATION=release \
+PHOTONSTACK_QA_CLI="$PWD/build/v2/apps/PhotonStackCLI/photonstack" \
+tools/scripts/run-macos-quality-qa.sh --stage-only
+```
+
+An explicit `PHOTONSTACK_QA_EXECUTABLE` still takes precedence. Workspace
+inspection, sheet lifecycle and FITS curve probes require a QA-instrumented
+executable. Use fresh output directories when changing either executable.
+
+The sheet matrix ignores saved macOS window state on launch so an earlier
+minimum-size review cannot change the next case's initial dimensions. Within
+each case, it still verifies that closing and reopening restores the actual
+dragged size. Run both the capture and the geometry audit with matching filters.
+
+```sh
+python3 tools/scripts/qa/ui_sheet_matrix.py --app "$app" --output "$out" \
+  --language zh --appearance dark --size 1120x720 --sheet deep-sky
+python3 tools/scripts/qa/ui_sheet_audit.py "$out" \
+  --language zh --appearance dark --sheet deep-sky
 ```
 
 Build GUI executables with the same default SwiftPM build system used by
@@ -30,7 +56,7 @@ baseline to conceal this constraint.
 
 The default matrix is 2 languages × 2 appearances × 2 requested window sizes ×
 7 scenes (56 PNGs). Optional `--scene`, `--language`, `--appearance`, and `--size`
-select a subset. Each output directory records the staged executable's SHA256
+select a subset. Each output directory records the QA and CLI executables' SHA256 hashes
 and `vtool -show-build` output, including its linked SDK, in
 `build-provenance.json`. `--resume` refuses a different executable hash or
 existing PNGs with missing provenance. Existing captures cannot be mixed with

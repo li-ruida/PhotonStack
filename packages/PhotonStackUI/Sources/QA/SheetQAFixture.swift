@@ -1,4 +1,4 @@
-#if DEBUG && os(macOS)
+#if (DEBUG || PHOTONSTACK_QA) && os(macOS)
 import AppKit
 import Foundation
 import PhotonStackAppCore

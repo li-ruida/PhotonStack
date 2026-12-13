@@ -127,3 +127,51 @@ func deepSkyReuseRejectsRetargetedSourceParentAliases(sourceKind: String) async 
     try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: first)
     #expect(try await reused() == output)
 }
+
+@Test func archivedDeepSkyProductsKeepVerifiedSourceReceiptsAfterCacheRemoval() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let cache = root.appendingPathComponent("cache")
+    try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let light = root.appendingPathComponent("light.fits"), engine = root.appendingPathComponent("engine")
+    let master = cache.appendingPathComponent("stack-linear.fits"), output = cache.appendingPathComponent("developed.tiff")
+    let reportURL = cache.appendingPathComponent("app-report.json")
+    for file in [light,engine,master,output] { try Data("abc".utf8).write(to: file) }
+    let recipe = "PHOTONSTACK_DEEP_SKY_RECIPE 1\n"
+    let inspected = try JSONDecoder().decode(DeepSkyInspectedRecipe.self, from: JSONSerialization.data(withJSONObject: [
+        "version": 1, "inputs": [light.path], "recipe": recipe, "values": [String:String]()
+    ]))
+    let initial = try JSONDecoder().decode(DeepSkyReport.self, from: JSONSerialization.data(withJSONObject: [
+        "version": 1, "success": true, "analysisOnly": false, "inputCount": 0, "selectedCount": 0, "referenceIndex": 0,
+        "recipe": recipe, "errorCode": "", "message": "", "master": master.path, "backgroundMaster": "",
+        "masterSHA256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "developed": output.path, "rejectionLow": "", "rejectionHigh": "", "frames": []
+    ]))
+    let prepared = try await DeepSkyResultReuse.prepare(inspected, buildIdentity: "build", engine: engine)
+    try JSONEncoder().encode(initial).write(to: reportURL)
+    try await DeepSkyResultReuse.publish(prepared, report: initial, reportURL: reportURL)
+    var project = PhotonStackProject()
+    project.addAssets(from: [light])
+    project.deepSkySettings = DeepSkySettings()
+    project.deepSkySettings?.lastReport = initial
+    let folder = root.appendingPathComponent("copy.photonstack")
+    let repo = ProjectRepository()
+    try await repo.save(project, to: folder)
+    try FileManager.default.removeItem(at: cache)
+    let loaded = try await repo.load(from: folder)
+    let report = try #require(loaded.deepSkySettings?.lastReport)
+    let archived = URL(fileURLWithPath: report.developed)
+    let archivedReport = archived.deletingLastPathComponent().appendingPathComponent("app-report.json")
+    let verified = try await DeepSkyResultReuse.validateSourcesForRefinish(report: report, reportURL: archivedReport)
+    #expect(verified != nil)
+    func reusable() async throws -> URL? {
+        try await DeepSkyResultReuse.validatedOutput(reportURL: archivedReport, recipe: recipe, output: archived,
+                                                    buildIdentity: "build", engine: engine)
+    }
+    #expect(try await reusable() == archived)
+    try Data("xyz".utf8).write(to: light)
+    #expect(try await reusable() == nil)
+    await #expect(throws: DeepSkyRecipeError.inputsChanged) {
+        try await DeepSkyResultReuse.validateSourcesForRefinish(report: report, reportURL: archivedReport)
+    }
+}

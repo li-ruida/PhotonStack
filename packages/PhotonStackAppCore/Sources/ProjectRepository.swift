@@ -1,3 +1,4 @@
+import PhotonStorage
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -16,9 +17,13 @@ public enum ProjectRepositoryError: LocalizedError, Equatable {
 
 public actor ProjectRepository {
     public static let projectFileName = "project.json"
+    public static let databaseName = ProjectJournal.filename
+    public static let packageExtension = "photonstack"
+    public typealias Revision = SavedRevision
     public static let maximumDocumentBytes: UInt64 = 256 * 1_024 * 1_024
 
     private let encoder: JSONEncoder
+    private let packageEncoder: JSONEncoder
     private let compactEncoder: JSONEncoder
     private let decoder: JSONDecoder
     private let fileManager: FileManager
@@ -69,11 +74,14 @@ public actor ProjectRepository {
         self.fileManager = fileManager
         self.maximumDocumentBytes = maximumDocumentBytes
         self.encoder = JSONEncoder()
+        self.packageEncoder = JSONEncoder()
         self.compactEncoder = JSONEncoder()
         self.decoder = JSONDecoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         compactEncoder.dateEncodingStrategy = .iso8601
+        packageEncoder.outputFormatting = [.sortedKeys]
+        packageEncoder.dateEncodingStrategy = .iso8601
         decoder.dateDecodingStrategy = .iso8601
     }
 
@@ -92,12 +100,50 @@ public actor ProjectRepository {
     private func write(_ project: PhotonStackProject, to directory: URL, using encoder: JSONEncoder, paths: [String]? = nil) throws {
         try Self.validateIdentityUniqueness(in: project, paths: paths)
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let legacy = directory.appendingPathComponent(Self.projectFileName)
+        let database = directory.appendingPathComponent(Self.databaseName)
+        let existing = fileManager.fileExists(atPath: database.path)
+        if existing || (directory.pathExtension.lowercased() == Self.packageExtension &&
+                        !fileManager.fileExists(atPath: legacy.path)) {
+            let journal = try ProjectJournal(at: database, create: true, limit: maximumDocumentBytes)
+            let previous: ProjectPackage.Index?
+            if existing, try journal.hasRevisions() {
+                previous = try decoder.decode(ProjectPackage.Index.self, from: journal.read())
+                guard previous?.project.id == project.id else { throw JournalError.wrongProject }
+            } else {
+                previous = nil
+            }
+            let snapshot = try ProjectPackage.archive(project, in: directory, previous: previous)
+            let data = try packageEncoder.encode(snapshot)
+            try BoundedDocumentIO.requireFits(data, maximumBytes: maximumDocumentBytes)
+            var records = project.assets.map { ProjectRecord("asset", $0.id, $0.originalURL.path) }
+            records += project.editGraph.operations.map { ProjectRecord("edit", $0.id, $0.kind.rawValue) }
+            records += project.artifacts.map { ProjectRecord("artifact", $0.id, $0.kind.rawValue) }
+            records += project.layers.map { ProjectRecord("layer", $0.id, $0.name) }
+            try Task.checkCancellation()
+            try journal.save(project: project.id, document: data, records: records, automatic: encoder === compactEncoder)
+            return
+        }
         let data = try encoder.encode(project)
         try BoundedDocumentIO.requireFits(data, maximumBytes: maximumDocumentBytes)
-        try data.write(to: directory.appendingPathComponent(Self.projectFileName), options: .atomic)
+        try data.write(to: legacy, options: .atomic)
     }
 
-    public func load(from directory: URL) throws -> PhotonStackProject {
+    public func history(in directory: URL) throws -> [Revision] {
+        let url = directory.appendingPathComponent(Self.databaseName)
+        guard fileManager.fileExists(atPath: url.path) else { return [] }
+        return try ProjectJournal(at: url, create: false, limit: maximumDocumentBytes).history()
+    }
+
+    public func load(from directory: URL, revision: Int64? = nil) throws -> PhotonStackProject {
+        let url = directory.appendingPathComponent(Self.databaseName)
+        if fileManager.fileExists(atPath: url.path) {
+            let journal = try ProjectJournal(at: url, create: false, limit: maximumDocumentBytes)
+            let snapshot = try decoder.decode(ProjectPackage.self, from: journal.read(revision: revision))
+            try Self.validateIdentityUniqueness(in: snapshot.project)
+            return try snapshot.restore(in: directory)
+        }
+        guard revision == nil else { throw JournalError.revisionMissing }
         let data = try BoundedDocumentIO.read(
             from: directory.appendingPathComponent(Self.projectFileName),
             maximumBytes: maximumDocumentBytes,

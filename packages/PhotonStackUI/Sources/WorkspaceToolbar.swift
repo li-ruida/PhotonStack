@@ -1,3 +1,4 @@
+import PhotonStackAppCore
 import AppKit
 import SwiftUI
 
@@ -75,6 +76,34 @@ struct WorkspaceToolbar: ToolbarContent {
         }
     }
 
+    @MainActor
+    private func openRevision() async {
+        guard let directory = NativeFilePanels.openProjectDirectory(message: model.localized(.openProjectMessage)) else { return }
+        do {
+            let entries = try await ProjectRepository().history(in: directory)
+            let alert = NSAlert()
+            alert.messageText = chinese ? "打开历史版本副本" : "Open a revision as a copy"
+            guard !entries.isEmpty else {
+                alert.informativeText = chinese ? "这个项目没有保存的版本。" : "This project has no saved revisions."
+                alert.runModal()
+                return
+            }
+            let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 336, height: 26))
+            for entry in entries {
+                let mode = entry.automatic ? (chinese ? "自动" : "Auto") : (chinese ? "手动" : "Manual")
+                let date = entry.date.formatted(date: .abbreviated, time: .standard)
+                picker.addItem(withTitle: "#\(entry.id)  \(date)  \(mode)")
+            }
+            alert.accessoryView = picker
+            alert.addButton(withTitle: chinese ? "打开副本" : "Open Copy")
+            alert.addButton(withTitle: chinese ? "取消" : "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn, entries.indices.contains(picker.indexOfSelectedItem) else { return }
+            model.openRevisionCopy(from: directory, revision: entries[picker.indexOfSelectedItem].id)
+        } catch {
+            NSAlert(error: error).runModal()
+        }
+    }
+
     private var projectMenu: some View {
         Menu {
             Button(action: onNewProject) {
@@ -108,6 +137,21 @@ struct WorkspaceToolbar: ToolbarContent {
             .keyboardShortcut("s", modifiers: [.command])
             .disabled(model.hasActiveProcessing)
             .help(taskHelp(model.localized(.saveAction) + " (⌘S)"))
+
+            Button(chinese ? "另存为项目包…" : "Save Project As…") {
+                if let url = NativeFilePanels.saveProjectDirectory(message: model.localized(.saveProjectMessage)) {
+                    model.startSaveProject(to: url)
+                }
+            }
+            .keyboardShortcut("s", modifiers: [.command, .shift])
+            .disabled(model.hasActiveProcessing)
+            .accessibilityIdentifier("workspace.savePackage")
+
+            Button(chinese ? "打开历史版本副本…" : "Open Revision as Copy…") {
+                Task { await openRevision() }
+            }
+            .disabled(model.hasUnsavedChanges || model.hasActiveProcessing)
+            .accessibilityIdentifier("workspace.openRevision")
 
             Button(action: onExport) {
                 Label(chinese ? "导出…" : "Export…", systemImage: "square.and.arrow.up")
@@ -263,6 +307,19 @@ struct WorkspaceToolbar: ToolbarContent {
     @ViewBuilder
     private var primaryAction: some View {
         if model.hasActiveProcessing {
+            if model.workerControls.available {
+                let paused = model.workerControls.pauseRequested
+                Button {
+                    model.workerControls.togglePause()
+                } label: {
+                    Label(paused ? (chinese ? "继续" : "Resume") : (chinese ? "暂停" : "Pause"),
+                          systemImage: paused ? "play.fill" : "pause.fill")
+                }
+                .labelStyle(.iconOnly)
+                .accessibilityIdentifier("workspace.worker.pause")
+                .help(paused ? (chinese ? "继续处理" : "Resume processing")
+                      : (chinese ? "在下一个进度检查点暂停" : "Pause at the next progress checkpoint"))
+            }
             Button(chinese ? "取消" : "Cancel") { model.cancelCurrentTask() }
                 .disabled(!model.canCancel)
                 .help(model.canCancel

@@ -158,15 +158,13 @@ the full field from both pointings.
 
 ## Architecture
 
-- **Core engine:** shared C++20 image-processing and astronomy pipeline.
-- **macOS app:** native project, review, processing, history, and export
-  experience.
-- **CLI:** scriptable inspection, conversion, workflow, FITS, and artifact
-  operations.
-- **Project model:** source references, recipes, review decisions, generated
-  artifacts, and edits remain separate from original media.
-- **Tooling:** tests, build scripts, packaging helpers, and documentation live
-  in the same repository.
+- **Engine** — C++20 registration, calibration, integration and development. A shared tile runtime budgets memory and overlaps strip reads with Metal reductions.
+- **Processing** — Swift schedules bounded previews in process and sends large jobs to an isolated CLI worker. The same engine is available to scripts.
+- **Dependencies** — PhotonGraph tracks inputs and changes across deep-sky recipes, mosaic panels and edit branches.
+- **Projects** — PhotonStorage stores versioned SQLite revisions in `.photonstack` packages alongside generated products. Original exposures remain linked. Legacy project directories remain readable.
+- **Workspace** — A scene coordinator owns library, canvas, history and job state. Metal draws the visible part of large previews, with an AppKit fallback.
+
+See the [architecture, migration and verification notes](docs/architecture-v2.md) for module boundaries, recovery behavior and measured results.
 
 ## Documentation
 

@@ -257,4 +257,20 @@ private func writePreviewFixture(_ url: URL, width: Int) throws {
     #expect(NativePreviewResolution.forZoom(1) == .native)
     #expect(NativePreviewResolution.forZoom(2) == .native)
 }
+
+@Test func previewCacheDropsOldPixelsAndSuspendsRetentionUntilPressureClears() async throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+    defer { try? FileManager.default.removeItem(at: url) }
+    try writePreviewFixture(url, width: 1024)
+    let loader = NativePreviewImageLoader()
+    let original = try #require(try await loader.load(url))
+    #expect(try await loader.load(url) === original)
+    await loader.setMemoryPressure(true)
+    let uncached = try #require(try await loader.load(url))
+    #expect(uncached !== original)
+    #expect(try await loader.load(url) !== uncached)
+    await loader.setMemoryPressure(false)
+    let fresh = try #require(try await loader.load(url))
+    #expect(try await loader.load(url) === fresh)
+}
 #endif

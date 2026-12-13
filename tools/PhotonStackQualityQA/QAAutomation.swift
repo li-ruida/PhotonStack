@@ -23,6 +23,11 @@ final class QAAutomation {
                 throw failure("FITS curve verification requires the curves scene without workspace interaction mode")
             }
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+            #if !DEBUG && !PHOTONSTACK_QA
+            if configuration.sheet != nil || (configuration.workspaceInteractions && scene != "review") {
+                throw failure("UI inspection unavailable. Stage an instrumented build with run-macos-quality-qa.sh")
+            }
+            #endif
             let window = try await waitForWindow()
             if configuration.compactToolbar {
                 window.toolbarStyle = .unifiedCompact

@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 #if canImport(Darwin)
 import Darwin
 #endif
@@ -34,7 +33,7 @@ public extension ProcessingService {
                candidate?.engineSHA256 == sourcesVerified.engineSHA256,
                candidate?.preservesStack(from: previous.recipe) == true { reuse = candidate }
         }
-        let masterDigest = try deepSkySourceDigest(master)
+        let masterDigest = try CachedImage.digest(master)
         if let expected = previous.masterSHA256, expected != masterDigest {
             throw DeepSkyRecipeError.masterChanged
         }
@@ -61,7 +60,7 @@ public extension ProcessingService {
             let hashes = Dictionary(sourcesVerified?.sources.map { ($0.resolvedPath, $0.sha256) } ?? [], uniquingKeysWith: { first, _ in first })
             for frame in previous.frames {
                 guard let expected = frame.sha256, expected.count == 64,
-                      try (hashes[frame.input] ?? deepSkySourceDigest(URL(fileURLWithPath: frame.input))) == expected else {
+                      try (hashes[frame.input] ?? CachedImage.digest(URL(fileURLWithPath: frame.input))) == expected else {
                     throw DeepSkyRecipeError.inputsChanged
                 }
             }
@@ -106,12 +105,12 @@ public extension ProcessingService {
         }
         try validateNoiseReferencePaths(report)
         try validateDrizzlePaths(report)
-        guard try deepSkySourceDigest(master) == masterDigest else { throw DeepSkyRecipeError.masterChanged }
+        guard try CachedImage.digest(master) == masterDigest else { throw DeepSkyRecipeError.masterChanged }
         if let sourcesVerified {
             try await DeepSkyResultReuse.revalidateSourcesForRefinish(sourcesVerified, reportURL: previousReportURL)
         }
         report.masterSHA256 = masterDigest
-        report.developedSHA256 = try deepSkySourceDigest(URL(fileURLWithPath: report.developed))
+        report.developedSHA256 = try CachedImage.digest(URL(fileURLWithPath: report.developed))
         if hasPattern { report.recipe = originalRecipe }
         try report.validate()
         let reportURL = outputDirectory.appendingPathComponent("app-report.json")
@@ -163,8 +162,8 @@ public extension ProcessingService {
             try validateNoiseReferencePaths(report)
             try validateDrizzlePaths(report)
             try validateDeepSkyProducts([report.master, report.backgroundMaster, report.developed], in: outputDirectory)
-            report.masterSHA256 = try deepSkySourceDigest(URL(fileURLWithPath: report.master))
-            report.developedSHA256 = try deepSkySourceDigest(URL(fileURLWithPath: report.developed))
+            report.masterSHA256 = try CachedImage.digest(URL(fileURLWithPath: report.master))
+            report.developedSHA256 = try CachedImage.digest(URL(fileURLWithPath: report.developed))
             let reportURL = outputDirectory.appendingPathComponent("app-report.json")
             try JSONEncoder().encode(report).write(to: reportURL, options: .atomic)
             if let pendingReuse {
@@ -261,17 +260,6 @@ private func validateNoiseReferencePaths(_ report: DeepSkyReport) throws {
         guard url == directory.appendingPathComponent(name), values.isRegularFile == true,
               values.isSymbolicLink != true else { throw DeepSkyRecipeError.invalidReport }
     }
-}
-
-private func deepSkySourceDigest(_ url: URL) throws -> String {
-    let file = try FileHandle(forReadingFrom: url)
-    defer { try? file.close() }
-    var digest = SHA256()
-    while let data = try file.read(upToCount: 4 * 1024 * 1024), !data.isEmpty {
-        try Task.checkCancellation()
-        digest.update(data: data)
-    }
-    return digest.finalize().map { String(format: "%02x", $0) }.joined()
 }
 
 private func decodeDeepSkyOutput<T: Decodable>(_ result: ProcessingCommandResult) throws -> T {

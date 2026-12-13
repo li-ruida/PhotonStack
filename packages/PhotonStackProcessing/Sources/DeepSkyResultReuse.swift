@@ -34,13 +34,8 @@ public enum DeepSkyResultReuse {
         let sources: [Source]
 
         func preservesStack(from previousRecipe: String) -> Bool {
-            func stackLines(_ text: String) -> [Substring] {
-                text.split(separator: "\n").filter { line in
-                    !["background.", "crop.", "denoise.", "develop.", "output.save-denoise-stages "]
-                        .contains(where: { line.hasPrefix($0) })
-                }
-            }
-            return stackLines(recipe) == stackLines(previousRecipe)
+            let prior = DeepSkyGraph(recipe: previousRecipe, policy: .receipt)
+            return DeepSkyGraph(recipe: recipe, policy: .receipt).matches(.stack, in: prior)
         }
     }
 
@@ -245,6 +240,44 @@ public enum DeepSkyResultReuse {
         try JSONEncoder().encode(receipt).write(to: reportURL.deletingLastPathComponent().appendingPathComponent(receiptFileName), options: .atomic)
     }
 
+    /// Only a managed product directory can relocate a recorded output.
+    /// The immutable report, source hashes and image hashes are still checked.
+    private static func packagedOutput(_ output: URL, reportURL: URL, receipt: Receipt) -> Bool {
+        let parent = output.deletingLastPathComponent().standardizedFileURL
+        let products = parent.deletingLastPathComponent()
+        let database = products.deletingLastPathComponent().appendingPathComponent(ProjectRepository.databaseName)
+        return UUID(uuidString: parent.lastPathComponent) != nil && products.lastPathComponent == "Products"
+            && FileManager.default.fileExists(atPath: database.path)
+            && reportURL.standardizedFileURL.path == parent.appendingPathComponent("app-report.json").path
+            && URL(fileURLWithPath: receipt.outputPath).lastPathComponent == output.lastPathComponent
+    }
+
+    private static func matchesReport(_ original: DeepSkyReport, current: DeepSkyReport,
+                                      reportURL: URL, receipt: Receipt) throws -> Bool {
+        guard receipt.outputPath == URL(fileURLWithPath: original.developed).standardizedFileURL.path else { return false }
+        if original == current { return true }
+        let developed = URL(fileURLWithPath: current.developed)
+        guard packagedOutput(developed, reportURL: reportURL, receipt: receipt),
+              try digest(developed) == receipt.outputSHA256,
+              let masterDigest = original.masterSHA256,
+              try digest(URL(fileURLWithPath: current.master)) == masterDigest else { return false }
+        var mapped = original
+        // All scientific fields, inputs, roles, transforms and digests must
+        // match. Only generated artifact locations may have changed.
+        mapped.master = current.master
+        mapped.backgroundMaster = current.backgroundMaster
+        mapped.developed = current.developed
+        mapped.rejectionHigh = current.rejectionHigh
+        mapped.rejectionLow = current.rejectionLow
+        mapped.noiseReference = current.noiseReference
+        mapped.noiseReferenceManifest = current.noiseReferenceManifest
+        mapped.noiseReferenceInputs = current.noiseReferenceInputs
+        mapped.drizzleWeights = current.drizzleWeights
+        mapped.drizzleProvenance = current.drizzleProvenance
+        mapped.sensorPatternReport = current.sensorPatternReport
+        return mapped == current
+    }
+
     public static func validatedOutput(reportURL: URL, recipe: String, output: URL, buildIdentity: String, engine: URL,
                                        computeBackend: DeepSkyComputeBackend? = nil,
                                        validationMode: ValidationMode = .currentEngine) async throws -> URL? {
@@ -258,7 +291,8 @@ public enum DeepSkyResultReuse {
                       receipt.buildIdentity == buildIdentity,
                       try digest(engine.resolvingSymlinksInPath()) == receipt.engineSHA256 else { return nil }
             }
-            guard receipt.outputPath == output.standardizedFileURL.path,
+            guard receipt.outputPath == output.standardizedFileURL.path ||
+                  packagedOutput(output, reportURL: reportURL, receipt: receipt),
                   !receipt.sources.isEmpty, receipt.sources.count <= 8_000,
                   Set(receipt.sources.map(\.path)).count == receipt.sources.count,
                   try digest(reportURL) == receipt.reportSHA256,
@@ -285,11 +319,12 @@ public enum DeepSkyResultReuse {
         if version == 1 { return nil }
         guard version == 2 else { throw DeepSkyRecipeError.invalidReport }
         let receipt = try JSONDecoder().decode(Receipt.self, from: data)
-        guard receipt.recipe == report.recipe, receipt.outputPath == URL(fileURLWithPath: report.developed).standardizedFileURL.path,
+        guard receipt.recipe == report.recipe,
               !receipt.sources.isEmpty, receipt.sources.count <= 8_000,
               Set(receipt.sources.map(\.path)).count == receipt.sources.count,
               try digest(reportURL) == receipt.reportSHA256,
-              try JSONDecoder().decode(DeepSkyReport.self, from: boundedReceipt(reportURL, limit: 32 * 1_024 * 1_024)) == report else {
+              try matchesReport(JSONDecoder().decode(DeepSkyReport.self, from: boundedReceipt(reportURL, limit: 32 * 1_024 * 1_024)),
+                                current: report, reportURL: reportURL, receipt: receipt) else {
             throw DeepSkyRecipeError.invalidReport
         }
         let verified = VerifiedSources(computeBackend: receipt.computeBackend, buildIdentity: receipt.buildIdentity, engineSHA256: receipt.engineSHA256,

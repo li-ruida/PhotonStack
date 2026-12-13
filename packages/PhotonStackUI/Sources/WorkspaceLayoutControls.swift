@@ -176,7 +176,7 @@ final class WorkspaceLayoutKeyboardView: NSView {
     }
 }
 
-#if DEBUG
+#if DEBUG || PHOTONSTACK_QA
 /// Read-only geometry/state for the separately bundled QA harness. This does
 /// not invoke actions or alter the workspace's processing state.
 public enum PhotonStackWorkspaceUIInspection {

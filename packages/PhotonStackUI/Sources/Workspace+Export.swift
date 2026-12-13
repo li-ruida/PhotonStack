@@ -1,0 +1,947 @@
+import Foundation
+import PhotonStackAppCore
+import PhotonStackProcessing
+import AppKit
+import CoreImage
+import ImageIO
+import SwiftUI
+
+extension PhotonStackWorkspaceModel {
+    public func exportCurrentImage(to output: URL) async {
+        guard !hasPendingPhotoEdit else {
+            errorMessage = language == .simplifiedChinese ? "请先应用或重置当前调整。" : "Apply or reset the pending edits before exporting."
+            return
+        }
+        guard editGraphNeedsReplay == false else {
+            errorMessage = localized(.editGraphNeedsReplay)
+            return
+        }
+        guard hasAmbiguousEditGraphProvenance == false else {
+            errorMessage = localized(.editGraphAmbiguousProvenance)
+            return
+        }
+        if let missingAsset = exportBlockingMissingAsset {
+            errorMessage = "\(localized(.missingAssetExportError)): \(missingAsset.displayName)"
+            return
+        }
+        if let missingWorkspaceSource = exportBlockingWorkspaceSourceName {
+            errorMessage = "\(localized(.missingWorkspaceSourceError)): \(missingWorkspaceSource)"
+            return
+        }
+        guard exportCanvasInputsAvailable else {
+            errorMessage = localized(.missingWorkspaceSourceError)
+            return
+        }
+
+        let taskRequestedExportOptions = exportOptions
+        let taskExportOptions = Self.effectiveExportOptions(taskRequestedExportOptions, for: output)
+        let taskRawOptions = parameters.rawProcessingOptions
+
+        await runProcessingJob(title: "Export Image", kind: .export, outputURL: output) {
+            defer {
+                self.clearReplayTemporaryDirectories()
+            }
+            self.updateProgress(0, message: self.language == .simplifiedChinese ? "检查导出位置…" : "Checking export destination…")
+            try await self.validateExportDestinationInBackground(output)
+            self.updateProgress(0, message: self.language == .simplifiedChinese ? "准备全分辨率图像…" : "Preparing full-resolution image…")
+            let input: URL?
+            if self.isShowingMosaicResult, !self.editGraphNeedsReplay,
+               let operation = self.latestMosaicOperation,
+               let display = operation.parameters["previewOutput"], display.hasSuffix("/mosaic-developed.tiff"),
+               let linear = operation.parameters["output"], FileManager.default.fileExists(atPath: display) {
+                let fits = AssetKind.detect(from: output) == .fits
+                input = URL(fileURLWithPath: fits ? linear : display)
+            } else if self.canReplayFullResolutionForExport {
+                input = try await self.replayEditGraphForExport()
+            } else {
+                input = try await self.exportInputURL()
+            }
+            guard let input else {
+                throw LayerStackPreviewError.noVisibleLayers
+            }
+            try await self.validateExportDestinationInBackground(output, additionalSource: input)
+            self.updateProgress(0, message: self.language == .simplifiedChinese ? "写出图像…" : "Writing image…")
+            let result = try await self.processingService.convert(
+                input: input,
+                output: output,
+                options: taskExportOptions,
+                rawOptions: taskRawOptions
+            )
+            try Task.checkCancellation()
+            do {
+                try await self.validateExportDestinationInBackground(output, additionalSource: input)
+                try await self.writeExportSidecar(
+                    input: input,
+                    output: output,
+                    options: taskExportOptions,
+                    requestedOptions: taskRequestedExportOptions,
+                    rawOptions: taskRawOptions
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                self.errorMessage = "\(self.localized(.exportSidecarFailed)) \(self.processingErrorMessage(error))"
+            }
+            return result
+        }
+    }
+
+    func validateExportDestination(_ output: URL, additionalSource: URL? = nil, includesSidecar: Bool = true) throws {
+        let sources = try exportDestinationSources(additionalSource: additionalSource)
+        let destinations = includesSidecar ? [output, exportSidecarURL(for: output)] : [output]
+        try WorkspaceExportProtection.validate(destinations, sources: sources, managedPreviewDirectory: previewDirectory)
+    }
+
+    private func validateExportDestinationInBackground(_ output: URL, additionalSource: URL? = nil) async throws {
+        // Snapshot value state on the main actor; resolve aliases/inodes off it.
+        // Recreate the snapshot at each write boundary to retain source guards.
+        let sources = try exportDestinationSources(additionalSource: additionalSource)
+        try await WorkspaceExportProtection.validateInBackground(
+            [output, exportSidecarURL(for: output)], sources: sources, managedPreviewDirectory: previewDirectory)
+    }
+
+    private func exportDestinationSources(additionalSource: URL?) throws -> [URL] {
+        var paths = previewCacheProtectedPaths(resolvingAliases: false)
+        var recipes: Set<String> = []
+        if let currentProjectDirectory {
+            paths.insert(currentProjectDirectory.appendingPathComponent(ProjectRepository.projectFileName).path)
+            paths.insert(currentProjectDirectory.appendingPathComponent(ProjectRepository.databaseName).path)
+        }
+        func addSourcePath(_ path: String) {
+            if path.hasPrefix("/") { paths.insert(path) }
+            else {
+                // Engine recipes resolve relative inputs from the recipe's
+                // working directory, including export replay's temporary recipe.
+                paths.insert(deepSkyWorkingDirectory.appendingPathComponent(path).standardizedFileURL.path)
+                paths.insert(previewDirectory.appendingPathComponent(path).standardizedFileURL.path)
+            }
+        }
+        func addRecipe(_ recipe: String?) throws {
+            guard let recipe, recipe.hasPrefix("PHOTONSTACK_DEEP_SKY_RECIPE "),
+                  recipes.insert(recipe).inserted else { return }
+            for path in try DeepSkyResultReuse.sourcePaths(inRecipe: recipe) { addSourcePath(path) }
+        }
+        if let settings = project.deepSkySettings {
+            for path in try DeepSkyResultReuse.calibrationSourcePaths(values: settings.values) { addSourcePath(path) }
+            try addRecipe(settings.lastReport?.recipe)
+        }
+        for graph in [project.editGraph] + history.previews.map(\.editGraph) + (history.undoStack + history.redoStack).map(\.editGraph) {
+            for operation in graph.operations { try addRecipe(operation.parameters["recipe"]) }
+        }
+        if let additionalSource { paths.insert(additionalSource.path) }
+        return paths.map { URL(fileURLWithPath: $0) }
+    }
+
+    public func exportProductManifest(to output: URL) async {
+        await runLocalJob(title: "Export Product Manifest", kind: .export) {
+            try self.validateExportDestination(output, includesSidecar: false)
+            let markdown = self.productManifestMarkdown()
+            let directory = output.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try markdown.write(to: output, atomically: true, encoding: .utf8)
+            return "Exported product manifest: \(output.path)"
+        }
+    }
+
+    private func writeExportSidecar(
+        input: URL,
+        output: URL,
+        options: ExportOptions,
+        requestedOptions: ExportOptions,
+        rawOptions: RawProcessingOptions
+    ) async throws {
+        let operationDictionaries = project.editGraph.operations.map { operation -> [String: Any] in
+            [
+                "id": operation.id.uuidString,
+                "kind": operation.kind.rawValue,
+                "parameters": operation.parameters,
+                "isEnabled": operation.isEnabled,
+            ]
+        }
+        let object: [String: Any] = [
+            "type": "photonstack-export",
+            "source": input.path,
+            "output": output.path,
+            "exportedAt": ISO8601DateFormatter().string(from: Date()),
+            "projectID": project.id.uuidString,
+            "projectName": project.name,
+            "exportOptions": [
+                "bitDepth": options.bitDepth.rawValue,
+                "requestedBitDepth": requestedOptions.bitDepth.rawValue,
+                "colorSpace": options.colorSpace.rawValue,
+                "fitsValueMode": options.fitsValueMode.rawValue,
+                "nonFiniteHandling": Self.exportNonFiniteHandling(options: options, output: output),
+                "dynamicRangeHandling": Self.exportDynamicRangeHandling(options: options, output: output),
+                "jpegQuality": options.jpegQuality,
+                "alphaHandling": Self.exportAlphaHandling(for: output),
+            ],
+            "rawOptions": [
+                "whiteBalanceMode": rawOptions.whiteBalanceMode.rawValue,
+                "exposureBias": rawOptions.exposureBias,
+                "blackLevelMode": rawOptions.blackLevelMode.rawValue,
+                "demosaicQuality": rawOptions.demosaicQuality.rawValue,
+                "linearOutput": rawOptions.linearOutput,
+            ],
+            "operations": operationDictionaries,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
+        let sidecar = exportSidecarURL(for: output)
+        let writer = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            try data.write(to: sidecar, options: .atomic)
+        }
+        try await withTaskCancellationHandler {
+            try await writer.value
+            try Task.checkCancellation()
+        } onCancel: { writer.cancel() }
+    }
+
+    private func exportSidecarURL(for output: URL) -> URL {
+        output.deletingLastPathComponent().appendingPathComponent("\(output.lastPathComponent).photonstack.json")
+    }
+
+    private static func effectiveExportOptions(_ options: ExportOptions, for output: URL) -> ExportOptions {
+        let imageExtension = output.pathExtension.lowercased()
+        let bitDepth: ExportBitDepth
+        switch imageExtension {
+        case "jpg", "jpeg", "heic", "heif", "hif":
+            bitDepth = .eight
+        case "tif", "tiff":
+            bitDepth = options.bitDepth == .automatic ? .sixteen : options.bitDepth
+        case "png":
+            bitDepth = options.bitDepth == .automatic ? .eight : options.bitDepth
+        default:
+            bitDepth = options.bitDepth
+        }
+        return ExportOptions(
+            bitDepth: bitDepth,
+            colorSpace: options.colorSpace,
+            fitsValueMode: options.fitsValueMode,
+            jpegQuality: options.jpegQuality
+        )
+    }
+
+    private static func exportAlphaHandling(for output: URL) -> String {
+        switch output.pathExtension.lowercased() {
+        case "jpg", "jpeg":
+            return "flatten-black"
+        default:
+            return "preserve"
+        }
+    }
+
+    private static func exportNonFiniteHandling(options: ExportOptions, output: URL) -> String {
+        if options.fitsValueMode == .display {
+            return "display-zero"
+        }
+        switch output.pathExtension.lowercased() {
+        case "fits", "fit", "fts":
+            return "preserve"
+        default:
+            return "mask"
+        }
+    }
+
+    private static func exportDynamicRangeHandling(options: ExportOptions, output: URL) -> String {
+        switch output.pathExtension.lowercased() {
+        case "fits", "fit", "fts":
+            return options.fitsValueMode == .scientific
+                ? "float32-preserved"
+                : "display-normalized-float32"
+        default:
+            return options.fitsValueMode == .scientific
+                ? "integer-clamped-quantized"
+                : "display-normalized-quantized"
+        }
+    }
+
+    func defaultProductManifestURL() -> URL {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd-HH-mm-ss"
+        let fileName = "PhotonStack-Product-Manifest-\(formatter.string(from: Date())).md"
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Desktop", isDirectory: true)
+            .appendingPathComponent(fileName)
+    }
+
+    func layerStackSignature(_ layers: [ProcessingLayer]) -> String {
+        layers
+            .map { layer in
+                [
+                    layer.id.uuidString,
+                    layer.name,
+                    layer.inputURL?.path ?? "",
+                    String(layer.isVisible),
+                    String(format: "%.4f", layer.opacity),
+                    layer.blendMode.rawValue,
+                    layer.maskArtifactID?.uuidString ?? "",
+                    layer.maskArtifactID.flatMap { maskID in
+                        project.artifacts.first(where: { $0.id == maskID })?.previewURL?.path
+                    } ?? "",
+                    layer.parameters["maskInverted"] ?? "false",
+                    layer.parameters["maskDensity"] ?? "1",
+                    layer.parameters["maskFeatherFraction"] ?? "0",
+                ].joined(separator: ":")
+            }
+            .joined(separator: "|")
+    }
+
+    var canReplayFullResolutionForExport: Bool {
+        guard fullResolutionExportReplayPlan() != nil
+        else {
+            return false
+        }
+
+        if canvasMode == .sourcePreview {
+            return true
+        }
+
+        return project.layers.allSatisfy { layer in
+            guard layer.kind != .mask else {
+                return true
+            }
+            guard layer.isVisible,
+                  layer.maskArtifactID == nil,
+                  layer.blendMode == .normal,
+                  layer.opacity >= 0.999
+            else {
+                return false
+            }
+
+            if layer.kind == .stars || layer.kind == .meteors {
+                return layer.parameters["source"] == "operation"
+            }
+            return true
+        }
+    }
+
+    func isFullResolutionExportOperation(_ operation: EditOperation) -> Bool {
+        switch operation.kind {
+        case .rawDecode, .background, .normalize, .stack, .drizzle, .mosaic, .crop, .register,
+             .stretch, .curves, .photoAdjust, .localContrast, .denoise, .sharpen, .deconvolve,
+             .colorNeutralize, .colorSaturate, .starReduce, .comaReduce, .cloudRemove:
+            return true
+        case .artifactRemove:
+            return operation.parameters["mode"] != "cleanSequence"
+        case .meteorRestore:
+            return operation.parameters["mode"] != "extract"
+        case .inspect, .preview, .calibrate, .histogram, .starDetect, .starMask,
+             .artifactDetect, .cloudDetect, .export:
+            return false
+        }
+    }
+
+    private func replayEditGraphForExport() async throws -> URL? {
+        guard let replayPlan = fullResolutionExportReplayPlan() else {
+            return nil
+        }
+
+        try FileManager.default.createDirectory(at: previewDirectory, withIntermediateDirectories: true)
+        clearReplayTemporaryDirectories()
+        replayStackSourceInputs = nil
+        replayRegisteredSequence = nil
+        replayNeedsMeteorSequenceSources = replayPlan.operations.contains(where: isMeteorSequenceRestore)
+        defer {
+            replayStackSourceInputs = nil
+            replayRegisteredSequence = nil
+            replayNeedsMeteorSequenceSources = false
+        }
+        var input = replayPlan.input
+        for operation in replayPlan.operations {
+            try Task.checkCancellation()
+            input = try await applyReplayOperation(
+                operation,
+                input: input,
+                mode: .fullResolutionExport,
+                fingerprint: replayPlan.fingerprints[operation.id]
+            )
+        }
+        return input
+    }
+
+    func fullResolutionExportReplayPlan() -> EditGraphReplayPlan? {
+        if let previewOperationID,
+           let plan = editGraphReplayPlan(
+               finalOperationID: previewOperationID,
+               finalOperationIsEligible: isFullResolutionExportOperation
+           ) {
+            return plan
+        }
+        guard let previewURL else {
+            return nil
+        }
+        return editGraphReplayPlan(
+            targetURL: previewURL,
+            finalOperationIsEligible: isFullResolutionExportOperation
+        )
+    }
+
+    private func exportInputURL() async throws -> URL? {
+        if canvasMode == .sourcePreview {
+            return currentInputURL
+        }
+
+        let visibleLayers = visiblePreviewLayers
+        guard visibleLayers.isEmpty == false else {
+            if let sourceLayer = emptyLayerStackSourceLayer {
+                let replayContext = FullResolutionLayerReplayContext()
+                let sourceURL = try await fullResolutionInput(for: sourceLayer, context: replayContext)
+                let compositingURL = try await fullResolutionCompositingInput(
+                    sourceURL,
+                    context: replayContext
+                )
+                let output = makePreviewOutput(prefix: "export-layer-stack-empty", extension: "png")
+                try await Task.detached(priority: .userInitiated) {
+                    try LayerRenderer.renderEmptyLayerStack(sourceURL: compositingURL, output: output, format: .RGBA16)
+                }.value
+                return output
+            }
+            return selectedAsset?.originalURL ?? currentInputURL
+        }
+
+        let replayContext = FullResolutionLayerReplayContext()
+        let canReturnScientificLayerDirectly = visibleLayers.count == 1 &&
+            visibleLayers[0].maskArtifactID == nil &&
+            visibleLayers[0].blendMode == .normal &&
+            visibleLayers[0].opacity >= 0.999
+        var layerInputURLs: [ProcessingLayer.ID: URL] = [:]
+        var maskInputURLs: [ProcessingLayer.ID: URL] = [:]
+        for layer in visibleLayers {
+            try Task.checkCancellation()
+            let resolvedInput = try await fullResolutionInput(for: layer, context: replayContext)
+            let layerInput: URL
+            if canReturnScientificLayerDirectly {
+                layerInput = resolvedInput
+            } else {
+                layerInput = try await fullResolutionCompositingInput(
+                    resolvedInput,
+                    context: replayContext
+                )
+            }
+            layerInputURLs[layer.id] = layerInput
+            if let maskArtifactID = layer.maskArtifactID {
+                let maskInput = try await fullResolutionMaskInput(
+                    for: maskArtifactID,
+                    layer: layer,
+                    layerInput: layerInput,
+                    context: replayContext
+                )
+                maskInputURLs[layer.id] = maskInput
+            }
+        }
+
+        if canReturnScientificLayerDirectly,
+           let layer = visibleLayers.first {
+            guard let layerInput = layerInputURLs[layer.id] else {
+                throw LayerStackPreviewError.cannotReadLayer(layer.name)
+            }
+            return layerInput
+        }
+
+        let output = makePreviewOutput(prefix: "export-layer-stack", extension: "png")
+        try await Task.detached(priority: .userInitiated) { [layerInputURLs, maskInputURLs] in
+            try LayerRenderer.renderLayerStack(layers: visibleLayers, output: output, format: .RGBA16,
+                                      layerInputURLs: layerInputURLs, maskInputURLs: maskInputURLs)
+        }.value
+        try Task.checkCancellation()
+        return output
+    }
+
+    private func fullResolutionInput(
+        for layer: ProcessingLayer,
+        context: FullResolutionLayerReplayContext
+    ) async throws -> URL {
+        guard isLayerReplaySourceAvailable(layer) else {
+            throw EditGraphReplayError(
+                message: "\(localized(.editGraphInvalidRecordedAssets)): \(layer.name)"
+            )
+        }
+        guard let fallbackInput = layer.inputURL ?? selectedAsset?.originalURL else {
+            throw LayerStackPreviewError.noVisibleLayers
+        }
+        if let cached = context.layerOutputs[layer.id] {
+            return cached
+        }
+        guard context.resolvingLayerIDs.insert(layer.id).inserted else {
+            throw EditGraphReplayError(
+                message: "\(localized(.editGraphInvalidRecordedAssets)): \(layer.name)"
+            )
+        }
+        defer {
+            context.resolvingLayerIDs.remove(layer.id)
+        }
+
+        let resolved: URL
+        if let operation = editOperation(for: layer) {
+            resolved = try await fullResolutionOutput(
+                for: operation,
+                sourceLayerID: layer.parameters["sourceLayerID"].flatMap(UUID.init(uuidString:)),
+                context: context
+            )
+        } else if let assetID = layer.parameters["assetID"].flatMap(UUID.init(uuidString:)),
+                  let asset = project.assets.first(where: { $0.id == assetID }) {
+            resolved = try await fullResolutionInput(for: asset, context: context)
+        } else {
+            resolved = fallbackInput
+        }
+
+        context.layerOutputs[layer.id] = resolved
+        return resolved
+    }
+
+    func editOperation(for layer: ProcessingLayer) -> EditOperation? {
+        if let rawOperationID = layer.parameters["operationID"] {
+            guard let operationID = UUID(uuidString: rawOperationID) else {
+                return nil
+            }
+            return project.editGraph.operations.first(where: { $0.id == operationID })
+        }
+        guard let inputURL = layer.inputURL else {
+            return nil
+        }
+        let matchingOperations = project.editGraph.operations.filter {
+            Self.storedPath($0.parameters["output"], references: inputURL)
+        }
+        return matchingOperations.count == 1 ? matchingOperations[0] : nil
+    }
+
+    private func fullResolutionOutput(
+        for operation: EditOperation,
+        sourceLayerID: ProcessingLayer.ID?,
+        context: FullResolutionLayerReplayContext
+    ) async throws -> URL {
+        if let cached = context.operationOutputs[operation.id] {
+            return cached
+        }
+        guard context.resolvingOperationIDs.insert(operation.id).inserted else {
+            throw EditGraphReplayError(
+                message: "\(localized(.editGraphInvalidRecordedAssets)): \(operation.kind.rawValue)"
+            )
+        }
+        defer {
+            context.resolvingOperationIDs.remove(operation.id)
+        }
+
+        let previousMeteorSequenceRequirement = replayNeedsMeteorSequenceSources
+        if isMeteorSequenceRestore(operation) {
+            replayNeedsMeteorSequenceSources = true
+        }
+        defer {
+            replayNeedsMeteorSequenceSources = previousMeteorSequenceRequirement
+            if isMeteorSequenceRestore(operation) {
+                replayStackSourceInputs = nil
+            }
+        }
+
+        let input: URL?
+        if operation.kind == .rawDecode {
+            input = try replayRawAsset(for: operation).originalURL
+        } else if let sourceLayerID,
+                  let sourceLayer = project.layers.first(where: { $0.id == sourceLayerID }) {
+            input = try await fullResolutionInput(for: sourceLayer, context: context)
+        } else if let inputPath = operation.parameters["input"] {
+            input = try await fullResolutionInput(
+                matching: URL(fileURLWithPath: inputPath),
+                context: context
+            )
+        } else {
+            input = selectedAsset?.originalURL
+        }
+
+        guard let input else {
+            throw EditGraphReplayError(
+                message: "\(localized(.editGraphInvalidRecordedAssets)): \(operation.kind.rawValue)"
+            )
+        }
+        guard operation.isEnabled else {
+            context.operationOutputs[operation.id] = input
+            return input
+        }
+        let output = try await applyReplayOperation(
+            operation,
+            input: input,
+            mode: .fullResolutionExport
+        )
+        context.operationOutputs[operation.id] = output
+        return output
+    }
+
+    private func fullResolutionInput(
+        matching sourceURL: URL,
+        context: FullResolutionLayerReplayContext
+    ) async throws -> URL {
+        let sourceIdentity = Self.workspaceFileIdentityPath(for: sourceURL)
+        if let asset = project.assets.first(where: {
+            Self.workspaceFileIdentityPath(for: $0.originalURL) == sourceIdentity
+        }) {
+            return try await fullResolutionInput(for: asset, context: context)
+        }
+        let sourceLayers = project.layers.filter {
+            $0.kind != .mask && $0.inputURL.map {
+                Self.workspaceFileIdentityPath(for: $0) == sourceIdentity
+            } == true
+        }
+        guard sourceLayers.count <= 1 else {
+            throw EditGraphReplayError(message: localized(.editGraphAmbiguousProvenance))
+        }
+        if let sourceLayer = sourceLayers.first {
+            return try await fullResolutionInput(for: sourceLayer, context: context)
+        }
+        let sourceOperations = project.editGraph.operations.filter {
+            $0.parameters["output"].map {
+                Self.workspaceFileIdentityPath(for: URL(fileURLWithPath: $0)) == sourceIdentity
+            } ?? false
+        }
+        guard sourceOperations.count <= 1 else {
+            throw EditGraphReplayError(message: localized(.editGraphAmbiguousProvenance))
+        }
+        if let operation = sourceOperations.first {
+            return try await fullResolutionOutput(
+                for: operation,
+                sourceLayerID: nil,
+                context: context
+            )
+        }
+        return sourceURL.standardizedFileURL
+    }
+
+    private func fullResolutionInput(
+        for asset: PhotonStackAsset,
+        context: FullResolutionLayerReplayContext
+    ) async throws -> URL {
+        guard asset.kind == .raw else {
+            return asset.originalURL
+        }
+        if let cached = context.assetOutputs[asset.id] {
+            return cached
+        }
+
+        let rawOptions = persistedRawOptions(for: asset) ?? parameters.rawProcessingOptions
+        let scientificOutput = rawOptions.linearOutput
+        var cacheParameters = rawDecodeParameters(from: rawOptions)
+        cacheParameters["assetID"] = asset.id.uuidString
+        cacheParameters["mode"] = "fullResolutionLayerExport"
+        let output = makeCachedPreviewOutput(
+            prefix: "export-layer-raw",
+            input: asset.originalURL,
+            parameters: cacheParameters,
+            extension: scientificOutput ? "fits" : "tiff"
+        )
+        _ = try await runValidatedCachedStep(output: output, command: "full-resolution layer RAW") {
+            try await processingService.convert(
+                input: asset.originalURL,
+                output: output,
+                options: ExportOptions(
+                    bitDepth: .sixteen,
+                    colorSpace: rawOptions.linearOutput ? .linearSRGB : .srgb,
+                    fitsValueMode: scientificOutput ? .scientific : .display,
+                    jpegQuality: 1.0
+                ),
+                rawOptions: rawOptions
+            )
+        }
+        context.assetOutputs[asset.id] = output
+        return output
+    }
+
+    private func fullResolutionCompositingInput(
+        _ input: URL,
+        context: FullResolutionLayerReplayContext
+    ) async throws -> URL {
+        guard AssetKind.detect(from: input) == .fits else {
+            return input
+        }
+        let cacheKey = Self.workspaceFileIdentityPath(for: input)
+        if let cached = context.compositingOutputs[cacheKey] {
+            return cached
+        }
+        let output = makeCachedPreviewOutput(
+            prefix: "export-layer-composite-input",
+            input: input,
+            parameters: ["mode": "fullResolutionDisplayComposite"],
+            extension: "tiff"
+        )
+        _ = try await runValidatedCachedStep(output: output, command: "full-resolution compositing input") {
+            try await processingService.convert(
+                input: input,
+                output: output,
+                options: ExportOptions(
+                    bitDepth: .sixteen,
+                    colorSpace: .linearSRGB,
+                    fitsValueMode: .display,
+                    jpegQuality: 1.0
+                ),
+                rawOptions: parameters.rawProcessingOptions
+            )
+        }
+        context.compositingOutputs[cacheKey] = output
+        return output
+    }
+
+    private func fullResolutionMaskInput(
+        for artifactID: ProcessingArtifact.ID,
+        layer: ProcessingLayer,
+        layerInput: URL,
+        context: FullResolutionLayerReplayContext
+    ) async throws -> URL {
+        let cacheKey = "\(artifactID.uuidString):\(layer.id.uuidString)"
+        if let cached = context.maskOutputs[cacheKey] {
+            return cached
+        }
+        guard let artifact = project.artifacts.first(where: { $0.id == artifactID }),
+              let previewURL = artifact.previewURL,
+              inputFileExists(previewURL)
+        else {
+            throw LayerStackPreviewError.cannotReadMask(layer.name)
+        }
+
+        let matchingOperations = project.editGraph.operations.filter { operation in
+            operation.kind == .starMask && Self.storedPath(
+                operation.parameters["output"],
+                references: previewURL
+            )
+        }
+        let operation = matchingOperations.count == 1 ? matchingOperations[0] : nil
+        guard artifact.operationKind == .starMask || operation != nil else {
+            context.maskOutputs[cacheKey] = previewURL
+            return previewURL
+        }
+
+        let maskParameters = artifact.parameters.merging(
+            operation?.parameters ?? [:],
+            uniquingKeysWith: { current, _ in current }
+        )
+        let radiusScale = try fullResolutionMaskRadiusScale(
+            previewMask: previewURL,
+            fullResolutionInput: layerInput,
+            layerName: layer.name
+        )
+        let previewRadius = intParameter("radius", parameters: maskParameters, defaultValue: 2)
+        let previewLargeRadius = intParameter("largeRadius", parameters: maskParameters, defaultValue: 4)
+        let fullResolutionRadius = scaledMaskRadius(
+            previewRadius,
+            scale: radiusScale,
+            lowerBound: 1,
+            upperBound: 32
+        )
+        let fullResolutionLargeRadius = scaledMaskRadius(
+            previewLargeRadius,
+            scale: radiusScale,
+            lowerBound: fullResolutionRadius,
+            upperBound: 64
+        )
+        let brushStrokes = try LayerRenderer.decodeMaskBrushStrokes(maskParameters)
+        var generatorParameters = maskParameters
+        generatorParameters.removeValue(forKey: "brushStrokes")
+        generatorParameters.removeValue(forKey: "sourceMaskID")
+        generatorParameters.removeValue(forKey: "source")
+        generatorParameters["layerID"] = layer.id.uuidString
+        generatorParameters["mode"] = "fullResolutionExportBase"
+        generatorParameters["fullResolutionRadius"] = String(fullResolutionRadius)
+        generatorParameters["fullResolutionLargeRadius"] = String(fullResolutionLargeRadius)
+        let baseOutput = makeCachedPreviewOutput(
+            prefix: "export-layer-mask-base",
+            input: layerInput,
+            parameters: generatorParameters,
+            extension: "tiff"
+        )
+        _ = try await runValidatedCachedStep(output: baseOutput, command: "full-resolution star mask") {
+            try await processingService.createStarMask(
+                input: layerInput,
+                output: baseOutput,
+                radius: fullResolutionRadius,
+                largeRadius: fullResolutionLargeRadius,
+                layered: boolParameter("layered", parameters: maskParameters, defaultValue: true),
+                sigmaThreshold: doubleParameter("sigmaThreshold", parameters: maskParameters, defaultValue: 3.0),
+                minPeak: doubleParameter("minPeak", parameters: maskParameters, defaultValue: 0.02),
+                maxStars: intParameter("maxStars", parameters: maskParameters, defaultValue: 50_000)
+            )
+        }
+
+        let output: URL
+        if brushStrokes.isEmpty {
+            output = baseOutput
+        } else {
+            var brushParameters = [
+                "artifactID": artifactID.uuidString,
+                "layerID": layer.id.uuidString,
+                "mode": "fullResolutionExportBrush",
+                "brushStrokes": try LayerRenderer.encodeMaskBrushStrokes(brushStrokes),
+            ]
+            brushParameters["sourceMaskID"] = artifact.parameters["sourceMaskID"] ?? ""
+            output = makeCachedPreviewOutput(
+                prefix: "export-layer-mask-brush",
+                input: baseOutput,
+                parameters: brushParameters,
+                extension: "png"
+            )
+            if cachedResultIfAvailable(output: output, command: "full-resolution mask brush") == nil {
+                try LayerRenderer.renderMaskBrushStrokes(brushStrokes, input: baseOutput, output: output)
+                try Task.checkCancellation()
+                recordValidatedCacheOutput(output)
+            }
+        }
+        context.maskOutputs[cacheKey] = output
+        return output
+    }
+
+    private func fullResolutionMaskRadiusScale(
+        previewMask: URL,
+        fullResolutionInput: URL,
+        layerName: String
+    ) throws -> Double {
+        guard let previewSize = imagePixelSize(at: previewMask),
+              let fullResolutionSize = imagePixelSize(at: fullResolutionInput),
+              previewSize.width > 0,
+              previewSize.height > 0
+        else {
+            throw LayerStackPreviewError.cannotReadMask(layerName)
+        }
+        let scale = max(
+            1,
+            max(
+                fullResolutionSize.width / previewSize.width,
+                fullResolutionSize.height / previewSize.height
+            )
+        )
+        guard scale.isFinite else {
+            throw LayerStackPreviewError.cannotReadMask(layerName)
+        }
+        return scale
+    }
+
+    private func scaledMaskRadius(
+        _ previewRadius: Int,
+        scale: Double,
+        lowerBound: Int,
+        upperBound: Int
+    ) -> Int {
+        let clampedPreviewRadius = min(max(previewRadius, 1), upperBound)
+        let scaled = Double(clampedPreviewRadius) * scale
+        guard scaled.isFinite else {
+            return upperBound
+        }
+        let bounded = min(
+            max(scaled.rounded(), Double(lowerBound)),
+            Double(upperBound)
+        )
+        return Int(bounded)
+    }
+
+    func imagePixelSize(at url: URL) -> (width: Double, height: Double)? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              width.isFinite,
+              height.isFinite,
+              width > 0,
+              height > 0
+        else {
+            return nil
+        }
+        let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        return (5...8).contains(orientation) ? (height, width) : (width, height)
+    }
+
+    private func productManifestMarkdown() -> String {
+        var lines: [String] = []
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+        lines.append("# PhotonStack Product Manifest")
+        lines.append("")
+        lines.append("- Generated: \(timestamp)")
+        lines.append("- Project: \(project.name)")
+        lines.append("- Assets: \(project.assets.count)")
+        lines.append("- Artifacts: \(project.artifacts.count)")
+        lines.append("- Layers: \(project.layers.count)")
+        if let previewURL {
+            lines.append("- Current preview: \(previewURL.path)")
+        }
+        lines.append("")
+
+        lines.append("## Assets")
+        lines.append("")
+        lines.append("| Name | Role | Kind | Source |")
+        lines.append("| --- | --- | --- | --- |")
+        if project.assets.isEmpty {
+            lines.append("| None | | | |")
+        } else {
+            for asset in project.assets {
+                lines.append("| \(manifestCell(asset.displayName)) | \(manifestCell(language.roleName(asset.role))) | \(manifestCell(asset.kind.rawValue)) | \(manifestCell(asset.originalURL.path)) |")
+            }
+        }
+        lines.append("")
+
+        lines.append("## Artifacts")
+        lines.append("")
+        lines.append("| Kind | Name | Frames | Operation | Output | Metrics |")
+        lines.append("| --- | --- | ---: | --- | --- | --- |")
+        if project.artifacts.isEmpty {
+            lines.append("| None | | 0 | | | |")
+        } else {
+            for artifact in project.artifacts {
+                let metrics = artifact.metrics
+                    .sorted { $0.key < $1.key }
+                    .map { "\($0.key)=\($0.value)" }
+                    .joined(separator: ", ")
+                let output = artifact.outputDirectory?.path ?? artifact.previewURL?.path ?? ""
+                lines.append("| \(manifestCell(artifactKindName(artifact.kind))) | \(manifestCell(artifact.name)) | \(artifact.frameCount) | \(manifestCell(artifact.operationKind?.rawValue ?? "")) | \(manifestCell(output)) | \(manifestCell(metrics)) |")
+            }
+        }
+        lines.append("")
+
+        lines.append("## Layers")
+        lines.append("")
+        lines.append("| Order | Name | Kind | Visible | Opacity | Blend | Source |")
+        lines.append("| ---: | --- | --- | --- | ---: | --- | --- |")
+        if project.layers.isEmpty {
+            lines.append("| 0 | None | | | | | |")
+        } else {
+            for (offset, layer) in project.layers.reversed().enumerated() {
+                let sourceName = layer.sourceArtifactID.flatMap { sourceID in
+                    project.artifacts.first { $0.id == sourceID }?.name
+                } ?? layer.inputURL?.lastPathComponent ?? ""
+                lines.append("| \(offset + 1) | \(manifestCell(layer.name)) | \(manifestCell(layerKindName(layer.kind))) | \(layer.isVisible) | \(String(format: "%.2f", layer.opacity)) | \(manifestCell(layerBlendModeName(layer.blendMode))) | \(manifestCell(sourceName)) |")
+            }
+        }
+        lines.append("")
+
+        lines.append("## Recent Jobs")
+        lines.append("")
+        lines.append("| Title | Kind | Status | Output |")
+        lines.append("| --- | --- | --- | --- |")
+        if jobs.isEmpty {
+            lines.append("| None | | | |")
+        } else {
+            for job in jobs.suffix(10).reversed() {
+                lines.append("| \(manifestCell(job.title)) | \(manifestCell(job.kind.rawValue)) | \(manifestCell(job.status.rawValue)) | \(manifestCell(job.outputURL?.path ?? "")) |")
+            }
+        }
+
+        if commandOutput.isEmpty == false {
+            lines.append("")
+            lines.append("## Last Command Output")
+            lines.append("")
+            lines.append("```text")
+            lines.append(truncatedManifestText(commandOutput))
+            lines.append("```")
+        }
+
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private func manifestCell(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "|", with: "\\|")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+    }
+
+    private func truncatedManifestText(_ value: String) -> String {
+        let maxLength = 12_000
+        guard value.count > maxLength else {
+            return value
+        }
+        return String(value.prefix(maxLength)) + "\n...[truncated]"
+    }
+}

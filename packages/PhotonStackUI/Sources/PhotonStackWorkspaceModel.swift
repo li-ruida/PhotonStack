@@ -777,12 +777,11 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     public var canExportCurrentImage: Bool {
-        isProcessing == false &&
-            !hasPendingPhotoEdit && exportCanvasInputsAvailable &&
-            editGraphNeedsReplay == false &&
-            hasAmbiguousEditGraphProvenance == false &&
-            exportBlockingMissingAsset == nil &&
-            exportBlockingWorkspaceSourceName == nil
+        // exportCanvasInputsAvailable already checks every visible layer,
+        // mask and replay source. Only compute diagnostic names on export.
+        !isProcessing && !hasPendingPhotoEdit && !editGraphNeedsReplay &&
+            !hasAmbiguousEditGraphProvenance && exportCanvasInputsAvailable &&
+            exportBlockingMissingAsset == nil
     }
 
     public var canReplayEditGraph: Bool {
@@ -811,12 +810,9 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     var exportCanvasInputsAvailable: Bool {
         switch canvasMode {
         case .sourcePreview:
-            if canReplayFullResolutionForExport,
-               let replayPlan = fullResolutionExportReplayPlan(),
-               inputFileExists(replayPlan.input) {
-                return true
-            }
-            return currentInputURL.map(inputFileExists) ?? false
+            if let currentInputURL, inputFileExists(currentInputURL) { return true }
+            guard canReplayFullResolutionForExport, let plan = fullResolutionExportReplayPlan() else { return false }
+            return inputFileExists(plan.input)
         case .layerComposite:
             let visibleLayers = visiblePreviewLayers
             if visibleLayers.isEmpty {
@@ -869,6 +865,16 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     var exportBlockingMissingAsset: PhotonStackAsset? {
+        // Completed stacks usually depend on the whole sequence. When every
+        // original exists, no subset can contain a missing input. Recheck the
+        // filesystem on every query. Missing files require exact ancestry so
+        // an unrelated offline asset never blocks a valid export.
+        if let previewOperationID,
+           let operation = project.editGraph.operations.last(where: { $0.id == previewOperationID }),
+           operation.kind == .stack, operation.parameters["mode"] == "deepSkyRecipe",
+           !project.assets.contains(where: isAssetMissing) {
+            return nil
+        }
         let requiredAssetIDs = exportRequiredAssetIDs()
         return project.assets.first { asset in
             requiredAssetIDs.contains(asset.id) && isAssetMissing(asset)

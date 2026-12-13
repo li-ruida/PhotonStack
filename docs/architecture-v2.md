@@ -26,6 +26,8 @@ python3 tools/scripts/qa/workflow_parity.py --engine "$REFERENCE" --recipe "$REC
 python3 tools/scripts/qa/workflow_parity.py --engine "$CANDIDATE" --recipe "$RECIPE" --baseline "$RUN/baseline" --output "$RUN/candidate"
 ```
 
+Run the candidate with `--retry-after-analysis` to interrupt an isolated child during integration, retain its checkpoint and checksum and require the next child to reuse that analysis. The retry must still reproduce the original frame reports and all products. Its timer covers the second child only.
+
 Use `tools/scripts/test-swift.sh` with its isolated settings and scratch directory.
 
 ## Memory and execution boundaries
@@ -101,3 +103,38 @@ The interactive app names each new workflow directory with a schema, backend, re
 The packaged application routes bounded preview requests (width 1 through 4096) through the interactive lane to the in-process bridge, preserving the same raw decoding parameters, output transaction and CLI entry point. An explicit external worker retains its own command protocol. Full-size requests and sequence jobs run in a child process.
 
 Transform estimation and pixel integration have separate compilation boundaries. `Registration/TransformFit` consumes matched pairs without knowing how catalogs are produced. Its private API is used directly by the degeneracy tests. `Integration/RobustTile` implements coverage, weighted estimators, rejection, accepted-group variance and CPU/Metal dispatch. It has no filesystem or frame-lifetime responsibilities.
+
+## Desktop feature boundaries
+
+Each `Workspace+*.swift` file is a command group on the scene facade, with UI state confined to the main actor. The public model still supports existing views and legacy projects. Cross-file commands share internal access inside PhotonStackUI. Rendering, processing, storage and graph types have independent interfaces.
+
+- `LayerRenderer` handles layer and mask compositing. `MarkedPreviewRenderer` owns the marker overlay and its decoded source. `WorkspaceReportDecoder` validates detector reports and resolves recorded selections.
+- Memory warnings suspend retention of decoded preview frames, clear the interactive curve cache and retire Metal mip textures. The active bitmap remains visible. Returning to normal pressure restores retention and allows a fresh upload.
+- `MosaicGraph` keys panel preparation independently of stitch options, panel order and display width. `MosaicPanelProcessor` stages masters, checks source generations before publication and verifies cached master bytes against a SHA-256 receipt. Input generations use filesystem metadata. Altering file contents while preserving every observed attribute can evade a metadata comparison.
+- `SerSequenceService` inspects video ranges, validates the extraction manifest and checks every selected FITS digest off the scene actor. The same import path handles extracted frames in single-target and mosaic workspaces. Sequence admission covers SER extraction, time series, calibration resume, sensor masters, timelapse cleaning, frequency coaddition and narrowband stacking.
+- Finder dispatches project packages through the unsaved-document transition. The journal checks the previous revision digest and decodes its owner and product index on incremental saves. The package stores sorted compact JSON inside SQLite. Only project-open and history recovery need to deserialize the complete workspace.
+
+## Release comparison after module separation
+
+Scientific reference `f4574ba`. The last engine source change was `e9b3e6d`. The engine was rebuilt after the desktop changes. Its build identity changes on each CMake configure. The timing comparison uses the same engine sources as the packaged worker. All comparisons used the same inputs on the same Apple M5 Pro host. Values are individual observations and include filesystem and system-load variation.
+
+| Frames | Selected | Reference / new wall time (s) | Reference / new matching (s) | Reference / new peak RSS (GiB) | Reference / new sampled spill (GiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 30 | 6.22 / 6.34 | 0.034 / 0.016 | 6.96 / 7.01 | 0 / 0 |
+| 64 | 57 | 10.16 / 9.03 | 0.076 / 0.036 | 9.97 / 9.70 | 3.63 / 2.18 |
+| 272 | 251 | 50.37 / 40.01 | 0.331 / 0.178 | 10.19 / 10.13 | 29.53 / 17.54 |
+| 711 | 654 | 135.70 / 105.69 | 0.872 / 0.423 | 10.85 / 10.44 | 83.92 / 49.48 |
+
+The 711-frame workflow also took 118.13 seconds with concurrent compilation. The table uses the separate run. CPU time averaged 8.88 cores compared with 6.85 on the reference. The robust stack stage used Metal and took 11.90 seconds, including 4.91 seconds of recorded GPU time. Concurrent stages overlap. Their durations cannot be summed to infer utilization.
+
+On the 32-frame backend checks, CPU took 7.01 / 6.90 seconds and Metal took 5.55 / 5.46 seconds. Every run matched the corresponding reference backend's frame reports, selection, reference, crop and FITS/TIFF digests. Backend comparisons do not establish cross-backend bit equivalence.
+
+## Export and UI checks
+
+A 32-frame real-data test held back a completed run's receipt for one export, restored it and exported again. Rebuilding took 6.46 seconds. Validated reuse took 0.108 seconds, with no replay directory observed. The two TIFF files had identical hashes and all original hashes were unchanged. This comparison measures repeated export of an existing result.
+
+On the completed 711-frame project the toolbar originally traversed the edit graph multiple times. The scene now accepts an available display source immediately, then checks original files. A missing original triggers the precise ancestry walk. The export action still resolves a full-resolution plan, validates sources and checks the destination. A regression test removes an unused asset, then a required asset, then replaces the required file without changing the model.
+
+In isolated Swift debug tests, warm median availability checks fell from 19.34 to 1.91 ms. Combined toolbar presentation and availability went from 38.36 to 3.95 ms. The harness collected three baseline samples and seven follow-up samples and discarded the first in each set. The earlier hidden AppKit host measured 16.97 ms median for a parameter change to reach the native field. This is a control update metric, independent of display refresh.
+
+Native viewport and interaction tests run without bringing the application to the foreground. The separate foreground automation for keyboard and pointer events needs an unlocked session. Its attempt stopped before the first interaction because the QA window could not become key.

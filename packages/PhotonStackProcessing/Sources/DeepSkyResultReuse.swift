@@ -34,13 +34,8 @@ public enum DeepSkyResultReuse {
         let sources: [Source]
 
         func preservesStack(from previousRecipe: String) -> Bool {
-            func stackLines(_ text: String) -> [Substring] {
-                text.split(separator: "\n").filter { line in
-                    !["background.", "crop.", "denoise.", "develop.", "output.save-denoise-stages "]
-                        .contains(where: { line.hasPrefix($0) })
-                }
-            }
-            return stackLines(recipe) == stackLines(previousRecipe)
+            let prior = DeepSkyGraph(recipe: previousRecipe, policy: .receipt)
+            return DeepSkyGraph(recipe: recipe, policy: .receipt).matches(.stack, in: prior)
         }
     }
 

@@ -55,3 +55,11 @@ One Release run per configuration with the same M31 light sequence and automatic
 Every frame report and output image digest matched. Longer runs benefit from reduced spill size. The smallest sequence fits in memory and showed no end-to-end gain.
 
 `runWindows` reserves one scratch workspace per active lane for the duration of an image pass. Nonlocal RGB denoising computes the reflected border once per tile, reuses the 60 edge arrays and copies the central output region only. A separate comparison with the reference code used one and six workers on 1×5, 129×116 and 547×534 inputs, including partial patches and fractional masks. Both modes produced byte-identical floats.
+
+## Processing dependencies
+
+`PhotonGraph` validates each dependency, rejects duplicate node IDs and cycles, and orders reachable work with shared producers evaluated once. Each SHA-256 identity covers the algorithm, version, length-prefixed fields and ordered input keys. Cache lookups must verify actual artifacts independently of recipe identity.
+
+`DeepSkyGraph` models calibration, registration, review, manual selection, integration, crop, channel alignment, background, noise, development and retained outputs. The display policy recognizes legacy defaults. The receipt policy keeps the exact ordered inputs and stack settings. Source generations, engine digest, backend, master digest and report validation remain in the processing service.
+
+`EditDependencyGraph` indexes earlier producers by canonical path when importing linear history. Replay, workflow capture and full-size export use the target's ancestry. An ambiguous producer blocks its descendants. Pure preview transforms also validate cache receipts and effective settings. Sequence macros and layer composites retain their additional source checks.

@@ -7,8 +7,16 @@ struct DeepSkyRecipeMatch {
     let stack: Bool
 
     init(current: String?, previous: String) {
-        analysis = DeepSkyReview.sameAnalysisRecipe(current, previous)
-        result = DeepSkyReview.sameResultRecipe(current, previous)
-        stack = DeepSkyReview.sameStackRecipe(current, previous)
+        guard let current else {
+            analysis = false
+            stack = false
+            result = false
+            return
+        }
+        let next = DeepSkyGraph(recipe: current)
+        let prior = DeepSkyGraph(recipe: previous)
+        analysis = next.matches(.analysis, in: prior)
+        stack = next.matches(.stack, in: prior)
+        result = next.matches(.develop, in: prior)
     }
 }

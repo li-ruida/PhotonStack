@@ -9698,7 +9698,9 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 let upperBound = Double(index + 1) / Double(total)
                 progressScope?.update(lowerBound: lowerBound, upperBound: upperBound)
                 self.updateProgress(lowerBound, message: self.language.processingOperationName(operation.kind))
-                let output = try await self.applyReplayOperation(operation, input: input, mode: .preview)
+                let output = try await self.applyReplayOperation(
+                    operation, input: input, mode: .preview, fingerprint: replayPlan.fingerprints[operation.id]
+                )
                 try Task.checkCancellation()
                 input = output
                 replayedOperationOutputs[operation.id] = output
@@ -9810,12 +9812,28 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     private func applyReplayOperation(
         _ operation: EditOperation,
         input: URL,
-        mode: EditGraphReplayMode
+        mode: EditGraphReplayMode,
+        fingerprint: String? = nil
     ) async throws -> URL {
         if let invalidParameter = Self.invalidEditOperationParameterKey(in: operation) {
             throw EditGraphReplayError(
                 message: "\(localized(.invalidEditOperationParameter)): \(operation.kind.rawValue).\(invalidParameter)"
             )
+        }
+
+        // Only pure image transforms use this path. Sequence operations have
+        // extra inputs, receipts and side effects owned by their executors.
+        func transform(_ prefix: String, _ effective: [String: String],
+                       run: (URL) async throws -> ProcessingCommandResult) async throws -> URL {
+            guard let fingerprint, mode == .preview else {
+                let output = makeReplayOutput(prefix: prefix, mode: mode)
+                _ = try await run(output)
+                return output
+            }
+            let output = makeCachedPreviewOutput(prefix: prefix, input: input, parameters: effective,
+                                                 replayFingerprint: fingerprint)
+            _ = try await runValidatedCachedStep(output: output, command: prefix) { try await run(output) }
+            return output
         }
 
         switch operation.kind {
@@ -9835,7 +9853,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                     prefix: "export-replay-raw",
                     input: input,
                     parameters: operationParameters,
-                    extension: rawOptionsParameter(in: operation).linearOutput ? "fits" : "tiff"
+                    extension: rawOptionsParameter(in: operation).linearOutput ? "fits" : "tiff",
+                    replayFingerprint: fingerprint
                 )
                 _ = try await runValidatedCachedStep(output: output, command: "raw full-resolution") {
                     let rawOptions = rawOptionsParameter(in: operation)
@@ -9856,7 +9875,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             let output = makeCachedPreviewOutput(
                 prefix: "replay-raw",
                 input: input,
-                parameters: operation.parameters
+                parameters: operation.parameters,
+                replayFingerprint: fingerprint
             )
             _ = try await runValidatedCachedStep(output: output, command: "raw preview") {
                 try await processingService.makePreview(
@@ -9893,7 +9913,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 prefix: "replay-background",
                 input: input,
                 parameters: operationParameters,
-                extension: mode.outputExtension(preservingScientificValuesFrom: input)
+                extension: mode.outputExtension(preservingScientificValuesFrom: input),
+                replayFingerprint: fingerprint
             )
             _ = try await runValidatedCachedStep(output: output, command: "background") {
                 try await processingService.background(
@@ -9919,7 +9940,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 prefix: "replay-normalize",
                 input: input,
                 parameters: operationParameters,
-                extension: mode.outputExtension(preservingScientificValuesFrom: input)
+                extension: mode.outputExtension(preservingScientificValuesFrom: input),
+                replayFingerprint: fingerprint
             )
             _ = try await runValidatedCachedStep(output: output, command: "normalize") {
                 try await processingService.normalize(
@@ -10075,17 +10097,16 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             )
             return output
         case .stretch:
-            let output = operation.parameters["mode"] == "astro-v1"
-                ? makePreviewOutput(prefix: "replay-develop", extension: "tiff")
-                : makeReplayOutput(prefix: "replay-stretch", mode: mode)
             if operation.parameters["mode"] == "astro-v1" {
+                let output = makePreviewOutput(prefix: "replay-develop", extension: "tiff")
                 _ = try await processingService.develop(input: input, output: output,
                     settings: AstroDevelopSettings(operationParameters: operation.parameters))
                 return output
             }
             let targetBackground = doubleParameter("targetBackground", in: operation, defaultValue: parameters.stretchTargetBackground)
-            _ = try await processingService.autoStretch(input: input, output: output, targetBackground: targetBackground)
-            return output
+            return try await transform("replay-stretch", ["targetBackground": String(targetBackground)]) { output in
+                try await processingService.autoStretch(input: input, output: output, targetBackground: targetBackground)
+            }
         case .curves:
             let output = makeReplayOutput(prefix: "replay-curves", mode: mode)
             var curveParameters = parameters
@@ -10125,11 +10146,11 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 _ = try await processingService.continuumTone(input: input, output: output, settings: settings)
                 return output
             }
-            let output = makeReplayOutput(prefix: "replay-contrast", mode: mode)
             let amount = doubleParameter("amount", in: operation, defaultValue: parameters.localContrastAmount)
             let radius = intParameter("radius", in: operation, defaultValue: parameters.localContrastRadius)
-            _ = try await processingService.localContrast(input: input, output: output, amount: amount, radius: radius)
-            return output
+            return try await transform("replay-contrast", ["amount": String(amount), "radius": String(radius)]) { output in
+                try await processingService.localContrast(input: input, output: output, amount: amount, radius: radius)
+            }
         case .denoise:
             if operation.parameters["mode"] != nil {
                 guard let settings = DisplayGridSettings(operationParameters: operation.parameters) else {
@@ -10139,18 +10160,18 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 _ = try await processingService.suppressDisplayGrid(input: input, output: output, settings: settings)
                 return output
             }
-            let output = makeReplayOutput(prefix: "replay-denoise", mode: mode)
             let amount = doubleParameter("amount", in: operation, defaultValue: parameters.denoiseAmount)
             let chromaAmount = doubleParameter("chromaAmount", in: operation, defaultValue: parameters.denoiseChromaAmount)
             let radius = intParameter("radius", in: operation, defaultValue: parameters.denoiseRadius)
-            _ = try await processingService.denoise(input: input, output: output, amount: amount, chromaAmount: chromaAmount, radius: radius)
-            return output
+            return try await transform("replay-denoise", ["amount": String(amount), "chromaAmount": String(chromaAmount), "radius": String(radius)]) { output in
+                try await processingService.denoise(input: input, output: output, amount: amount, chromaAmount: chromaAmount, radius: radius)
+            }
         case .sharpen:
-            let output = makeReplayOutput(prefix: "replay-sharpen", mode: mode)
             let amount = doubleParameter("amount", in: operation, defaultValue: parameters.sharpenAmount)
             let radius = intParameter("radius", in: operation, defaultValue: parameters.sharpenRadius)
-            _ = try await processingService.sharpen(input: input, output: output, amount: amount, radius: radius)
-            return output
+            return try await transform("replay-sharpen", ["amount": String(amount), "radius": String(radius)]) { output in
+                try await processingService.sharpen(input: input, output: output, amount: amount, radius: radius)
+            }
         case .deconvolve:
             let output = makeReplayOutput(prefix: "replay-deconvolve", mode: mode)
             let iterations = intParameter("iterations", in: operation, defaultValue: 8)
@@ -11961,7 +11982,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             input = try await applyReplayOperation(
                 operation,
                 input: input,
-                mode: .fullResolutionExport
+                mode: .fullResolutionExport,
+                fingerprint: replayPlan.fingerprints[operation.id]
             )
         }
         return input
@@ -12210,60 +12232,9 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             return nil
         }
 
-        var lineage: [EditOperation] = []
-        var cursor = finalIndex
-        var visited: Set<Int> = []
-        var input: URL?
-
-        while true {
-            guard visited.insert(cursor).inserted else {
-                return nil
-            }
-            let operation = operations[cursor]
-            if operation.isEnabled {
-                lineage.append(operation)
-            }
-
-            if operation.kind == .rawDecode,
-               let assetID = operation.parameters["assetID"].flatMap(UUID.init(uuidString:)),
-               let asset = project.assets.first(where: { $0.id == assetID }) {
-                input = asset.originalURL
-                break
-            }
-
-            if let inputPath = operation.parameters["input"] {
-                let predecessors = operations.indices[..<cursor].filter { index in
-                    Self.storedPath(
-                        operations[index].parameters["output"],
-                        references: URL(fileURLWithPath: inputPath)
-                    )
-                }
-                guard predecessors.count <= 1 else {
-                    return nil
-                }
-                if let predecessor = predecessors.first {
-                    cursor = predecessor
-                    continue
-                }
-                input = URL(fileURLWithPath: inputPath)
-                break
-            }
-
-            guard cursor > operations.startIndex else {
-                input = selectedAsset?.originalURL
-                break
-            }
-            cursor = operations.index(before: cursor)
-        }
-
-        guard let input = input ?? selectedAsset?.originalURL else {
-            return nil
-        }
-        return EditGraphReplayPlan(
-            input: input,
-            operations: Array(lineage.reversed()),
-            anchorOperationID: operations[finalIndex].id
-        )
+        let dependencies = try? EditDependencyGraph(project.editGraph, assets: project.assets,
+                                                    fallback: selectedAsset?.originalURL)
+        return dependencies?.replay(through: finalIndex)
     }
 
     private func previewMasks(_ layers: [ProcessingLayer]) -> [UUID: URL] {
@@ -13508,7 +13479,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         input: URL,
         parameters: [String: String],
         extension pathExtension: String = "png",
-        includeEditGraph: Bool = true
+        includeEditGraph: Bool = true,
+        replayFingerprint: String? = nil
     ) -> URL {
         let parameterText = parameters
             .map { "\($0.key)=\($0.value)" }
@@ -13523,7 +13495,11 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             "source=\(fileSignature(input))",
             "parameters=\(parameterText)",
         ]
-        if includeEditGraph {
+        if let replayFingerprint {
+            keyParts.append("lineage=\(replayFingerprint)")
+            keyParts.append("generation=\(cacheOutputSignature(input))")
+            keyParts.append("backend=\(computeBackend.rawValue)")
+        } else if includeEditGraph {
             keyParts.append("editGraph=\(editGraphCacheSignature(project.editGraph))")
         }
         let key = keyParts.joined(separator: "|")
@@ -15866,12 +15842,6 @@ private struct ExportDependencyTraversal {
 private struct EditOperationBranch {
     var operationIDs: [EditOperation.ID]
     var rootInputPath: String?
-}
-
-private struct EditGraphReplayPlan {
-    var input: URL
-    var operations: [EditOperation]
-    var anchorOperationID: EditOperation.ID?
 }
 
 private final class FullResolutionLayerReplayContext {

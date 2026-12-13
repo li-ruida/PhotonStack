@@ -327,55 +327,15 @@ enum DeepSkyReview {
     }
 
     static func sameAnalysisRecipe(_ current: String?, _ previous: String) -> Bool {
-        guard let current else { return false }
-        func withoutOverrides(_ text: String) -> [Substring] {
-            text.split(separator: "\n").filter {
-                !$0.hasPrefix("selection.overrides ") && $0 != "calibration.sensor-pattern \"off\""
-                    && !$0.hasPrefix("output.save-denoise-stages ")
-                    && !["background.", "crop.", "denoise.", "develop."].contains(where: $0.hasPrefix)
-            }
-        }
-        return withoutOverrides(current) == withoutOverrides(previous)
+        DeepSkyRecipeMatch(current: current, previous: previous).analysis
     }
-    /// An analysis can remain valid while its developed result needs updating.
+
     static func sameResultRecipe(_ current: String?, _ previous: String) -> Bool {
-        guard let current else { return false }
-        func resultLines(_ text: String) -> [Substring] {
-            text.split(separator: "\n").filter { line in
-                // Older recipes omit these default-valued options. Output
-                // retention never changes the rendered image.
-                if line == "calibration.sensor-pattern \"off\"" || line == "denoise.noise-model \"scene\""
-                    || line == "develop.sky-percentile \"0.5\""
-                    || line == "develop.lock-denoise-stretch \"off\""
-                    || line == "develop.color-transfer \"legacy-code\""
-                    || line == "background.polynomial-degree \"2\""
-                    || line.hasPrefix("output.save-denoise-stages ") { return false }
-                if line.hasPrefix("selection.overrides ") {
-                    let value = line.dropFirst("selection.overrides ".count).trimmingCharacters(in: CharacterSet(charactersIn: " \""))
-                    if value.isEmpty || value.split(separator: ",").allSatisfy({ $0 == "auto" }) { return false }
-                }
-                return true
-            }
-        }
-        return resultLines(current) == resultLines(previous)
+        DeepSkyRecipeMatch(current: current, previous: previous).result
     }
-    /// Only finishing settings may change when reusing a scientific stack.
+
     static func sameStackRecipe(_ current: String?, _ previous: String) -> Bool {
-        guard let current else { return false }
-        func stackLines(_ text: String) -> [Substring] {
-            text.split(separator: "\n").filter { line in
-                // Older recipes predate this opt-in setting; omitted means off.
-                if line == "calibration.sensor-pattern \"off\"" { return false }
-                if line.hasPrefix("output.save-denoise-stages ") { return false }
-                if ["background.", "crop.", "denoise.", "develop."].contains(where: { line.hasPrefix($0) }) { return false }
-                if line.hasPrefix("selection.overrides ") {
-                    let value = line.dropFirst("selection.overrides ".count).trimmingCharacters(in: CharacterSet(charactersIn: " \""))
-                    if value.isEmpty || value.split(separator: ",").allSatisfy({ $0 == "auto" }) { return false }
-                }
-                return true
-            }
-        }
-        return stackLines(current) == stackLines(previous)
+        DeepSkyRecipeMatch(current: current, previous: previous).stack
     }
 
     static func minimumKept(settings: DeepSkySettings, count: Int) -> Int {

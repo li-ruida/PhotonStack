@@ -1,7 +1,6 @@
 import Foundation
 import CryptoKit
 import CoreImage
-import CoreText
 import ImageIO
 import OSLog
 import Observation
@@ -11,182 +10,6 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 private let curveTelemetryLogger = Logger(subsystem: "dev.photonstack.app", category: "curves")
-
-public struct MosaicPlacementReport: Codable, Identifiable, Equatable, Sendable {
-    public var id: Int { index }
-    public var index: Int
-    public var x: Double
-    public var y: Double
-    public var a: Double
-    public var b: Double
-    public var c: Double
-    public var d: Double
-    public var dx: Double
-    public var dy: Double
-    public var model: String
-    public var matches: Int
-    public var references: Int
-    public var autoAligned: Bool
-    public var fallback: Bool
-    public var reducedModel: Bool
-    public var coarseAlignment: Bool
-    public var alignmentStars: [CGPoint] = []
-    public var locallyRefined = false
-
-    public var scale: Double {
-        (hypot(a, c) + hypot(b, d)) * 0.5
-    }
-
-    public var rotationDegrees: Double {
-        atan2(c, a) * 180.0 / .pi
-    }
-}
-
-public struct MosaicQualityReport: Codable, Equatable, Sendable {
-    public var seams: MosaicSeamReport? = nil
-    public var wcsMedianPixels: Double? = nil
-    public var wcsP95Pixels: Double? = nil
-    public var autoAligned: Bool
-    public var matches: Int
-    public var fallbackPanels: Int
-    public var exposureMatched: Bool
-    public var blend: String
-    public var placements: [MosaicPlacementReport]
-}
-
-public struct RegistrationReport: Equatable, Sendable {
-    public var referenceName: String
-    public var movingName: String
-    public var mode: AlignmentMethod
-    public var dx: Double
-    public var dy: Double
-    public var scale: Double
-    public var rotationDegrees: Double
-    public var matches: Int
-    public var outputURL: URL
-}
-
-struct ArtifactMarkerLabelPlacement: Equatable {
-    var rect: CGRect
-    var anchor: CGPoint
-    var drawsLeader: Bool
-}
-
-struct MarkerLabelLayout: Equatable {
-    var placements: [Int: ArtifactMarkerLabelPlacement]
-    var omittedCount: Int
-    var overflowPlacement: ArtifactMarkerLabelPlacement?
-
-    var overflowText: String? {
-        guard omittedCount > 0, overflowPlacement != nil else {
-            return nil
-        }
-        return "+\(omittedCount)"
-    }
-}
-
-private struct MarkerLabelRequest {
-    var index: Int
-    var anchor: CGPoint
-    var size: CGSize
-}
-
-public struct ArtifactTrailPathPoint: Equatable, Sendable {
-    public var x: Double
-    public var y: Double
-}
-
-public struct ArtifactTrailItem: Identifiable, Equatable, Sendable {
-    public var id: Int { index }
-    public var displayIndex: Int { index + 1 }
-    public var displayLabel: String { "#\(displayIndex)" }
-    public var index: Int
-    public var kind: String
-    public var confidence: Double
-    public var x1: Double
-    public var y1: Double
-    public var x2: Double
-    public var y2: Double
-    public var length: Double
-    public var width: Double
-    public var meanBrightness: Double
-    public var weight: Double
-    public var peakPosition: Double
-    public var taperScore: Double
-    public var path: [ArtifactTrailPathPoint] = []
-}
-
-public struct ArtifactTrailReport: Equatable, Sendable {
-    public var trails: Int
-    public var removedTrails: Int
-    public var protectedMeteors: Int
-    public var items: [ArtifactTrailItem]
-    public var sourceURL: URL? = nil
-    public var imageWidth: Int? = nil
-    public var imageHeight: Int? = nil
-
-    public var topItems: [ArtifactTrailItem] {
-        Array(items.sorted { left, right in
-            let leftWeight = left.weight.isFinite ? left.weight : -.infinity
-            let rightWeight = right.weight.isFinite ? right.weight : -.infinity
-            if leftWeight != rightWeight {
-                return leftWeight > rightWeight
-            }
-            let leftConfidence = left.confidence.isFinite ? left.confidence : -.infinity
-            let rightConfidence = right.confidence.isFinite ? right.confidence : -.infinity
-            if leftConfidence != rightConfidence {
-                return leftConfidence > rightConfidence
-            }
-            return left.index < right.index
-        }.prefix(20))
-    }
-}
-
-public struct CloudMaskRectItem: Equatable, Sendable {
-    public var x: Double
-    public var y: Double
-    public var width: Double
-    public var height: Double
-}
-
-public struct CloudRegionItem: Identifiable, Equatable, Sendable {
-    public var id: Int { index }
-    public var displayIndex: Int { index + 1 }
-    public var displayLabel: String { "#\(displayIndex)" }
-    public var index: Int
-    public var confidence: Double
-    public var x: Double
-    public var y: Double
-    public var width: Double
-    public var height: Double
-    public var coverage: Double
-    public var meanLuminance: Double
-    public var backgroundLuminance: Double
-    public var temporalSupport: Int = 0
-    public var maskRects: [CloudMaskRectItem]
-}
-
-public struct CloudRegionReport: Equatable, Sendable {
-    public var clouds: Int
-    public var removedClouds: Int
-    public var items: [CloudRegionItem]
-    public var sourceURL: URL? = nil
-    public var imageWidth: Int? = nil
-    public var imageHeight: Int? = nil
-    public var temporalFramesUsed: Int = 0
-    public var temporallyConfirmedClouds: Int = 0
-
-    public var topItems: [CloudRegionItem] {
-        Array(items.sorted { left, right in
-            let leftConfidence = left.confidence.isFinite ? left.confidence : -.infinity
-            let rightConfidence = right.confidence.isFinite ? right.confidence : -.infinity
-            if leftConfidence != rightConfidence {
-                return leftConfidence > rightConfidence
-            }
-            return left.index < right.index
-        }.prefix(20))
-    }
-}
 
 public enum MaskBrushMode: String, Codable, CaseIterable, Equatable, Sendable {
     case hide
@@ -277,18 +100,6 @@ public struct PreviewCacheCleanupPlan: Equatable, Sendable {
         self.fileCount = fileURLs.count
         self.totalBytes = totalBytes
     }
-}
-
-public enum RawDecodeBackend: String, Codable, Equatable, Sendable {
-    case appleRaw = "apple-raw"
-    case imageIO = "imageio"
-}
-
-public struct RawDecodeStatus: Codable, Equatable, Sendable {
-    public var backend: RawDecodeBackend
-    public var usedFallback: Bool
-    public var fallbackErrorCode: String
-    public var fallbackMessage: String
 }
 
 private struct PreviewCacheReceipt: Codable {
@@ -665,7 +476,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         self.project = project
         self.scene.canvas.canvasMode = project.workspaceState?.canvasMode
             ?? (project.layers.contains(where: { $0.kind != .mask }) ? .layerComposite : .sourcePreview)
-        self.parameters = Self.normalizedProcessingParameters(parameters)
+        self.parameters = ProcessingLimits.normalizedProcessingParameters(parameters)
         self.language = language
         self.selectedTemplate = selectedTemplate
         self.autosaveEnabled = autosaveEnabled
@@ -899,7 +710,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         guard canModifyProcessingConfiguration else {
             return
         }
-        let normalized = Self.normalizedProcessingParameters(updatedParameters)
+        let normalized = ProcessingLimits.normalizedProcessingParameters(updatedParameters)
         if parameters != normalized { parameters = normalized }
     }
 
@@ -2352,7 +2163,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         guard canModifyProcessingConfiguration else {
             return
         }
-        exportOptions.jpegQuality = Self.normalizedFinite(
+        exportOptions.jpegQuality = ProcessingLimits.normalizedFinite(
             quality,
             in: 0...1,
             fallback: exportOptions.jpegQuality
@@ -3027,7 +2838,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         guard canModifyProcessingConfiguration else {
             return
         }
-        parameters.rawProcessingOptions.manualWhiteBalanceTemperature = Self.normalizedFinite(
+        parameters.rawProcessingOptions.manualWhiteBalanceTemperature = ProcessingLimits.normalizedFinite(
             temperature,
             in: 2000...50000,
             fallback: parameters.rawProcessingOptions.manualWhiteBalanceTemperature
@@ -3039,7 +2850,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         guard canModifyProcessingConfiguration else {
             return
         }
-        parameters.rawProcessingOptions.manualWhiteBalanceTint = Self.normalizedFinite(
+        parameters.rawProcessingOptions.manualWhiteBalanceTint = ProcessingLimits.normalizedFinite(
             tint,
             in: -150...150,
             fallback: parameters.rawProcessingOptions.manualWhiteBalanceTint
@@ -3051,7 +2862,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         guard canModifyProcessingConfiguration else {
             return
         }
-        parameters.rawProcessingOptions.exposureBias = Self.normalizedFinite(
+        parameters.rawProcessingOptions.exposureBias = ProcessingLimits.normalizedFinite(
             bias,
             in: -2...2,
             fallback: parameters.rawProcessingOptions.exposureBias
@@ -3071,7 +2882,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         guard canModifyProcessingConfiguration else {
             return
         }
-        parameters.rawProcessingOptions.manualBlackLevel = Self.normalizedFinite(
+        parameters.rawProcessingOptions.manualBlackLevel = ProcessingLimits.normalizedFinite(
             level,
             in: 0...1,
             fallback: parameters.rawProcessingOptions.manualBlackLevel
@@ -3911,7 +3722,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         await runProcessingJob(title: "Inspect \(selectedAsset.displayName)", kind: .inspect) {
             let result = try await self.processingService.inspect(selectedAsset)
             try Task.checkCancellation()
-            let metadata = try self.parseInspectMetadata(result)
+            let metadata = try WorkspaceReportDecoder.parseInspectMetadata(result)
             self.project.updateMetadata(for: selectedAsset.id, metadata: metadata)
             self.triggerAutosave()
             return result
@@ -3966,7 +3777,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                       project.id == projectID,
                       let currentAsset = project.assets.first(where: { $0.id == assetID }),
                       Self.workspaceFileIdentityPath(for: currentAsset.originalURL) == assetIdentity,
-                      let metadata = try? parseInspectMetadata(result)
+                      let metadata = try? WorkspaceReportDecoder.parseInspectMetadata(result)
                 else {
                     return
                 }
@@ -4085,7 +3896,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                             width: width,
                             rawOptions: baseOptions
                         )
-                        decodeStatus = try self.parseRawDecodeStatus(baseResult)
+                        decodeStatus = try WorkspaceReportDecoder.parseRawDecodeStatus(baseResult)
                         self.recordValidatedCacheOutput(baseOutput, rawDecodeStatus: decodeStatus)
                     }
                     try Task.checkCancellation()
@@ -4813,8 +4624,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             return
         }
 
-        let threshold = Self.normalizedFinite(sigmaThreshold, in: 0.1...20, fallback: 3)
-        let peak = Self.normalizedFinite(minPeak, in: 0...1, fallback: 0.05)
+        let threshold = ProcessingLimits.normalizedFinite(sigmaThreshold, in: 0.1...20, fallback: 3)
+        let peak = ProcessingLimits.normalizedFinite(minPeak, in: 0...1, fallback: 0.05)
         let limit = min(max(maxStars, 1), 100_000)
         let operationParameters = [
             "sigmaThreshold": String(threshold),
@@ -4829,7 +4640,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 maxStars: limit
             )
             try Task.checkCancellation()
-            self.detectedStarCount = try self.parseStarCount(result, expectedCommand: "stars detect")
+            self.detectedStarCount = try WorkspaceReportDecoder.parseStarCount(result, expectedCommand: "stars detect")
             self.recordOperation(.starDetect, parameters: operationParameters, outputURL: nil)
             return result
         }
@@ -4849,8 +4660,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
 
         let maskRadius = min(max(radius, 1), 32)
         let largeStarRadius = min(max(largeRadius, maskRadius), 64)
-        let threshold = Self.normalizedFinite(sigmaThreshold, in: 0.1...20, fallback: 3)
-        let peak = Self.normalizedFinite(minPeak, in: 0...1, fallback: 0.05)
+        let threshold = ProcessingLimits.normalizedFinite(sigmaThreshold, in: 0.1...20, fallback: 3)
+        let peak = ProcessingLimits.normalizedFinite(minPeak, in: 0...1, fallback: 0.05)
         let operationParameters = [
             "radius": String(maskRadius),
             "largeRadius": String(largeStarRadius),
@@ -4871,7 +4682,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             }
             if cachedArtifacts.count == 1,
                let artifact = cachedArtifacts.first,
-               let storedMetrics = self.validatedStoredStarMaskMetrics(artifact.metrics),
+               let storedMetrics = WorkspaceReportDecoder.validatedStoredStarMaskMetrics(artifact.metrics),
                let cached = self.cachedResultIfAvailable(output: output, command: "stars mask") {
                 result = cached
                 metrics = storedMetrics
@@ -4887,7 +4698,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                     maxStars: 50_000
                 )
                 try Task.checkCancellation()
-                metrics = try self.parseStarMaskMetrics(result)
+                metrics = try WorkspaceReportDecoder.parseStarMaskMetrics(result)
             }
 
             try Task.checkCancellation()
@@ -4934,7 +4745,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         await runProcessingJob(title: "Detect Trails", kind: .artifactDetect, outputURL: nil) {
             let result = try await self.processingService.detectArtifacts(input: input)
             try Task.checkCancellation()
-            var report = try self.parseArtifactTrailReport(result)
+            var report = try WorkspaceReportDecoder.parseArtifactTrailReport(result)
             report.sourceURL = input.standardizedFileURL
             if report.imageWidth == nil || report.imageHeight == nil,
                let size = self.imagePixelSize(at: input) {
@@ -4986,7 +4797,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                                            selected.isEmpty == false,
                                            let report = artifactTrailReport,
                                            report.sourceURL.map({ Self.urlsReferenceSameFile($0, input) }) == true {
-            encodedArtifactTrailSelection(selected, report: report)
+            WorkspaceReportDecoder.encodedArtifactTrailSelection(selected, report: report)
         } else {
             nil
         }
@@ -4995,7 +4806,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         }
         let detectedTrailsV1: String? = if let report = artifactTrailReport,
                                            report.sourceURL.map({ Self.urlsReferenceSameFile($0, input) }) == true {
-            encodedArtifactTrailRemovalHints(report)
+            WorkspaceReportDecoder.encodedArtifactTrailRemovalHints(report)
         } else {
             nil
         }
@@ -5090,7 +4901,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 outputDirectory: outputDirectory,
                 expectedOutputFormat: outputFormat
             )
-            let artifact = self.cleanedTimelapseSequenceArtifact(
+            let artifact = WorkspaceReportDecoder.cleanedTimelapseSequenceArtifact(
+                name: self.localized(.cleanTimelapseTrails),
                 from: report.object,
                 items: report.items,
                 sourceFrames: frames,
@@ -5194,7 +5006,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
 
         let normalizedModel = ["global", "grid"].contains(model) ? model : "grid"
         let normalizedMode = ["subtract", "divide"].contains(mode) ? mode : "subtract"
-        let clampedStrength = Self.normalizedFinite(strength, in: 0...1, fallback: 0.35)
+        let clampedStrength = ProcessingLimits.normalizedFinite(strength, in: 0...1, fallback: 0.35)
         let operationParameters = [
             "model": normalizedModel,
             "mode": normalizedMode,
@@ -5233,7 +5045,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         await runProcessingJob(title: "Detect Clouds", kind: .cloudDetect, outputURL: nil) {
             let result = try await self.processingService.detectClouds(input: input)
             try Task.checkCancellation()
-            var report = try self.parseCloudRegionReport(result)
+            var report = try WorkspaceReportDecoder.parseCloudRegionReport(result)
             report.sourceURL = input.standardizedFileURL
             if report.imageWidth == nil || report.imageHeight == nil,
                let size = self.imagePixelSize(at: input) {
@@ -5267,7 +5079,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             }
             let result = try await self.processingService.runCLI(arguments: arguments)
             try Task.checkCancellation()
-            var report = try self.parseCloudRegionReport(result)
+            var report = try WorkspaceReportDecoder.parseCloudRegionReport(result)
             report.sourceURL = input.standardizedFileURL
             if report.imageWidth == nil || report.imageHeight == nil,
                let size = self.imagePixelSize(at: input) {
@@ -5301,7 +5113,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             return
         }
 
-        let clampedStrength = Self.normalizedFinite(
+        let clampedStrength = ProcessingLimits.normalizedFinite(
             strength,
             in: 0...1,
             fallback: parameters.cloudRemovalStrength
@@ -5328,7 +5140,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                                            selected.isEmpty == false,
                                            let report = cloudRegionReport,
                                            report.sourceURL.map({ Self.urlsReferenceSameFile($0, input) }) == true {
-            encodedCloudRegionSelection(selected, report: report)
+            WorkspaceReportDecoder.encodedCloudRegionSelection(selected, report: report)
         } else {
             nil
         }
@@ -5381,8 +5193,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             return
         }
 
-        let normalizedBackground = Self.normalizedFinite(targetBackground, in: 0.02...0.6, fallback: 0.25)
-        let normalizedScale = Self.normalizedFinite(targetScale, in: 0.5...2, fallback: 1)
+        let normalizedBackground = ProcessingLimits.normalizedFinite(targetBackground, in: 0.02...0.6, fallback: 0.25)
+        let normalizedScale = ProcessingLimits.normalizedFinite(targetScale, in: 0.5...2, fallback: 1)
         let operationParameters = [
             "targetBackground": String(normalizedBackground),
             "targetScale": String(normalizedScale),
@@ -5502,9 +5314,9 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     public func greenCastPreview(settings: GreenCastSettings) async {
         guard let input = validatedCurrentInputURL() else { return }
         var normalized = settings
-        normalized.amount = Self.normalizedFinite(settings.amount, in: 0...1, fallback: 0.65)
-        normalized.backgroundLimit = Self.normalizedFinite(settings.backgroundLimit, in: 0...1, fallback: 0.32)
-        normalized.greenThreshold = Self.normalizedFinite(settings.greenThreshold, in: 0...1, fallback: 0)
+        normalized.amount = ProcessingLimits.normalizedFinite(settings.amount, in: 0...1, fallback: 0.65)
+        normalized.backgroundLimit = ProcessingLimits.normalizedFinite(settings.backgroundLimit, in: 0...1, fallback: 0.32)
+        normalized.greenThreshold = ProcessingLimits.normalizedFinite(settings.greenThreshold, in: 0...1, fallback: 0)
         let appliedSettings = normalized
         let operationParameters = appliedSettings.operationParameters
         let output = makeCachedPreviewOutput(prefix: "green-cast-v1", input: input,
@@ -5529,7 +5341,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             return
         }
 
-        let normalizedStrength = Self.normalizedFinite(strength, in: 0...1, fallback: 1)
+        let normalizedStrength = ProcessingLimits.normalizedFinite(strength, in: 0...1, fallback: 1)
         let operationParameters = ["strength": String(normalizedStrength)]
         let output = makeCachedPreviewOutput(prefix: "neutralize", input: input, parameters: operationParameters)
         await runProcessingJob(title: "Color Neutralize", kind: .colorNeutralize, outputURL: output) {
@@ -5555,7 +5367,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             return
         }
 
-        let normalizedAmount = Self.normalizedFinite(amount, in: -0.5...1.5, fallback: 0.2)
+        let normalizedAmount = ProcessingLimits.normalizedFinite(amount, in: -0.5...1.5, fallback: 0.2)
         let operationParameters = ["amount": String(normalizedAmount)]
         let output = makeCachedPreviewOutput(prefix: "saturate", input: input, parameters: operationParameters)
         await runProcessingJob(title: "Color Saturate", kind: .colorSaturate, outputURL: output) {
@@ -5583,7 +5395,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
 
         let normalizedIterations = min(max(iterations, 1), 32)
         let normalizedRadius = min(max(radius, 1), 8)
-        let normalizedSigma = Self.normalizedFinite(sigma, in: 0.5...3.5, fallback: 1.2)
+        let normalizedSigma = ProcessingLimits.normalizedFinite(sigma, in: 0.5...3.5, fallback: 1.2)
         let operationParameters = [
             "iterations": String(normalizedIterations),
             "radius": String(normalizedRadius),
@@ -5615,7 +5427,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             return
         }
         let normalizedScale = min(max(scale, 1), 4)
-        let normalizedPixfrac = Self.normalizedFinite(pixfrac, in: 0.1...1, fallback: 1)
+        let normalizedPixfrac = ProcessingLimits.normalizedFinite(pixfrac, in: 0.1...1, fallback: 1)
         let plannedLights = lightAssets
         let plannedCacheInput = URL(fileURLWithPath: plannedLights.map(\.originalURL.path).joined(separator: "|"))
         let plannedOutput = makeCachedPreviewOutput(
@@ -5852,7 +5664,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             let output = self.makePreviewOutput(prefix: "layer-stack", extension: "png")
             let masks = self.previewMasks(visibleLayers)
             try await Task.detached(priority: .userInitiated) {
-                try Self.renderLayerStack(layers: visibleLayers, output: output, format: .RGBA8, maskInputURLs: masks)
+                try LayerRenderer.renderLayerStack(layers: visibleLayers, output: output, format: .RGBA8, maskInputURLs: masks)
             }.value
             try Task.checkCancellation()
             try await self.commitPreviewAfterHistogramRefresh(output, canvasMode: .layerComposite)
@@ -5921,9 +5733,9 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 try await Task.sleep(for: .milliseconds(32))
                 try await layerPreviewWorker.render {
                     if visibleLayers.isEmpty {
-                        try Self.renderEmptyLayerStack(sourceURL: firstURL, output: output, format: .RGBA8)
+                        try LayerRenderer.renderEmptyLayerStack(sourceURL: firstURL, output: output, format: .RGBA8)
                     } else {
-                        try Self.renderLayerStack(layers: visibleLayers, output: output, format: .RGBA8, maskInputURLs: masks)
+                        try LayerRenderer.renderLayerStack(layers: visibleLayers, output: output, format: .RGBA8, maskInputURLs: masks)
                     }
                 }
                 try Task.checkCancellation()
@@ -6024,7 +5836,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         await runJob(title: "Histogram", kind: .histogram) {
             let result = try await self.processingService.histogram(input: input, bins: 64)
             try Task.checkCancellation()
-            let snapshot = try self.parseHistogram(result, expectedBins: 64)
+            let snapshot = try WorkspaceReportDecoder.parseHistogram(result, expectedBins: 64)
             self.histogram = snapshot
             self.curveReferenceHistogram = snapshot
             return self.message(for: result)
@@ -6172,7 +5984,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 alignment: mode
             )
             try Task.checkCancellation()
-            let report = try self.parseRegistrationReport(
+            let report = try WorkspaceReportDecoder.parseRegistrationReport(
                 result,
                 reference: reference,
                 moving: moving,
@@ -6270,7 +6082,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 expectedMode: mode,
                 expectedOutputFormat: "fits"
             )
-            var artifact = self.registeredSequenceArtifact(
+            var artifact = WorkspaceReportDecoder.registeredSequenceArtifact(
                 from: report.object,
                 items: report.items,
                 reference: reference,
@@ -6544,7 +6356,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                         try Task.checkCancellation()
                         log.append("Aligned \(input.lastPathComponent):")
                         log.append(self.message(for: registerResult))
-                        let metrics = try self.parseRegistrationMetrics(
+                        let metrics = try WorkspaceReportDecoder.parseRegistrationMetrics(
                             registerResult,
                             mode: requestedAlignment,
                             output: passOutput
@@ -7088,7 +6900,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 previewWidth: nil
             )
             try Task.checkCancellation()
-            let qualityReport = try self.parseMosaicQualityReport(
+            let qualityReport = try WorkspaceReportDecoder.parseMosaicQualityReport(
                 mosaicResult,
                 expectedPanelCount: panels.count
             )
@@ -7191,7 +7003,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 _ = try await self.renderMosaicPreview(input: scientificPreview, output: previewOutput,
                     width: self.parameters.mosaicPreviewWidth)
             }
-            let qualityReport = try self.parseMosaicQualityReport(
+            let qualityReport = try WorkspaceReportDecoder.parseMosaicQualityReport(
                 mosaicResult,
                 expectedPanelCount: panels.count
             )
@@ -7617,9 +7429,9 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 defer { if !committed { try? FileManager.default.removeItem(at: output) } }
                 try await Task.detached(priority: .userInitiated) {
                     if visible.isEmpty {
-                        try Self.renderEmptyLayerStack(sourceURL: source, output: output, format: .RGBA8)
+                        try LayerRenderer.renderEmptyLayerStack(sourceURL: source, output: output, format: .RGBA8)
                     } else {
-                        try Self.renderLayerStack(layers: visible, output: output, format: .RGBA8, maskInputURLs: masks)
+                        try LayerRenderer.renderLayerStack(layers: visible, output: output, format: .RGBA8, maskInputURLs: masks)
                     }
                 }.value
                 try Task.checkCancellation()
@@ -7654,7 +7466,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     public func layerMaskDensity(_ layerID: ProcessingLayer.ID) -> Double {
         let value = project.layers.first(where: { $0.id == layerID })?.parameters["maskDensity"]
             .flatMap(Double.init) ?? 1
-        return Self.normalizedFinite(value, in: 0...1, fallback: 1)
+        return ProcessingLimits.normalizedFinite(value, in: 0...1, fallback: 1)
     }
 
     public func layerMaskPixelSize(_ layerID: ProcessingLayer.ID) -> CGSize? {
@@ -7672,7 +7484,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         else {
             return 0
         }
-        let fraction = Self.normalizedFinite(
+        let fraction = ProcessingLimits.normalizedFinite(
             layer.parameters["maskFeatherFraction"].flatMap(Double.init) ?? 0,
             in: 0...0.1,
             fallback: 0
@@ -7728,7 +7540,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         if setLayerMaskParameter(
             layerID,
             key: "maskDensity",
-            value: String(Self.normalizedFinite(
+            value: String(ProcessingLimits.normalizedFinite(
                 density,
                 in: 0...1,
                 fallback: layerMaskDensity(layerID)
@@ -7783,13 +7595,13 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         do {
             try FileManager.default.createDirectory(at: previewDirectory, withIntermediateDirectories: true)
             let output = makePreviewOutput(prefix: "mask-brush", extension: "png")
-            try renderMaskBrushStrokes(visibleStrokes, input: sourceURL, output: output)
+            try LayerRenderer.renderMaskBrushStrokes(visibleStrokes, input: sourceURL, output: output)
 
-            let allStrokes = try decodeMaskBrushStrokes(sourceArtifact.parameters) + visibleStrokes
+            let allStrokes = try LayerRenderer.decodeMaskBrushStrokes(sourceArtifact.parameters) + visibleStrokes
             var parameters = sourceArtifact.parameters
             parameters["source"] = "manualBrush"
             parameters["sourceMaskID"] = sourceArtifact.id.uuidString
-            parameters["brushStrokes"] = try encodeMaskBrushStrokes(allStrokes)
+            parameters["brushStrokes"] = try LayerRenderer.encodeMaskBrushStrokes(allStrokes)
             let artifact = ProcessingArtifact(
                 kind: .mask,
                 name: "\(sourceArtifact.name) · Brush",
@@ -7993,7 +7805,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             return
         }
 
-        let clampedOpacity = Self.normalizedFinite(
+        let clampedOpacity = ProcessingLimits.normalizedFinite(
             opacity,
             in: 0...1,
             fallback: project.layers[index].opacity
@@ -9063,7 +8875,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         do {
             let result = try await processingService.histogram(input: input, bins: bins)
             try Task.checkCancellation()
-            return try parseHistogram(result, expectedBins: bins)
+            return try WorkspaceReportDecoder.parseHistogram(result, expectedBins: bins)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -10180,7 +9992,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 maxStars: intParameter("maxStars", in: operation, defaultValue: 50_000)
             )
             try Task.checkCancellation()
-            detectedStarCount = try parseStarCount(result, expectedCommand: "stars detect")
+            detectedStarCount = try WorkspaceReportDecoder.parseStarCount(result, expectedCommand: "stars detect")
             return input
         case .starMask:
             if mode == .fullResolutionExport {
@@ -10198,7 +10010,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 maxStars: intParameter("maxStars", in: operation, defaultValue: 50_000)
             )
             try Task.checkCancellation()
-            detectedStarCount = try parseStarCount(result, expectedCommand: "stars mask")
+            detectedStarCount = try WorkspaceReportDecoder.parseStarCount(result, expectedCommand: "stars mask")
             return input
         case .starReduce:
             let output = makeReplayOutput(prefix: "replay-stars", mode: mode)
@@ -10300,14 +10112,14 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             if let encodedSelection = operation.parameters["selectedTrailsV1"] {
                 let detection = try await processingService.detectArtifacts(input: input)
                 try Task.checkCancellation()
-                var report = try parseArtifactTrailReport(detection)
+                var report = try WorkspaceReportDecoder.parseArtifactTrailReport(detection)
                 report.sourceURL = input.standardizedFileURL
                 if report.imageWidth == nil || report.imageHeight == nil,
                    let size = imagePixelSize(at: input) {
                     report.imageWidth = Int(size.width)
                     report.imageHeight = Int(size.height)
                 }
-                selectedIndices = try matchedArtifactTrailIndices(
+                selectedIndices = try WorkspaceReportDecoder.matchedArtifactTrailIndices(
                     encodedSelection,
                     in: report,
                     operationKind: operation.kind
@@ -10331,14 +10143,14 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             if let encodedSelection = operation.parameters["selectedCloudRegionsV1"] {
                 let detection = try await processingService.detectClouds(input: input)
                 try Task.checkCancellation()
-                var report = try parseCloudRegionReport(detection)
+                var report = try WorkspaceReportDecoder.parseCloudRegionReport(detection)
                 report.sourceURL = input.standardizedFileURL
                 if report.imageWidth == nil || report.imageHeight == nil,
                    let size = imagePixelSize(at: input) {
                     report.imageWidth = Int(size.width)
                     report.imageHeight = Int(size.height)
                 }
-                selectedIndices = try matchedCloudRegionIndices(
+                selectedIndices = try WorkspaceReportDecoder.matchedCloudRegionIndices(
                     encodedSelection,
                     in: report,
                     operationKind: operation.kind
@@ -10829,18 +10641,18 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         do {
             let expectedItemCount = expectedInputs.count
             guard expectedItemCount > 0,
-                  let object = try parseJSONObject(from: result.standardOutput),
+                  let object = try WorkspaceReportDecoder.parseJSONObject(from: result.standardOutput),
                   object["type"] as? String == "complete",
                   object["command"] as? String == expectedCommand,
-                  jsonInteger(object["frames"]) == expectedItemCount,
-                  jsonInteger(object["failedFrames"]) == 0,
+                  WorkspaceReportDecoder.jsonInteger(object["frames"]) == expectedItemCount,
+                  WorkspaceReportDecoder.jsonInteger(object["failedFrames"]) == 0,
                   let reportedOutputDirectory = object["outputDirectory"] as? String,
                   reportedOutputDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
                   URL(fileURLWithPath: reportedOutputDirectory).standardizedFileURL == outputDirectory.standardizedFileURL,
                   let items = object["items"] as? [[String: Any]],
                   items.count == expectedItemCount,
                   items.enumerated().allSatisfy({ index, item in
-                      guard jsonBoolean(item["ok"]) == true,
+                      guard WorkspaceReportDecoder.jsonBoolean(item["ok"]) == true,
                             let input = item["input"] as? String,
                             input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
                             URL(fileURLWithPath: input).standardizedFileURL == expectedInputs[index].standardizedFileURL,
@@ -10866,9 +10678,9 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             }
             if let expectedMode {
                 guard object["mode"] as? String == expectedMode.rawValue,
-                      jsonInteger(object["alignedFrames"]) == expectedItemCount,
+                      WorkspaceReportDecoder.jsonInteger(object["alignedFrames"]) == expectedItemCount,
                       items.enumerated().allSatisfy({ index, item in
-                          jsonBoolean(item["reference"]) == (index == 0)
+                          WorkspaceReportDecoder.jsonBoolean(item["reference"]) == (index == 0)
                       })
                 else {
                     throw ProcessingServiceError.invalidReport(command: expectedCommand)
@@ -10886,7 +10698,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                     throw ProcessingServiceError.invalidReport(command: expectedCommand)
                 }
                 if expectedCommand == "artifacts clean-sequence",
-                   jsonInteger(object["cleanedFrames"]) != expectedItemCount {
+                   WorkspaceReportDecoder.jsonInteger(object["cleanedFrames"]) != expectedItemCount {
                     throw ProcessingServiceError.invalidReport(command: expectedCommand)
                 }
             }
@@ -11313,113 +11125,6 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         return makePreviewOutput(prefix: prefix, extension: outputExtension)
     }
 
-    nonisolated private static func normalizedFinite(
-        _ value: Double,
-        in range: ClosedRange<Double>,
-        fallback: Double
-    ) -> Double {
-        guard value.isFinite else {
-            return min(max(fallback, range.lowerBound), range.upperBound)
-        }
-        return min(max(value, range.lowerBound), range.upperBound)
-    }
-
-    private static func normalizedProcessingParameters(
-        _ value: ProcessingParameters
-    ) -> ProcessingParameters {
-        let defaults = ProcessingParameters()
-        var normalized = value
-
-        if normalized.mosaicAlignment == .wcs { normalized.mosaicProjection = .planar }
-        normalized.previewWidth = min(max(value.previewWidth, 320), 4096)
-        normalized.stretchTargetBackground = normalizedFinite(
-            value.stretchTargetBackground,
-            in: 0.05...0.65,
-            fallback: defaults.stretchTargetBackground
-        )
-        normalized.starReductionAmount = normalizedFinite(
-            value.starReductionAmount,
-            in: 0...1,
-            fallback: defaults.starReductionAmount
-        )
-        normalized.comaReductionAmount = normalizedFinite(
-            value.comaReductionAmount,
-            in: 0...1,
-            fallback: defaults.comaReductionAmount
-        )
-        normalized.comaReductionRadius = min(max(value.comaReductionRadius, 2), 16)
-        normalized.comaReductionEccentricity = normalizedFinite(
-            value.comaReductionEccentricity,
-            in: 0.1...0.9,
-            fallback: defaults.comaReductionEccentricity
-        )
-        normalized.localContrastAmount = normalizedFinite(
-            value.localContrastAmount,
-            in: 0...1,
-            fallback: defaults.localContrastAmount
-        )
-        normalized.localContrastRadius = min(max(value.localContrastRadius, 1), 64)
-        normalized.denoiseAmount = normalizedFinite(
-            value.denoiseAmount,
-            in: 0...1,
-            fallback: defaults.denoiseAmount
-        )
-        normalized.denoiseChromaAmount = normalizedFinite(
-            value.denoiseChromaAmount,
-            in: 0...1,
-            fallback: defaults.denoiseChromaAmount
-        )
-        normalized.denoiseRadius = min(max(value.denoiseRadius, 1), 8)
-        normalized.sharpenAmount = normalizedFinite(
-            value.sharpenAmount,
-            in: 0...1,
-            fallback: defaults.sharpenAmount
-        )
-        normalized.sharpenRadius = min(max(value.sharpenRadius, 1), 8)
-        normalized.cloudRemovalStrength = normalizedFinite(
-            value.cloudRemovalStrength,
-            in: 0...1,
-            fallback: defaults.cloudRemovalStrength
-        )
-        normalized.mosaicOverlapPixels = min(max(value.mosaicOverlapPixels, 0), 4096)
-        normalized.mosaicColumns = min(max(value.mosaicColumns, 1), 12)
-        normalized.mosaicPreviewWidth = min(max(value.mosaicPreviewWidth, 320), 4096)
-        normalized.rawProcessingOptions.exposureBias = normalizedFinite(
-            value.rawProcessingOptions.exposureBias,
-            in: -2...2,
-            fallback: defaults.rawProcessingOptions.exposureBias
-        )
-        normalized.rawProcessingOptions.manualWhiteBalanceTemperature = normalizedFinite(
-            value.rawProcessingOptions.manualWhiteBalanceTemperature,
-            in: 2000...50000,
-            fallback: defaults.rawProcessingOptions.manualWhiteBalanceTemperature
-        )
-        normalized.rawProcessingOptions.manualWhiteBalanceTint = normalizedFinite(
-            value.rawProcessingOptions.manualWhiteBalanceTint,
-            in: -150...150,
-            fallback: defaults.rawProcessingOptions.manualWhiteBalanceTint
-        )
-        normalized.rawProcessingOptions.manualBlackLevel = normalizedFinite(
-            value.rawProcessingOptions.manualBlackLevel,
-            in: 0...1,
-            fallback: defaults.rawProcessingOptions.manualBlackLevel
-        )
-        if normalized.rawProcessingOptions.demosaicQuality == .balanced {
-            normalized.rawProcessingOptions.demosaicQuality = .high
-        }
-
-        var seenCurvePointIDs = Set<CurveEditorPoint.ID>()
-        let finiteCurvePoints = value.curvePoints.compactMap { point -> CurveEditorPoint? in
-            guard point.input.isFinite, point.output.isFinite else {
-                return nil
-            }
-            let id = seenCurvePointIDs.insert(point.id).inserted ? point.id : UUID()
-            return CurveEditorPoint(id: id, input: point.input, output: point.output)
-        }
-        normalized.replaceCurvePoints(finiteCurvePoints)
-        return normalized
-    }
-
     private func doubleParameter(_ name: String, in operation: EditOperation, defaultValue: Double) -> Double {
         let text = operation.parameters[name]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard let value = Double(text), value.isFinite else {
@@ -11560,22 +11265,22 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             demosaicQuality: RawDemosaicQuality(rawValue: values["rawDemosaic"] ?? "") ?? parameters.rawProcessingOptions.demosaicQuality,
             linearOutput: boolParameter("rawLinear", parameters: values, defaultValue: parameters.rawProcessingOptions.linearOutput)
         )
-        options.manualWhiteBalanceTemperature = Self.normalizedFinite(
+        options.manualWhiteBalanceTemperature = ProcessingLimits.normalizedFinite(
             options.manualWhiteBalanceTemperature,
             in: 2000...50000,
             fallback: parameters.rawProcessingOptions.manualWhiteBalanceTemperature
         )
-        options.manualWhiteBalanceTint = Self.normalizedFinite(
+        options.manualWhiteBalanceTint = ProcessingLimits.normalizedFinite(
             options.manualWhiteBalanceTint,
             in: -150...150,
             fallback: parameters.rawProcessingOptions.manualWhiteBalanceTint
         )
-        options.exposureBias = Self.normalizedFinite(
+        options.exposureBias = ProcessingLimits.normalizedFinite(
             options.exposureBias,
             in: -2...2,
             fallback: parameters.rawProcessingOptions.exposureBias
         )
-        options.manualBlackLevel = Self.normalizedFinite(
+        options.manualBlackLevel = ProcessingLimits.normalizedFinite(
             options.manualBlackLevel,
             in: 0...1,
             fallback: parameters.rawProcessingOptions.manualBlackLevel
@@ -12012,7 +11717,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         // FITS is not an ImageIO format. Inspect its header with the same engine
         // used for processing; do not reject an ordinary scientific source layer.
         let result = try await processingService.inspect(PhotonStackAsset(originalURL: url, kind: AssetKind.detect(from: url)))
-        let metadata = try parseInspectMetadata(result)
+        let metadata = try WorkspaceReportDecoder.parseInspectMetadata(result)
         guard let width = metadata.width, let height = metadata.height else {
             throw PhotonStackAppCore.WorkflowError("无法读取图层尺寸 / Cannot inspect layer dimensions")
         }
@@ -12182,7 +11887,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         return masks
     }
     private func renderLayerStackPreview(layers: [ProcessingLayer], output: URL) throws {
-        try Self.renderLayerStack(layers: layers, output: output, format: .RGBA8, maskInputURLs: previewMasks(layers))
+        try LayerRenderer.renderLayerStack(layers: layers, output: output, format: .RGBA8, maskInputURLs: previewMasks(layers))
     }
 
     private func exportInputURL() async throws -> URL? {
@@ -12201,7 +11906,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 )
                 let output = makePreviewOutput(prefix: "export-layer-stack-empty", extension: "png")
                 try await Task.detached(priority: .userInitiated) {
-                    try Self.renderEmptyLayerStack(sourceURL: compositingURL, output: output, format: .RGBA16)
+                    try LayerRenderer.renderEmptyLayerStack(sourceURL: compositingURL, output: output, format: .RGBA16)
                 }.value
                 return output
             }
@@ -12249,7 +11954,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
 
         let output = makePreviewOutput(prefix: "export-layer-stack", extension: "png")
         try await Task.detached(priority: .userInitiated) { [layerInputURLs, maskInputURLs] in
-            try Self.renderLayerStack(layers: visibleLayers, output: output, format: .RGBA16,
+            try LayerRenderer.renderLayerStack(layers: visibleLayers, output: output, format: .RGBA16,
                                       layerInputURLs: layerInputURLs, maskInputURLs: maskInputURLs)
         }.value
         try Task.checkCancellation()
@@ -12539,7 +12244,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             lowerBound: fullResolutionRadius,
             upperBound: 64
         )
-        let brushStrokes = try decodeMaskBrushStrokes(maskParameters)
+        let brushStrokes = try LayerRenderer.decodeMaskBrushStrokes(maskParameters)
         var generatorParameters = maskParameters
         generatorParameters.removeValue(forKey: "brushStrokes")
         generatorParameters.removeValue(forKey: "sourceMaskID")
@@ -12575,7 +12280,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 "artifactID": artifactID.uuidString,
                 "layerID": layer.id.uuidString,
                 "mode": "fullResolutionExportBrush",
-                "brushStrokes": try encodeMaskBrushStrokes(brushStrokes),
+                "brushStrokes": try LayerRenderer.encodeMaskBrushStrokes(brushStrokes),
             ]
             brushParameters["sourceMaskID"] = artifact.parameters["sourceMaskID"] ?? ""
             output = makeCachedPreviewOutput(
@@ -12585,7 +12290,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 extension: "png"
             )
             if cachedResultIfAvailable(output: output, command: "full-resolution mask brush") == nil {
-                try renderMaskBrushStrokes(brushStrokes, input: baseOutput, output: output)
+                try LayerRenderer.renderMaskBrushStrokes(brushStrokes, input: baseOutput, output: output)
                 try Task.checkCancellation()
                 recordValidatedCacheOutput(output)
             }
@@ -12806,310 +12511,6 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         curveTelemetryLogger.info(
             "\(event, privacy: .public) durationMs=\(durationMilliseconds, format: .fixed(precision: 1)) source=\(source, privacy: .public) width=\(widthText, privacy: .public) points=\(points) note=\(noteText, privacy: .public)"
         )
-    }
-
-    nonisolated private static let layerContext = CIContext(options: [.workingColorSpace: NSNull()])
-
-    nonisolated private static func renderLayerStack(
-        layers: [ProcessingLayer],
-        output: URL,
-        format: CIFormat,
-        layerInputURLs: [ProcessingLayer.ID: URL] = [:],
-        maskInputURLs: [ProcessingLayer.ID: URL] = [:]
-    ) throws {
-        let compositableLayers = layers.filter { $0.kind != .mask }
-        guard let firstLayer = compositableLayers.first,
-              let firstURL = layerInputURLs[firstLayer.id] ?? firstLayer.inputURL
-        else {
-            throw LayerStackPreviewError.noVisibleLayers
-        }
-        guard var composite = CIImage(contentsOf: firstURL, options: [.applyOrientationProperty: true]) else {
-            throw LayerStackPreviewError.cannotReadLayer(firstLayer.name)
-        }
-        let extent = composite.extent
-        composite = try preparedLayerImage(
-            composite,
-            layer: firstLayer,
-            extent: extent,
-            maskInputURLs: maskInputURLs
-        )
-
-        for layer in compositableLayers.dropFirst() {
-            guard let inputURL = layerInputURLs[layer.id] ?? layer.inputURL else {
-                throw LayerStackPreviewError.cannotReadLayer(layer.name)
-            }
-            guard var foreground = CIImage(contentsOf: inputURL, options: [.applyOrientationProperty: true]) else {
-                throw LayerStackPreviewError.cannotReadLayer(layer.name)
-            }
-
-            foreground = try preparedLayerImage(
-                foreground,
-                layer: layer,
-                extent: extent,
-                maskInputURLs: maskInputURLs
-            )
-
-            composite = blend(foreground: foreground, over: composite, mode: layer.blendMode)
-                .cropped(to: extent)
-        }
-
-        let context = layerContext
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
-            throw LayerStackPreviewError.cannotRender
-        }
-        try AtomicLocalImageWriter.write(
-            to: output,
-            validate: { Self.hasCompleteRenderedImageHeader($0) }
-        ) { temporaryOutput in
-            try context.writePNGRepresentation(
-                of: composite,
-                to: temporaryOutput,
-                format: format,
-                colorSpace: colorSpace
-            )
-        }
-    }
-
-    nonisolated private static func renderEmptyLayerStack(sourceURL: URL, output: URL, format: CIFormat) throws {
-        guard let source = CIImage(contentsOf: sourceURL, options: [.applyOrientationProperty: true]) else {
-            throw LayerStackPreviewError.cannotReadLayer(sourceURL.lastPathComponent)
-        }
-        let transparent = CIImage(color: .clear).cropped(to: source.extent)
-        let context = layerContext
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
-            throw LayerStackPreviewError.cannotRender
-        }
-        try AtomicLocalImageWriter.write(
-            to: output,
-            validate: { Self.hasCompleteRenderedImageHeader($0) }
-        ) { temporaryOutput in
-            try context.writePNGRepresentation(
-                of: transparent,
-                to: temporaryOutput,
-                format: format,
-                colorSpace: colorSpace
-            )
-        }
-    }
-
-    nonisolated private static func preparedLayerImage(
-        _ inputImage: CIImage,
-        layer: ProcessingLayer,
-        extent: CGRect,
-        maskInputURLs: [ProcessingLayer.ID: URL]
-    ) throws -> CIImage {
-        let layerExtent = inputImage.extent
-        var prepared = inputImage.cropped(to: extent)
-        if layer.maskArtifactID != nil {
-            guard let maskURL = maskInputURLs[layer.id],
-                  let maskImage = CIImage(contentsOf: maskURL, options: [.applyOrientationProperty: true])
-            else {
-                throw LayerStackPreviewError.cannotReadMask(layer.name)
-            }
-            let opaqueBlack = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 1))
-                .cropped(to: extent)
-            var fittedMask = image(maskImage, fittedTo: layerExtent)
-                .composited(over: opaqueBlack)
-                .cropped(to: extent)
-            if layer.parameters["maskInverted"] == "true" {
-                fittedMask = fittedMask.applyingFilter("CIColorInvert")
-            }
-            let featherFraction = Self.normalizedFinite(
-                layer.parameters["maskFeatherFraction"].flatMap(Double.init) ?? 0,
-                in: 0...0.1,
-                fallback: 0
-            )
-            if featherFraction > 0 {
-                let radius = min(layerExtent.width, layerExtent.height) * featherFraction
-                fittedMask = fittedMask
-                    .clampedToExtent()
-                    .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
-                    .cropped(to: extent)
-            }
-            let density = Self.normalizedFinite(
-                layer.parameters["maskDensity"].flatMap(Double.init) ?? 1,
-                in: 0...1,
-                fallback: 1
-            )
-            if density < 0.9999 {
-                let densityValue = CGFloat(density)
-                let bias = CGFloat(1 - density)
-                fittedMask = fittedMask.applyingFilter(
-                    "CIColorMatrix",
-                    parameters: [
-                        "inputRVector": CIVector(x: densityValue, y: 0, z: 0, w: 0),
-                        "inputGVector": CIVector(x: 0, y: densityValue, z: 0, w: 0),
-                        "inputBVector": CIVector(x: 0, y: 0, z: densityValue, w: 0),
-                        "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
-                        "inputBiasVector": CIVector(x: bias, y: bias, z: bias, w: 0),
-                    ]
-                )
-            }
-            let transparent = CIImage(color: .clear).cropped(to: extent)
-            prepared = prepared.applyingFilter(
-                "CIBlendWithMask",
-                parameters: [
-                    kCIInputBackgroundImageKey: transparent,
-                    kCIInputMaskImageKey: fittedMask,
-                ]
-            )
-            .cropped(to: extent)
-        }
-        return image(prepared, applyingOpacity: layer.opacity)
-    }
-
-    private func renderMaskBrushStrokes(
-        _ strokes: [MaskBrushStroke],
-        input: URL,
-        output: URL
-    ) throws {
-        guard let source = CGImageSourceCreateWithURL(input as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, [
-                  kCGImageSourceShouldCache: true,
-                  kCGImageSourceShouldCacheImmediately: true,
-              ] as CFDictionary),
-              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(
-                  data: nil,
-                  width: image.width,
-                  height: image.height,
-                  bitsPerComponent: 8,
-                  bytesPerRow: 0,
-                  space: colorSpace,
-                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              )
-        else {
-            throw MaskEditingError.cannotReadMask
-        }
-
-        let width = CGFloat(image.width)
-        let height = CGFloat(image.height)
-        let minimumDimension = min(width, height)
-        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
-        context.interpolationQuality = .high
-        context.setShouldAntialias(true)
-        context.setFillColor(CGColor(gray: 0, alpha: 1))
-        context.fill(bounds)
-        context.draw(image, in: bounds)
-
-        for stroke in strokes where stroke.points.isEmpty == false && stroke.opacity > 0 {
-            let points = stroke.points.map { point in
-                CGPoint(
-                    x: CGFloat(point.x) * width,
-                    y: (1 - CGFloat(point.y)) * height
-                )
-            }
-            let diameter = max(1, CGFloat(stroke.diameterFraction) * minimumDimension)
-            let color = CGColor(
-                gray: stroke.mode == .reveal ? 1 : 0,
-                alpha: CGFloat(stroke.opacity)
-            )
-            context.setBlendMode(.normal)
-            context.setFillColor(color)
-            context.setStrokeColor(color)
-            context.setLineWidth(diameter)
-            context.setLineCap(.round)
-            context.setLineJoin(.round)
-
-            if points.count == 1, let point = points.first {
-                context.fillEllipse(in: CGRect(
-                    x: point.x - diameter * 0.5,
-                    y: point.y - diameter * 0.5,
-                    width: diameter,
-                    height: diameter
-                ))
-            } else {
-                context.addLines(between: points)
-                context.strokePath()
-            }
-        }
-
-        guard let editedImage = context.makeImage() else {
-            throw MaskEditingError.cannotRenderMask
-        }
-
-        try AtomicLocalImageWriter.write(
-            to: output,
-            validate: { Self.hasCompleteRenderedImageHeader($0) }
-        ) { temporaryOutput in
-            guard let destination = CGImageDestinationCreateWithURL(
-                temporaryOutput as CFURL,
-                UTType.png.identifier as CFString,
-                1,
-                nil
-            ) else {
-                throw MaskEditingError.cannotRenderMask
-            }
-            CGImageDestinationAddImage(destination, editedImage, nil)
-            guard CGImageDestinationFinalize(destination) else {
-                throw MaskEditingError.cannotRenderMask
-            }
-        }
-    }
-
-    private func encodeMaskBrushStrokes(_ strokes: [MaskBrushStroke]) throws -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(strokes)
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw MaskEditingError.cannotEncodeStrokes
-        }
-        return text
-    }
-
-    private func decodeMaskBrushStrokes(_ parameters: [String: String]) throws -> [MaskBrushStroke] {
-        guard let text = parameters["brushStrokes"] else {
-            return []
-        }
-        guard let data = text.data(using: .utf8) else {
-            throw MaskEditingError.cannotDecodeStrokes
-        }
-        do {
-            return try JSONDecoder().decode([MaskBrushStroke].self, from: data)
-        } catch {
-            throw MaskEditingError.cannotDecodeStrokes
-        }
-    }
-
-    nonisolated private static func image(_ inputImage: CIImage, fittedTo extent: CGRect) -> CIImage {
-        let sourceExtent = inputImage.extent
-        guard sourceExtent.width > 0, sourceExtent.height > 0 else {
-            return inputImage.cropped(to: extent)
-        }
-        return inputImage
-            .transformed(by: CGAffineTransform(translationX: -sourceExtent.minX, y: -sourceExtent.minY))
-            .transformed(by: CGAffineTransform(
-                scaleX: extent.width / sourceExtent.width,
-                y: extent.height / sourceExtent.height
-            ))
-            .transformed(by: CGAffineTransform(translationX: extent.minX, y: extent.minY))
-            .cropped(to: extent)
-    }
-
-    nonisolated private static func image(_ image: CIImage, applyingOpacity opacity: Double) -> CIImage {
-        image.applyingFilter(
-            "CIColorMatrix",
-            parameters: [
-                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: min(max(opacity, 0.0), 1.0)),
-            ]
-        )
-    }
-
-    nonisolated private static func blend(foreground: CIImage, over background: CIImage, mode: ProcessingLayerBlendMode) -> CIImage {
-        let filterName: String
-        switch mode {
-        case .normal:
-            filterName = "CISourceOverCompositing"
-        case .screen:
-            filterName = "CIScreenBlendMode"
-        case .lighten:
-            filterName = "CILightenBlendMode"
-        case .multiply:
-            filterName = "CIMultiplyBlendMode"
-        case .overlay:
-            filterName = "CIOverlayBlendMode"
-        }
-        return foreground.applyingFilter(filterName, parameters: [kCIInputBackgroundImageKey: background])
     }
 
     private func productManifestMarkdown() -> String {
@@ -13970,20 +13371,6 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         return result
     }
 
-    // Only used after our encoder has successfully finalized a new image.
-    // Cache reuse still decodes below, so an externally damaged cache is not
-    // accepted just because it has a valid header.
-    nonisolated fileprivate static func hasCompleteRenderedImageHeader(_ output: URL) -> Bool {
-        guard let source = CGImageSourceCreateWithURL(output as CFURL,
-                [kCGImageSourceShouldCache: false] as CFDictionary),
-              CGImageSourceGetStatus(source) == .statusComplete,
-              CGImageSourceGetCount(source) > 0,
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? NSNumber,
-              let height = properties[kCGImagePropertyPixelHeight] as? NSNumber else { return false }
-        return width.intValue > 0 && height.intValue > 0
-    }
-
     nonisolated fileprivate static func isUsableCachedOutput(_ output: URL) -> Bool {
         var isDirectory = ObjCBool(false)
         guard FileManager.default.fileExists(atPath: output.path, isDirectory: &isDirectory),
@@ -14200,826 +13587,6 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         return arguments
     }
 
-    private func parseHistogram(
-        _ result: ProcessingCommandResult,
-        expectedBins: Int
-    ) throws -> HistogramSnapshot {
-        try WorkspaceReportDecoder.parseHistogram(result, expectedBins: expectedBins)
-    }
-
-    private func parseRawDecodeStatus(_ result: ProcessingCommandResult) throws -> RawDecodeStatus? {
-        try WorkspaceReportDecoder.parseRawDecodeStatus(result)
-    }
-
-    private func parseInspectMetadata(_ result: ProcessingCommandResult) throws -> AssetMetadata {
-        try WorkspaceReportDecoder.parseInspectMetadata(result)
-    }
-
-    private func metadataObject(in object: [String: Any]) -> [String: Any] {
-        WorkspaceReportDecoder.metadataObject(in: object)
-    }
-
-    private func metadataString(_ key: String, in object: [String: Any]) -> String? {
-        WorkspaceReportDecoder.metadataString(key, in: object)
-    }
-
-    private func positiveMetadataDouble(_ key: String, in object: [String: Any]) throws -> Double? {
-        try WorkspaceReportDecoder.positiveMetadataDouble(key, in: object)
-    }
-
-    private func positiveMetadataInteger(_ key: String, in object: [String: Any]) throws -> Int? {
-        try WorkspaceReportDecoder.positiveMetadataInteger(key, in: object)
-    }
-
-    private func metadataInteger(
-        _ key: String,
-        in object: [String: Any],
-        range: ClosedRange<Int>
-    ) throws -> Int? {
-        try WorkspaceReportDecoder.metadataInteger(key, in: object, range: range)
-    }
-
-    private func parseMosaicQualityReport(
-        _ result: ProcessingCommandResult,
-        expectedPanelCount: Int
-    ) throws -> MosaicQualityReport {
-        try WorkspaceReportDecoder.parseMosaicQualityReport(result, expectedPanelCount: expectedPanelCount)
-    }
-
-    private func parseArtifactTrailReport(_ result: ProcessingCommandResult) throws -> ArtifactTrailReport {
-        guard let object = try parseJSONObject(from: result.standardOutput),
-              object["type"] as? String == "complete",
-              object["command"] as? String == "artifacts detect",
-              let trailCount = jsonInteger(object["trails"]),
-              let removedTrailCount = jsonInteger(object["removedTrails"]),
-              let protectedMeteorCount = jsonInteger(object["protectedMeteors"]),
-              let rawItems = object["items"] as? [[String: Any]],
-              trailCount >= 0,
-              removedTrailCount >= 0,
-              protectedMeteorCount >= 0,
-              trailCount == rawItems.count,
-              removedTrailCount <= trailCount
-        else {
-            throw ProcessingServiceError.invalidReport(command: "artifacts detect")
-        }
-
-        // The engine counts protected meteor candidates before excluding them
-        // from `items` (includeMeteors defaults to false). This count is not
-        // bounded by the number of returned, removable artificial trails.
-
-        let imageWidth: Int?
-        if object["width"] != nil {
-            guard let value = jsonInteger(object["width"]), value > 0 else {
-                throw ProcessingServiceError.invalidReport(command: "artifacts detect")
-            }
-            imageWidth = value
-        } else {
-            imageWidth = nil
-        }
-        let imageHeight: Int?
-        if object["height"] != nil {
-            guard let value = jsonInteger(object["height"]), value > 0 else {
-                throw ProcessingServiceError.invalidReport(command: "artifacts detect")
-            }
-            imageHeight = value
-        } else {
-            imageHeight = nil
-        }
-        guard (imageWidth == nil) == (imageHeight == nil) else {
-            throw ProcessingServiceError.invalidReport(command: "artifacts detect")
-        }
-
-        let items = try rawItems.enumerated().map { index, item in
-            guard let kind = item["kind"] as? String,
-                  ["airplane", "drone", "satellite", "meteor"].contains(kind),
-                  let confidence = jsonFiniteDouble(item["confidence"]),
-                  let x1 = jsonFiniteDouble(item["x1"]),
-                  let y1 = jsonFiniteDouble(item["y1"]),
-                  let x2 = jsonFiniteDouble(item["x2"]),
-                  let y2 = jsonFiniteDouble(item["y2"]),
-                  let length = jsonFiniteDouble(item["length"]),
-                  let width = jsonFiniteDouble(item["width"]),
-                  let meanBrightness = jsonFiniteDouble(item["meanBrightness"]),
-                  (0...1).contains(confidence),
-                  length > 0,
-                  width > 0,
-                  meanBrightness >= 0
-            else {
-                throw ProcessingServiceError.invalidReport(command: "artifacts detect")
-            }
-
-            let weight = try optionalUnitMetric("weight", in: item)
-                ?? artifactTrailWeightFallback(item)
-            let peakPosition = try optionalUnitMetric("peakPosition", in: item) ?? 0.5
-            let taperScore = try optionalUnitMetric("taperScore", in: item) ?? 0
-
-            let rawPath: [[String: Any]]
-            if let pathValue = item["path"] {
-                guard let decodedPath = pathValue as? [[String: Any]],
-                      (2...4096).contains(decodedPath.count)
-                else {
-                    throw ProcessingServiceError.invalidReport(command: "artifacts detect")
-                }
-                rawPath = decodedPath
-            } else {
-                rawPath = []
-            }
-            let path = try rawPath.map { point -> ArtifactTrailPathPoint in
-                guard let x = jsonFiniteDouble(point["x"]),
-                      let y = jsonFiniteDouble(point["y"])
-                else {
-                    throw ProcessingServiceError.invalidReport(command: "artifacts detect")
-                }
-                return ArtifactTrailPathPoint(x: x, y: y)
-            }
-            return ArtifactTrailItem(
-                index: index,
-                kind: kind,
-                confidence: confidence,
-                x1: x1,
-                y1: y1,
-                x2: x2,
-                y2: y2,
-                length: length,
-                width: width,
-                meanBrightness: meanBrightness,
-                weight: weight,
-                peakPosition: peakPosition,
-                taperScore: taperScore,
-                path: path
-            )
-        }
-
-        return ArtifactTrailReport(
-            trails: trailCount,
-            removedTrails: removedTrailCount,
-            protectedMeteors: protectedMeteorCount,
-            items: items,
-            imageWidth: imageWidth,
-            imageHeight: imageHeight
-        )
-    }
-
-    private func encodedArtifactTrailRemovalHints(_ report: ArtifactTrailReport) -> String? {
-        let orderedItems = report.items.sorted { $0.index < $1.index }
-        guard orderedItems.indices.allSatisfy({ orderedItems[$0].index == $0 }) else {
-            return nil
-        }
-        let supportedKinds: Set<String> = ["airplane", "drone", "satellite", "meteor"]
-        var encodedTrails: [String] = []
-        encodedTrails.reserveCapacity(orderedItems.count)
-        for item in orderedItems {
-            let values = [
-                item.confidence,
-                item.x1,
-                item.y1,
-                item.x2,
-                item.y2,
-                item.length,
-                item.width,
-                item.meanBrightness,
-                item.weight,
-                item.peakPosition,
-                item.taperScore,
-            ]
-            guard supportedKinds.contains(item.kind),
-                  values.allSatisfy(\.isFinite),
-                  item.confidence >= 0,
-                  item.confidence <= 1,
-                  item.length >= 0,
-                  item.width > 0,
-                  item.peakPosition >= 0,
-                  item.peakPosition <= 1,
-                  item.path.allSatisfy({ $0.x.isFinite && $0.y.isFinite })
-            else {
-                return nil
-            }
-            let encodedPath = item.path
-                .map { "\($0.x):\($0.y)" }
-                .joined(separator: ",")
-            encodedTrails.append([
-                item.kind,
-                String(item.confidence),
-                String(item.x1),
-                String(item.y1),
-                String(item.x2),
-                String(item.y2),
-                String(item.length),
-                String(item.width),
-                String(item.meanBrightness),
-                String(item.weight),
-                String(item.peakPosition),
-                String(item.taperScore),
-                encodedPath,
-            ].joined(separator: "|"))
-        }
-        return encodedTrails.joined(separator: ";")
-    }
-
-    private func encodedArtifactTrailSelection(
-        _ selectedIndices: [Int],
-        report: ArtifactTrailReport
-    ) -> String? {
-        guard selectedIndices.isEmpty == false,
-              selectedIndices.allSatisfy({ $0 >= 0 }),
-              Set(selectedIndices).count == selectedIndices.count
-        else {
-            return nil
-        }
-        guard let width = report.imageWidth,
-              let height = report.imageHeight,
-              width > 0,
-              height > 0
-        else {
-            return nil
-        }
-        let widthValue = Double(width)
-        let heightValue = Double(height)
-        let diagonal = hypot(widthValue, heightValue)
-        let minimumDimension = Double(min(width, height))
-        var itemsByIndex: [Int: ArtifactTrailItem] = [:]
-        for item in report.items {
-            guard itemsByIndex[item.index] == nil else {
-                return nil
-            }
-            itemsByIndex[item.index] = item
-        }
-        let selections = selectedIndices.compactMap { index -> RecordedArtifactTrailSelection? in
-            guard let item = itemsByIndex[index] else {
-                return nil
-            }
-            return recordedArtifactTrailSelection(
-                item,
-                imageWidth: widthValue,
-                imageHeight: heightValue,
-                diagonal: diagonal,
-                minimumDimension: minimumDimension
-            )
-        }
-        guard selections.count == selectedIndices.count,
-              selections.allSatisfy(\.isValid)
-        else {
-            return nil
-        }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(selections) else {
-            return nil
-        }
-        return String(data: data, encoding: .utf8)
-    }
-
-    private func matchedArtifactTrailIndices(
-        _ encodedSelection: String,
-        in report: ArtifactTrailReport,
-        operationKind: ProcessingOperationKind
-    ) throws -> [Int] {
-        guard let data = encodedSelection.data(using: .utf8),
-              let recorded = try? JSONDecoder().decode([RecordedArtifactTrailSelection].self, from: data),
-              recorded.isEmpty == false,
-              recorded.allSatisfy(\.isValid),
-              let width = report.imageWidth,
-              let height = report.imageHeight,
-              width > 0,
-              height > 0
-        else {
-            throw ProcessingServiceError.invalidSelection(command: operationKind.rawValue)
-        }
-
-        let widthValue = Double(width)
-        let heightValue = Double(height)
-        let diagonal = hypot(widthValue, heightValue)
-        let minimumDimension = Double(min(width, height))
-        let candidates = report.items.map { item in
-            (
-                index: item.index,
-                selection: recordedArtifactTrailSelection(
-                    item,
-                    imageWidth: widthValue,
-                    imageHeight: heightValue,
-                    diagonal: diagonal,
-                    minimumDimension: minimumDimension
-                )
-            )
-        }
-        guard candidates.count >= recorded.count,
-              candidates.allSatisfy(\.selection.isValid)
-        else {
-            throw ProcessingServiceError.invalidSelection(command: operationKind.rawValue)
-        }
-        let costs = recorded.map { target in
-            candidates.map { candidate in
-                guard candidate.selection.kind == target.kind else {
-                    return Double.infinity
-                }
-                let score = target.matchScore(to: candidate.selection)
-                return score <= 0.035 ? score : Double.infinity
-            }
-        }
-        let assignment = try unambiguousCandidateAssignment(
-            costs,
-            ambiguityGap: 0.0015,
-            command: operationKind.rawValue
-        )
-        return assignment.map { candidates[$0].index }.sorted()
-    }
-
-    private func recordedArtifactTrailSelection(
-        _ item: ArtifactTrailItem,
-        imageWidth: Double,
-        imageHeight: Double,
-        diagonal: Double,
-        minimumDimension: Double
-    ) -> RecordedArtifactTrailSelection {
-        RecordedArtifactTrailSelection(
-            kind: item.kind,
-            x1: item.x1 / imageWidth,
-            y1: item.y1 / imageHeight,
-            x2: item.x2 / imageWidth,
-            y2: item.y2 / imageHeight,
-            length: item.length / diagonal,
-            width: item.width / minimumDimension,
-            path: normalizedArtifactTrailPath(
-                item,
-                imageWidth: imageWidth,
-                imageHeight: imageHeight
-            )
-        )
-    }
-
-    private func normalizedArtifactTrailPath(
-        _ item: ArtifactTrailItem,
-        imageWidth: Double,
-        imageHeight: Double
-    ) -> [RecordedArtifactTrailPoint]? {
-        let sourcePoints = item.path.count >= 2
-            ? item.path
-            : [
-                ArtifactTrailPathPoint(x: item.x1, y: item.y1),
-                ArtifactTrailPathPoint(x: item.x2, y: item.y2),
-            ]
-        let points = sourcePoints.map {
-            RecordedArtifactTrailPoint(
-                x: $0.x / imageWidth,
-                y: $0.y / imageHeight
-            )
-        }
-        guard points.allSatisfy(\.isValid) else {
-            return nil
-        }
-        return resampledArtifactTrailPath(points, sampleCount: RecordedArtifactTrailSelection.pathSampleCount)
-    }
-
-    private func resampledArtifactTrailPath(
-        _ points: [RecordedArtifactTrailPoint],
-        sampleCount: Int
-    ) -> [RecordedArtifactTrailPoint]? {
-        guard points.count >= 2, sampleCount >= 2 else {
-            return nil
-        }
-        var cumulative = Array(repeating: 0.0, count: points.count)
-        for index in 1..<points.count {
-            cumulative[index] = cumulative[index - 1] + hypot(
-                points[index].x - points[index - 1].x,
-                points[index].y - points[index - 1].y
-            )
-        }
-        guard let totalLength = cumulative.last,
-              totalLength.isFinite,
-              totalLength > 0
-        else {
-            return nil
-        }
-
-        var result: [RecordedArtifactTrailPoint] = []
-        result.reserveCapacity(sampleCount)
-        var segment = 1
-        for sample in 0..<sampleCount {
-            let targetDistance = totalLength * Double(sample) / Double(sampleCount - 1)
-            while segment + 1 < cumulative.count, cumulative[segment] < targetDistance {
-                segment += 1
-            }
-            let startIndex = max(segment - 1, 0)
-            let segmentLength = cumulative[segment] - cumulative[startIndex]
-            let fraction = segmentLength > 0
-                ? (targetDistance - cumulative[startIndex]) / segmentLength
-                : 0
-            result.append(
-                RecordedArtifactTrailPoint(
-                    x: points[startIndex].x + (points[segment].x - points[startIndex].x) * fraction,
-                    y: points[startIndex].y + (points[segment].y - points[startIndex].y) * fraction
-                )
-            )
-        }
-        return result
-    }
-
-    private func artifactTrailWeightFallback(_ item: [String: Any]) -> Double {
-        let confidence = jsonFiniteDouble(item["confidence"]) ?? 0
-        let length = jsonFiniteDouble(item["length"]) ?? 0
-        let width = jsonFiniteDouble(item["width"]) ?? 0
-        let brightness = jsonFiniteDouble(item["meanBrightness"]) ?? 0
-        let lengthScore = min(max(length / 320.0, 0), 1)
-        let widthScore = min(max((width - 1.0) / 7.0, 0), 1)
-        let sizeScore = min(max(lengthScore * 0.82 + widthScore * 0.18, 0), 1)
-        let brightnessScore = min(max(brightness / 0.18, 0), 1)
-        return min(max(confidence * 0.50 + sizeScore * 0.25 + brightnessScore * 0.25, 0), 1)
-    }
-
-    private func optionalUnitMetric(_ key: String, in object: [String: Any]) throws -> Double? {
-        guard object[key] != nil else {
-            return nil
-        }
-        guard let value = jsonFiniteDouble(object[key]), (0...1).contains(value) else {
-            throw ProcessingServiceError.invalidReport(command: "artifacts detect")
-        }
-        return value
-    }
-
-    private func parseCloudRegionReport(_ result: ProcessingCommandResult) throws -> CloudRegionReport {
-        guard let object = try parseJSONObject(from: result.standardOutput),
-              object["type"] as? String == "complete",
-              let command = object["command"] as? String,
-              (command == "clouds detect" || command == "clouds temporal-detect"),
-              let cloudCount = jsonInteger(object["clouds"]),
-              let removedCloudCount = jsonInteger(object["removedClouds"]),
-              let rawItems = object["items"] as? [[String: Any]],
-              cloudCount >= 0,
-              removedCloudCount >= 0,
-              cloudCount == rawItems.count,
-              removedCloudCount <= cloudCount
-        else {
-            throw ProcessingServiceError.invalidReport(command: "clouds detect")
-        }
-
-        let imageWidth: Int?
-        if object["width"] != nil {
-            guard let value = jsonInteger(object["width"]), value > 0 else {
-                throw ProcessingServiceError.invalidReport(command: "clouds detect")
-            }
-            imageWidth = value
-        } else {
-            imageWidth = nil
-        }
-        let imageHeight: Int?
-        if object["height"] != nil {
-            guard let value = jsonInteger(object["height"]), value > 0 else {
-                throw ProcessingServiceError.invalidReport(command: "clouds detect")
-            }
-            imageHeight = value
-        } else {
-            imageHeight = nil
-        }
-        guard (imageWidth == nil) == (imageHeight == nil) else {
-            throw ProcessingServiceError.invalidReport(command: "clouds detect")
-        }
-        let temporalFramesUsed = jsonInteger(object["temporalFramesUsed"]) ?? 0
-        let temporallyConfirmedClouds = jsonInteger(object["temporallyConfirmedClouds"]) ?? 0
-        guard temporalFramesUsed >= 0, temporallyConfirmedClouds >= 0, temporallyConfirmedClouds <= cloudCount else {
-            throw ProcessingServiceError.invalidReport(command: "clouds detect")
-        }
-
-        let items = try rawItems.enumerated().map { index, item in
-            guard let confidence = jsonFiniteDouble(item["confidence"]),
-                  let x = jsonFiniteDouble(item["x"]),
-                  let y = jsonFiniteDouble(item["y"]),
-                  let width = jsonFiniteDouble(item["width"]),
-                  let height = jsonFiniteDouble(item["height"]),
-                  let coverage = jsonFiniteDouble(item["coverage"]),
-                  let meanLuminance = jsonFiniteDouble(item["meanLuminance"]),
-                  let backgroundLuminance = jsonFiniteDouble(item["backgroundLuminance"]),
-                  let rawMask = item["mask"] as? [[String: Any]],
-                  rawMask.count <= 10_000,
-                  (0...1).contains(confidence),
-                  (0...1).contains(coverage),
-                  width > 0,
-                  height > 0,
-                  meanLuminance >= 0,
-                  backgroundLuminance >= 0
-            else {
-                throw ProcessingServiceError.invalidReport(command: "clouds detect")
-            }
-            let temporalSupport = jsonInteger(item["temporalSupport"]) ?? 0
-            guard temporalSupport >= 0, temporalSupport <= temporalFramesUsed else {
-                throw ProcessingServiceError.invalidReport(command: "clouds detect")
-            }
-            let decodedMask = try rawMask.map { rect -> CloudMaskRectItem in
-                guard let maskX = jsonFiniteDouble(rect["x"]),
-                      let maskY = jsonFiniteDouble(rect["y"]),
-                      let maskWidth = jsonFiniteDouble(rect["width"]),
-                      let maskHeight = jsonFiniteDouble(rect["height"]),
-                      maskWidth > 0,
-                      maskHeight > 0
-                else {
-                    throw ProcessingServiceError.invalidReport(command: "clouds detect")
-                }
-                return CloudMaskRectItem(
-                    x: maskX,
-                    y: maskY,
-                    width: maskWidth,
-                    height: maskHeight
-                )
-            }
-            return CloudRegionItem(
-                index: index,
-                confidence: confidence,
-                x: x,
-                y: y,
-                width: width,
-                height: height,
-                coverage: coverage,
-                meanLuminance: meanLuminance,
-                backgroundLuminance: backgroundLuminance,
-                temporalSupport: temporalSupport,
-                maskRects: decodedMask.isEmpty
-                    ? [CloudMaskRectItem(x: x, y: y, width: width, height: height)]
-                    : decodedMask
-            )
-        }
-
-        return CloudRegionReport(
-            clouds: cloudCount,
-            removedClouds: removedCloudCount,
-            items: items,
-            imageWidth: imageWidth,
-            imageHeight: imageHeight,
-            temporalFramesUsed: temporalFramesUsed,
-            temporallyConfirmedClouds: temporallyConfirmedClouds
-        )
-    }
-
-    private func encodedCloudRegionSelection(
-        _ selectedIndices: [Int],
-        report: CloudRegionReport
-    ) -> String? {
-        guard selectedIndices.isEmpty == false,
-              selectedIndices.allSatisfy({ $0 >= 0 }),
-              Set(selectedIndices).count == selectedIndices.count
-        else {
-            return nil
-        }
-        guard let width = report.imageWidth,
-              let height = report.imageHeight,
-              width > 0,
-              height > 0
-        else {
-            return nil
-        }
-        let widthValue = Double(width)
-        let heightValue = Double(height)
-        var itemsByIndex: [Int: CloudRegionItem] = [:]
-        for item in report.items {
-            guard itemsByIndex[item.index] == nil else {
-                return nil
-            }
-            itemsByIndex[item.index] = item
-        }
-        let selections = selectedIndices.compactMap { index -> RecordedCloudRegionSelection? in
-            guard let item = itemsByIndex[index] else {
-                return nil
-            }
-            return RecordedCloudRegionSelection(
-                x: item.x / widthValue,
-                y: item.y / heightValue,
-                width: item.width / widthValue,
-                height: item.height / heightValue,
-                coverage: item.coverage
-            )
-        }
-        guard selections.count == selectedIndices.count else {
-            return nil
-        }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(selections) else {
-            return nil
-        }
-        return String(data: data, encoding: .utf8)
-    }
-
-    private func matchedCloudRegionIndices(
-        _ encodedSelection: String,
-        in report: CloudRegionReport,
-        operationKind: ProcessingOperationKind
-    ) throws -> [Int] {
-        guard let data = encodedSelection.data(using: .utf8),
-              let recorded = try? JSONDecoder().decode([RecordedCloudRegionSelection].self, from: data),
-              recorded.isEmpty == false,
-              recorded.allSatisfy(\.isValid),
-              let width = report.imageWidth,
-              let height = report.imageHeight,
-              width > 0,
-              height > 0
-        else {
-            throw ProcessingServiceError.invalidSelection(command: operationKind.rawValue)
-        }
-
-        let widthValue = Double(width)
-        let heightValue = Double(height)
-        let candidates = report.items.map { item in
-            (
-                index: item.index,
-                selection: RecordedCloudRegionSelection(
-                    x: item.x / widthValue,
-                    y: item.y / heightValue,
-                    width: item.width / widthValue,
-                    height: item.height / heightValue,
-                    coverage: item.coverage
-                )
-            )
-        }
-        guard candidates.count >= recorded.count,
-              candidates.allSatisfy(\.selection.isValid)
-        else {
-            throw ProcessingServiceError.invalidSelection(command: operationKind.rawValue)
-        }
-        let costs = recorded.map { target in
-            candidates.map { candidate in
-                let score = target.matchScore(to: candidate.selection)
-                return score <= 0.06 ? score : Double.infinity
-            }
-        }
-        let assignment = try unambiguousCandidateAssignment(
-            costs,
-            ambiguityGap: 0.002,
-            command: operationKind.rawValue
-        )
-        return assignment.map { candidates[$0].index }.sorted()
-    }
-
-    private func unambiguousCandidateAssignment(
-        _ costs: [[Double]],
-        ambiguityGap: Double,
-        command: String
-    ) throws -> [Int] {
-        guard let best = minimumCostCandidateAssignment(costs) else {
-            throw ProcessingServiceError.invalidSelection(command: command)
-        }
-
-        var secondBestCost = Double.infinity
-        for row in best.columns.indices {
-            if let alternative = minimumCostCandidateAssignment(
-                costs,
-                excluding: (row: row, column: best.columns[row])
-            ) {
-                secondBestCost = min(secondBestCost, alternative.cost)
-            }
-        }
-        guard secondBestCost - best.cost >= ambiguityGap else {
-            throw ProcessingServiceError.invalidSelection(command: command)
-        }
-        return best.columns
-    }
-
-    private func minimumCostCandidateAssignment(
-        _ costs: [[Double]],
-        excluding excludedEdge: (row: Int, column: Int)? = nil
-    ) -> (columns: [Int], cost: Double)? {
-        guard costs.isEmpty == false,
-              let columnCount = costs.first?.count,
-              columnCount >= costs.count,
-              columnCount > 0,
-              costs.allSatisfy({ $0.count == columnCount })
-        else {
-            return nil
-        }
-
-        let rowCount = costs.count
-        let impossibleCost = 1_000_000.0
-        let normalizedCosts = costs.enumerated().map { row, values in
-            values.enumerated().map { column, value in
-                if excludedEdge?.row == row, excludedEdge?.column == column {
-                    return impossibleCost
-                }
-                return value.isFinite && value >= 0 ? value : impossibleCost
-            }
-        }
-        var rowPotential = Array(repeating: 0.0, count: rowCount + 1)
-        var columnPotential = Array(repeating: 0.0, count: columnCount + 1)
-        var matchedRow = Array(repeating: 0, count: columnCount + 1)
-        var previousColumn = Array(repeating: 0, count: columnCount + 1)
-
-        for row in 1...rowCount {
-            matchedRow[0] = row
-            var minimum = Array(repeating: impossibleCost, count: columnCount + 1)
-            var used = Array(repeating: false, count: columnCount + 1)
-            var column = 0
-
-            repeat {
-                used[column] = true
-                let currentRow = matchedRow[column]
-                var delta = impossibleCost
-                var nextColumn = 0
-                for candidateColumn in 1...columnCount where used[candidateColumn] == false {
-                    let reducedCost = normalizedCosts[currentRow - 1][candidateColumn - 1]
-                        - rowPotential[currentRow]
-                        - columnPotential[candidateColumn]
-                    if reducedCost < minimum[candidateColumn] {
-                        minimum[candidateColumn] = reducedCost
-                        previousColumn[candidateColumn] = column
-                    }
-                    if minimum[candidateColumn] < delta {
-                        delta = minimum[candidateColumn]
-                        nextColumn = candidateColumn
-                    }
-                }
-                guard nextColumn != 0, delta < impossibleCost * 0.5 else {
-                    return nil
-                }
-                for candidateColumn in 0...columnCount {
-                    if used[candidateColumn] {
-                        rowPotential[matchedRow[candidateColumn]] += delta
-                        columnPotential[candidateColumn] -= delta
-                    } else {
-                        minimum[candidateColumn] -= delta
-                    }
-                }
-                column = nextColumn
-            } while matchedRow[column] != 0
-
-            repeat {
-                let predecessor = previousColumn[column]
-                matchedRow[column] = matchedRow[predecessor]
-                column = predecessor
-            } while column != 0
-        }
-
-        var columns = Array(repeating: -1, count: rowCount)
-        for column in 1...columnCount where matchedRow[column] > 0 {
-            columns[matchedRow[column] - 1] = column - 1
-        }
-        guard columns.allSatisfy({ $0 >= 0 }) else {
-            return nil
-        }
-        let selectedCosts = columns.enumerated().map { row, column in
-            normalizedCosts[row][column]
-        }
-        guard selectedCosts.allSatisfy({ $0 < impossibleCost * 0.5 }) else {
-            return nil
-        }
-        return (columns, selectedCosts.reduce(0, +))
-    }
-
-    private func parseStarCount(_ result: ProcessingCommandResult, expectedCommand: String) throws -> Int {
-        guard let object = try parseJSONObject(from: result.standardOutput),
-              object["type"] as? String == "complete",
-              object["command"] as? String == expectedCommand
-        else {
-            throw ProcessingServiceError.invalidReport(command: expectedCommand)
-        }
-        if object["count"] != nil, let count = jsonInteger(object["count"]) {
-            guard count >= 0 else {
-                throw ProcessingServiceError.invalidReport(command: expectedCommand)
-            }
-            return count
-        }
-        if object["stars"] != nil, let count = jsonInteger(object["stars"]) {
-            guard count >= 0 else {
-                throw ProcessingServiceError.invalidReport(command: expectedCommand)
-            }
-            return count
-        }
-        if let stars = object["stars"] as? [[String: Any]] {
-            return stars.count
-        }
-        throw ProcessingServiceError.invalidReport(command: expectedCommand)
-    }
-
-    private func parseStarMaskMetrics(_ result: ProcessingCommandResult) throws -> [String: String] {
-        guard let object = try parseJSONObject(from: result.standardOutput),
-              object["type"] as? String == "complete",
-              object["command"] as? String == "stars mask",
-              let stars = jsonInteger(object["stars"]),
-              let largeStars = jsonInteger(object["largeStars"]),
-              stars >= 0,
-              largeStars >= 0,
-              largeStars <= stars
-        else {
-            throw ProcessingServiceError.invalidReport(command: "stars mask")
-        }
-        return [
-            "stars": metricString(stars),
-            "largeStars": metricString(largeStars),
-        ]
-    }
-
-    private func validatedStoredStarMaskMetrics(_ metrics: [String: String]) -> [String: String]? {
-        guard let starsText = metrics["stars"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let largeStarsText = metrics["largeStars"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let stars = Int(starsText),
-              let largeStars = Int(largeStarsText),
-              stars >= 0,
-              largeStars >= 0,
-              largeStars <= stars
-        else {
-            return nil
-        }
-        return [
-            "stars": metricString(stars),
-            "largeStars": metricString(largeStars),
-        ]
-    }
-
     private let markedPreviewWorker = MarkedPreviewWorker()
     private var markedPreviewTask: Task<Void, Never>?
     private var markedPreviewGeneration = 0
@@ -15101,170 +13668,6 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
 
     func makeArtifactLabelImage(_ text: String, color: CGColor, selected: Bool) -> CGImage? {
         MarkedPreviewRenderer(directory: previewDirectory).makeArtifactLabelImage(text, color: color, selected: selected)
-    }
-
-    private func parseJSONObject(from output: String) throws -> [String: Any]? {
-        try WorkspaceReportDecoder.parseJSONObject(from: output)
-    }
-
-    private func registeredSequenceArtifact(
-        from object: [String: Any],
-        items: [[String: Any]],
-        reference: PhotonStackAsset,
-        movingFrames: [PhotonStackAsset],
-        outputDirectory: URL,
-        mode: AlignmentMethod,
-        sourceArtifactIDs: [UUID]
-    ) -> ProcessingArtifact {
-        let frames = items.compactMap { item -> ProcessingArtifactFrame? in
-            guard (item["ok"] as? Bool) == true else {
-                return nil
-            }
-            let sourceURL = (item["input"] as? String).map { URL(fileURLWithPath: $0) }
-            let outputURL = (item["output"] as? String).map { URL(fileURLWithPath: $0) }
-            var metrics: [String: String] = [:]
-            for key in ["matches", "detectedReferenceStars", "detectedMovingStars", "inlierRatio", "usedFallback", "message"] {
-                if let value = item[key] {
-                    metrics[key] = metricString(value)
-                }
-            }
-            return ProcessingArtifactFrame(
-                sourceURL: sourceURL,
-                outputURL: outputURL,
-                isReference: item["reference"] as? Bool ?? false,
-                metrics: metrics
-            )
-        }
-        let outputURLs = frames.compactMap(\.outputURL)
-        return ProcessingArtifact(
-            kind: .registeredSequence,
-            name: "Registered \(reference.displayName)",
-            operationKind: .register,
-            sourceArtifactIDs: sourceArtifactIDs,
-            outputDirectory: outputDirectory,
-            outputURLs: outputURLs,
-            frames: frames,
-            parameters: [
-                "reference": reference.displayName,
-                "referenceID": reference.id.uuidString,
-                "alignment": mode.rawValue,
-                "movingFrames": movingFrames.map(\.displayName).joined(separator: ", "),
-                "movingFrameIDs": movingFrames.map(\.id.uuidString).joined(separator: ","),
-                "sourceFrameIDs": ([reference] + movingFrames).map(\.id.uuidString).joined(separator: ","),
-            ],
-            metrics: [
-                "frames": metricString(object["frames"] ?? frames.count),
-                "alignedFrames": metricString(object["alignedFrames"] ?? outputURLs.count),
-                "failedFrames": metricString(object["failedFrames"] ?? 0),
-            ]
-        )
-    }
-
-    private func cleanedTimelapseSequenceArtifact(
-        from object: [String: Any],
-        items: [[String: Any]],
-        sourceFrames: [PhotonStackAsset],
-        outputDirectory: URL,
-        sourceArtifactIDs: [UUID]
-    ) -> ProcessingArtifact {
-        let frames = items.compactMap { item -> ProcessingArtifactFrame? in
-            guard (item["ok"] as? Bool) == true else {
-                return nil
-            }
-            let sourceURL = (item["input"] as? String).map { URL(fileURLWithPath: $0) }
-            let outputURL = (item["output"] as? String).map { URL(fileURLWithPath: $0) }
-            var metrics: [String: String] = [:]
-            for key in ["trails", "removedTrails", "protectedMeteors", "recurrentTrails", "selectedIndices", "message"] {
-                if let value = item[key] {
-                    metrics[key] = metricString(value)
-                }
-            }
-            return ProcessingArtifactFrame(
-                sourceURL: sourceURL,
-                outputURL: outputURL,
-                isReference: false,
-                metrics: metrics
-            )
-        }
-        let outputURLs = frames.compactMap(\.outputURL)
-        return ProcessingArtifact(
-            kind: .cleanedTimelapseSequence,
-            name: localized(.cleanTimelapseTrails),
-            operationKind: .artifactRemove,
-            sourceArtifactIDs: sourceArtifactIDs,
-            outputDirectory: outputDirectory,
-            outputURLs: outputURLs,
-            frames: frames,
-            parameters: [
-                "sourceFrames": sourceFrames.map(\.displayName).joined(separator: ", "),
-                "sourceFrameIDs": sourceFrames.map(\.id.uuidString).joined(separator: ","),
-                "outputFormat": object["outputFormat"] as? String ?? "",
-            ],
-            metrics: [
-                "frames": metricString(object["frames"] ?? frames.count),
-                "cleanedFrames": metricString(object["cleanedFrames"] ?? 0),
-                "failedFrames": metricString(object["failedFrames"] ?? 0),
-                "trails": metricString(object["trails"] ?? 0),
-                "selectedTrails": metricString(object["selectedTrails"] ?? 0),
-                "removedTrails": metricString(object["removedTrails"] ?? 0),
-                "recurrentTrails": metricString(object["recurrentTrails"] ?? 0),
-            ]
-        )
-    }
-
-    private func metricString(_ value: Any) -> String {
-        if let number = value as? NSNumber {
-            if CFGetTypeID(number) == CFBooleanGetTypeID() {
-                return number.boolValue ? "true" : "false"
-            }
-            return number.stringValue
-        }
-        if let bool = value as? Bool {
-            return String(bool)
-        }
-        return String(describing: value)
-    }
-
-    private func parseRegistrationReport(
-        _ result: ProcessingCommandResult,
-        reference: PhotonStackAsset,
-        moving: PhotonStackAsset,
-        mode: AlignmentMethod,
-        output: URL
-    ) throws -> RegistrationReport {
-        let metrics = try parseRegistrationMetrics(result, mode: mode, output: output)
-
-        return RegistrationReport(
-            referenceName: reference.displayName,
-            movingName: moving.displayName,
-            mode: metrics.mode,
-            dx: metrics.dx,
-            dy: metrics.dy,
-            scale: metrics.scale,
-            rotationDegrees: metrics.rotationRadians * 180.0 / .pi,
-            matches: metrics.matches,
-            outputURL: output
-        )
-    }
-
-    private func parseRegistrationMetrics(
-        _ result: ProcessingCommandResult,
-        mode: AlignmentMethod,
-        output: URL
-    ) throws -> ParsedRegistrationMetrics {
-        try WorkspaceReportDecoder.parseRegistrationMetrics(result, mode: mode, output: output)
-    }
-
-    private func jsonFiniteDouble(_ value: Any?) -> Double? {
-        WorkspaceReportDecoder.jsonFiniteDouble(value)
-    }
-
-    private func jsonInteger(_ value: Any?) -> Int? {
-        WorkspaceReportDecoder.jsonInteger(value)
-    }
-
-    private func jsonBoolean(_ value: Any?) -> Bool? {
-        WorkspaceReportDecoder.jsonBoolean(value)
     }
 
     private func runProcessingJob(
@@ -15465,166 +13868,6 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 }
 
-private struct RecordedArtifactTrailSelection: Codable, Equatable {
-    static let pathSampleCount = 9
-
-    var kind: String
-    var x1: Double
-    var y1: Double
-    var x2: Double
-    var y2: Double
-    var length: Double
-    var width: Double
-    var path: [RecordedArtifactTrailPoint]? = nil
-
-    var isValid: Bool {
-        let coordinates = [x1, y1, x2, y2]
-        let pathIsValid = path.map {
-            $0.count == Self.pathSampleCount && $0.allSatisfy(\.isValid)
-        } ?? true
-        return kind.isEmpty == false &&
-            coordinates.allSatisfy { $0.isFinite && (-0.5...1.5).contains($0) } &&
-            length.isFinite && length > 0 && length <= 2 &&
-            width.isFinite && width > 0 && width <= 1 &&
-            pathIsValid
-    }
-
-    func matchScore(to candidate: RecordedArtifactTrailSelection) -> Double {
-        let direct = (
-            hypot(x1 - candidate.x1, y1 - candidate.y1) +
-                hypot(x2 - candidate.x2, y2 - candidate.y2)
-        ) * 0.5
-        let reversed = (
-            hypot(x1 - candidate.x2, y1 - candidate.y2) +
-            hypot(x2 - candidate.x1, y2 - candidate.y1)
-        ) * 0.5
-        return min(direct, reversed) +
-            abs(length - candidate.length) * 0.30 +
-            abs(width - candidate.width) * 0.05 +
-            pathDistance(to: candidate) * 0.35
-    }
-
-    private func pathDistance(to candidate: RecordedArtifactTrailSelection) -> Double {
-        guard let path,
-              let candidatePath = candidate.path,
-              path.count == candidatePath.count,
-              path.isEmpty == false
-        else {
-            return 0
-        }
-        let targetResiduals = pathResiduals(path)
-        let directResiduals = pathResiduals(candidatePath)
-        let reversedResiduals = pathResiduals(Array(candidatePath.reversed()))
-        let direct = zip(targetResiduals, directResiduals).reduce(0.0) { partial, pair in
-            partial + hypot(pair.0.x - pair.1.x, pair.0.y - pair.1.y)
-        } / Double(path.count)
-        let reversed = zip(targetResiduals, reversedResiduals).reduce(0.0) { partial, pair in
-            partial + hypot(pair.0.x - pair.1.x, pair.0.y - pair.1.y)
-        } / Double(path.count)
-        return min(direct, reversed)
-    }
-
-    private func pathResiduals(
-        _ points: [RecordedArtifactTrailPoint]
-    ) -> [RecordedArtifactTrailPoint] {
-        guard let first = points.first, let last = points.last, points.count >= 2 else {
-            return points
-        }
-        return points.enumerated().map { index, point in
-            let fraction = Double(index) / Double(points.count - 1)
-            let baselineX = first.x + (last.x - first.x) * fraction
-            let baselineY = first.y + (last.y - first.y) * fraction
-            return RecordedArtifactTrailPoint(
-                x: point.x - baselineX,
-                y: point.y - baselineY
-            )
-        }
-    }
-}
-
-private struct RecordedArtifactTrailPoint: Codable, Equatable {
-    var x: Double
-    var y: Double
-
-    var isValid: Bool {
-        x.isFinite && (-0.5...1.5).contains(x) &&
-            y.isFinite && (-0.5...1.5).contains(y)
-    }
-}
-
-private struct RecordedCloudRegionSelection: Codable, Equatable {
-    var x: Double
-    var y: Double
-    var width: Double
-    var height: Double
-    var coverage: Double
-
-    var isValid: Bool {
-        x.isFinite && (-0.25...1.25).contains(x) &&
-            y.isFinite && (-0.25...1.25).contains(y) &&
-            width.isFinite && (0...1.5).contains(width) &&
-            height.isFinite && (0...1.5).contains(height) &&
-            coverage.isFinite && (0...1).contains(coverage)
-    }
-
-    func matchScore(to candidate: RecordedCloudRegionSelection) -> Double {
-        let centerX = x + width * 0.5
-        let centerY = y + height * 0.5
-        let candidateCenterX = candidate.x + candidate.width * 0.5
-        let candidateCenterY = candidate.y + candidate.height * 0.5
-        let centerDistance = hypot(centerX - candidateCenterX, centerY - candidateCenterY)
-        let sizeDistance = abs(width - candidate.width) + abs(height - candidate.height)
-        return centerDistance + sizeDistance * 0.25 + abs(coverage - candidate.coverage) * 0.05
-    }
-}
-
-enum AtomicLocalImageWriter {
-    static func write(
-        to destinationURL: URL,
-        validate: (URL) throws -> Bool,
-        body: (URL) throws -> Void
-    ) throws {
-        let fileManager = FileManager.default
-        let directory = destinationURL.deletingLastPathComponent()
-        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-
-        let extensionSuffix = destinationURL.pathExtension.isEmpty
-            ? ""
-            : ".\(destinationURL.pathExtension)"
-        let baseName = destinationURL.deletingPathExtension().lastPathComponent
-        let temporaryURL = directory.appendingPathComponent(
-            ".\(baseName).photonstack-render-\(UUID().uuidString)\(extensionSuffix)"
-        )
-        defer {
-            try? fileManager.removeItem(at: temporaryURL)
-        }
-
-        try body(temporaryURL)
-        guard try validate(temporaryURL) else {
-            throw AtomicLocalImageWriterError.invalidOutput
-        }
-
-        if fileManager.fileExists(atPath: destinationURL.path) {
-            _ = try fileManager.replaceItemAt(
-                destinationURL,
-                withItemAt: temporaryURL,
-                backupItemName: nil,
-                options: .usingNewMetadataOnly
-            )
-        } else {
-            try fileManager.moveItem(at: temporaryURL, to: destinationURL)
-        }
-    }
-}
-
-enum AtomicLocalImageWriterError: LocalizedError {
-    case invalidOutput
-
-    var errorDescription: String? {
-        "生成的图像不完整或无法读取 / Rendered image output is incomplete or unreadable"
-    }
-}
-
 private struct EditGraphReplayError: LocalizedError {
     let message: String
 
@@ -15638,53 +13881,6 @@ private enum BatchQueueError: LocalizedError {
 
     var errorDescription: String? {
         "批处理队列不支持此操作 / Unsupported batch queue operation"
-    }
-}
-
-private enum LayerStackPreviewError: LocalizedError {
-    case noVisibleLayers
-    case cannotReadLayer(String)
-    case cannotReadMask(String)
-    case cannotRender
-
-    var errorDescription: String? {
-        switch self {
-        case .noVisibleLayers:
-            return "没有可预览的可见图层 / No visible layers with preview images"
-        case let .cannotReadLayer(name):
-            return "无法读取图层图像 / Could not read layer image\n\(name)"
-        case let .cannotReadMask(name):
-            return "无法读取图层蒙版 / Could not read mask for layer\n\(name)"
-        case .cannotRender:
-            return "无法生成图层合成预览 / Could not render layer stack preview"
-        }
-    }
-}
-
-private enum MarkedPreviewRenderingError: Error {
-    case cannotDecodeInput
-    case cannotCreateContext
-    case cannotCreateDestination
-    case cannotFinalizeDestination
-}
-
-private enum MaskEditingError: LocalizedError {
-    case cannotReadMask
-    case cannotRenderMask
-    case cannotEncodeStrokes
-    case cannotDecodeStrokes
-
-    var errorDescription: String? {
-        switch self {
-        case .cannotReadMask:
-            return "无法读取图层蒙版 / Could not read the layer mask"
-        case .cannotRenderMask:
-            return "无法生成调整后的蒙版 / Could not render the edited layer mask"
-        case .cannotEncodeStrokes:
-            return "无法保存蒙版笔迹 / Could not save layer mask brush strokes"
-        case .cannotDecodeStrokes:
-            return "无法读取已保存的蒙版笔迹 / Could not read saved layer mask brush strokes"
-        }
     }
 }
 
@@ -15771,880 +13967,4 @@ private enum EditGraphReplayMode {
 public enum EditOperationMoveDirection: Sendable {
     case up
     case down
-}
-
-private enum MarkedPreviewRequest: Sendable {
-    case artifact(URL, ArtifactTrailReport, Set<Int>)
-    case cloud(URL, CloudRegionReport, Set<Int>)
-}
-
-private actor MarkedPreviewWorker {
-    private var renderer: MarkedPreviewRenderer?
-
-    func render(_ request: MarkedPreviewRequest, directory: URL) throws -> URL? {
-        try Task.checkCancellation()
-        if renderer?.previewDirectory != directory { renderer = MarkedPreviewRenderer(directory: directory) }
-        guard let renderer else { return nil }
-        switch request {
-        case let .artifact(input, report, indices):
-            return try renderer.createArtifactMarkedPreview(input: input, report: report, selectedIndices: indices)
-        case let .cloud(input, report, indices):
-            return try renderer.createCloudMarkedPreview(input: input, report: report, selectedIndices: indices)
-        }
-    }
-}
-
-/// Owned by the serial marker worker; Core Graphics work and its decoded-source
-/// cache stay off the main actor. Synchronous wrappers are used by rendering tests.
-private final class MarkedPreviewRenderer {
-    let previewDirectory: URL
-    private let artifactMarkerRendererRevision = "labels-v12-global-declutter-overflow-summary"
-    private let cloudMarkerRendererRevision = "labels-v3-global-declutter-overflow-summary"
-    init(directory: URL) { previewDirectory = directory }
-
-    func createArtifactMarkedPreview(
-        input: URL,
-        report: ArtifactTrailReport,
-        selectedIndices: Set<Int>
-    ) throws -> URL? {
-        let markerItems = report.topItems
-        guard markerItems.isEmpty == false else {
-            return nil
-        }
-        guard let base = markedPreviewImage(input),
-              reportDimensionsMatch(width: base.width, height: base.height, reportWidth: report.imageWidth, reportHeight: report.imageHeight)
-        else {
-            throw MarkedPreviewRenderingError.cannotDecodeInput
-        }
-
-        let image = base.image
-        try FileManager.default.createDirectory(at: previewDirectory, withIntermediateDirectories: true)
-        let output = previewDirectory.appendingPathComponent(
-            "artifact-marked-\(artifactMarkerRendererRevision)-\(UUID().uuidString).jpg"
-        )
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(
-                  data: nil,
-                  width: image.width,
-                  height: image.height,
-                  bitsPerComponent: 8,
-                  bytesPerRow: 0,
-                  space: colorSpace,
-                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              )
-        else {
-            throw MarkedPreviewRenderingError.cannotCreateContext
-        }
-
-        let width = CGFloat(base.width)
-        let height = CGFloat(base.height)
-        context.scaleBy(x: CGFloat(image.width) / width, y: CGFloat(image.height) / height)
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        let labelLayout = artifactMarkerLabelLayout(
-            for: markerItems,
-            selectedIndices: selectedIndices,
-            imageSize: CGSize(width: width, height: height)
-        )
-
-        for item in markerItems {
-            drawArtifactMarker(
-                item,
-                selected: selectedIndices.contains(item.index),
-                imageHeight: height,
-                labelPlacement: labelLayout.placements[item.index],
-                in: context
-            )
-        }
-        drawMarkerOverflowSummary(labelLayout, in: context)
-
-        guard let markedImage = context.makeImage() else {
-            throw MarkedPreviewRenderingError.cannotCreateDestination
-        }
-
-        try AtomicLocalImageWriter.write(
-            to: output,
-            validate: { PhotonStackWorkspaceModel.hasCompleteRenderedImageHeader($0) }
-        ) { temporaryOutput in
-            guard let destination = CGImageDestinationCreateWithURL(
-                temporaryOutput as CFURL,
-                UTType.jpeg.identifier as CFString,
-                1,
-                nil
-            ) else {
-                throw MarkedPreviewRenderingError.cannotCreateDestination
-            }
-            CGImageDestinationAddImage(destination, markedImage, [
-                kCGImageDestinationLossyCompressionQuality: 0.95,
-            ] as CFDictionary)
-            guard CGImageDestinationFinalize(destination) else {
-                throw MarkedPreviewRenderingError.cannotFinalizeDestination
-            }
-        }
-        return output
-    }
-
-    func createCloudMarkedPreview(
-        input: URL,
-        report: CloudRegionReport,
-        selectedIndices: Set<Int>
-    ) throws -> URL? {
-        guard report.items.isEmpty == false else {
-            return nil
-        }
-        guard let base = markedPreviewImage(input),
-              reportDimensionsMatch(width: base.width, height: base.height, reportWidth: report.imageWidth, reportHeight: report.imageHeight)
-        else {
-            throw MarkedPreviewRenderingError.cannotDecodeInput
-        }
-
-        let image = base.image
-        try FileManager.default.createDirectory(at: previewDirectory, withIntermediateDirectories: true)
-        let output = previewDirectory.appendingPathComponent(
-            "cloud-marked-\(cloudMarkerRendererRevision)-\(UUID().uuidString).jpg"
-        )
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(
-                  data: nil,
-                  width: image.width,
-                  height: image.height,
-                  bitsPerComponent: 8,
-                  bytesPerRow: 0,
-                  space: colorSpace,
-                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              )
-        else {
-            throw MarkedPreviewRenderingError.cannotCreateContext
-        }
-
-        let width = CGFloat(base.width)
-        let height = CGFloat(base.height)
-        context.scaleBy(x: CGFloat(image.width) / width, y: CGFloat(image.height) / height)
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        let markerItems = report.topItems
-        let labelLayout = cloudMarkerLabelLayout(
-            for: markerItems,
-            selectedIndices: selectedIndices,
-            imageSize: CGSize(width: width, height: height)
-        )
-
-        for item in markerItems {
-            drawCloudMarker(
-                item,
-                selected: selectedIndices.contains(item.index),
-                imageHeight: height,
-                labelPlacement: labelLayout.placements[item.index],
-                in: context
-            )
-        }
-        drawMarkerOverflowSummary(labelLayout, in: context)
-
-        guard let markedImage = context.makeImage() else {
-            throw MarkedPreviewRenderingError.cannotCreateDestination
-        }
-
-        try AtomicLocalImageWriter.write(
-            to: output,
-            validate: { PhotonStackWorkspaceModel.hasCompleteRenderedImageHeader($0) }
-        ) { temporaryOutput in
-            guard let destination = CGImageDestinationCreateWithURL(
-                temporaryOutput as CFURL,
-                UTType.jpeg.identifier as CFString,
-                1,
-                nil
-            ) else {
-                throw MarkedPreviewRenderingError.cannotCreateDestination
-            }
-            CGImageDestinationAddImage(destination, markedImage, [
-                kCGImageDestinationLossyCompressionQuality: 0.95,
-            ] as CFDictionary)
-            guard CGImageDestinationFinalize(destination) else {
-                throw MarkedPreviewRenderingError.cannotFinalizeDestination
-            }
-        }
-        return output
-    }
-
-    private struct MarkedBase {
-        let url: URL, modified: Date
-        let size: Int64, inode: UInt64
-        let width: Int, height: Int
-        let image: CGImage
-    }
-    private var markedBase: MarkedBase?
-
-    private func markedPreviewImage(_ url: URL) -> MarkedBase? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path),
-              let date = attrs[.modificationDate] as? Date, let size = attrs[.size] as? NSNumber,
-              let inode = attrs[.systemFileNumber] as? NSNumber else { return nil }
-        if let cached = markedBase, cached.url == url, cached.modified == date,
-           cached.size == size.int64Value, cached.inode == inode.uint64Value { return cached }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
-              width > 0, height > 0,
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                  kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
-                  kCGImageSourceShouldCacheImmediately: true, kCGImageSourceThumbnailMaxPixelSize: min(2048, max(width, height))
-              ] as CFDictionary) else { return nil }
-        let rotated = (5...8).contains((properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1)
-        let base = MarkedBase(url: url, modified: date, size: size.int64Value, inode: inode.uint64Value,
-                              width: rotated ? height : width, height: rotated ? width : height, image: image)
-        markedBase = base
-        return base
-    }
-
-    private func reportDimensionsMatch(
-        width: Int,
-        height: Int,
-        reportWidth: Int?,
-        reportHeight: Int?
-    ) -> Bool {
-        guard let reportWidth, let reportHeight else {
-            return true
-        }
-        return width == reportWidth && height == reportHeight
-    }
-
-    func artifactMarkerLabelPlacements(
-        for items: [ArtifactTrailItem],
-        selectedIndices: Set<Int>,
-        imageSize: CGSize
-    ) -> [Int: ArtifactMarkerLabelPlacement] {
-        artifactMarkerLabelLayout(
-            for: items,
-            selectedIndices: selectedIndices,
-            imageSize: imageSize
-        ).placements
-    }
-
-    func artifactMarkerLabelLayout(
-        for items: [ArtifactTrailItem],
-        selectedIndices: Set<Int>,
-        imageSize: CGSize
-    ) -> MarkerLabelLayout {
-        guard imageSize.width.isFinite,
-              imageSize.height.isFinite,
-              imageSize.width > 0,
-              imageSize.height > 0
-        else {
-            return MarkerLabelLayout(placements: [:], omittedCount: 0, overflowPlacement: nil)
-        }
-        let pathObstacles = items.flatMap { item -> [CGRect] in
-            let points = artifactMarkerPoints(item, imageHeight: imageSize.height)
-            guard points.count >= 2 else {
-                return []
-            }
-            let clearance = max(7, CGFloat(item.width) * 0.5 + 5)
-            return zip(points, points.dropFirst()).map { pair in
-                CGRect(
-                    x: min(pair.0.x, pair.1.x),
-                    y: min(pair.0.y, pair.1.y),
-                    width: abs(pair.1.x - pair.0.x),
-                    height: abs(pair.1.y - pair.0.y)
-                ).insetBy(dx: -clearance, dy: -clearance)
-            }
-        }
-        let requests = items.compactMap { item -> MarkerLabelRequest? in
-            guard selectedIndices.contains(item.index) else {
-                return nil
-            }
-            let points = artifactMarkerPoints(item, imageHeight: imageSize.height)
-            guard points.isEmpty == false else {
-                return nil
-            }
-            return MarkerLabelRequest(
-                index: item.index,
-                anchor: points[points.count / 2],
-                size: artifactLabelSize(item.displayLabel, selected: true)
-            )
-        }
-        return markerLabelLayout(
-            requests: requests,
-            obstacles: pathObstacles,
-            imageSize: imageSize
-        )
-    }
-
-    func cloudMarkerLabelPlacements(
-        for items: [CloudRegionItem],
-        selectedIndices: Set<Int>,
-        imageSize: CGSize
-    ) -> [Int: ArtifactMarkerLabelPlacement] {
-        cloudMarkerLabelLayout(
-            for: items,
-            selectedIndices: selectedIndices,
-            imageSize: imageSize
-        ).placements
-    }
-
-    func cloudMarkerLabelLayout(
-        for items: [CloudRegionItem],
-        selectedIndices: Set<Int>,
-        imageSize: CGSize
-    ) -> MarkerLabelLayout {
-        guard imageSize.width.isFinite,
-              imageSize.height.isFinite,
-              imageSize.width > 0,
-              imageSize.height > 0
-        else {
-            return MarkerLabelLayout(placements: [:], omittedCount: 0, overflowPlacement: nil)
-        }
-        let obstacles = items.map {
-            cloudMarkerBounds($0, imageHeight: imageSize.height)
-                .insetBy(dx: -4, dy: -4)
-        }
-        let selectedItems = items.filter { selectedIndices.contains($0.index) }
-        let unselectedItems = items.filter { selectedIndices.contains($0.index) == false }
-        let requests = (selectedItems + unselectedItems).map { item in
-            let selected = selectedIndices.contains(item.index)
-            let bounds = cloudMarkerBounds(item, imageHeight: imageSize.height)
-            return MarkerLabelRequest(
-                index: item.index,
-                anchor: CGPoint(x: bounds.midX, y: bounds.minY + 4),
-                size: artifactLabelSize(item.displayLabel, selected: selected)
-            )
-        }
-        return markerLabelLayout(
-            requests: requests,
-            obstacles: obstacles,
-            imageSize: imageSize
-        )
-    }
-
-    private func markerLabelLayout(
-        requests: [MarkerLabelRequest],
-        obstacles: [CGRect],
-        imageSize: CGSize
-    ) -> MarkerLabelLayout {
-        var placements = markerLabelPlacements(
-            requests: requests,
-            obstacles: obstacles,
-            imageSize: imageSize
-        )
-        var omittedCount = requests.count - placements.count
-        guard omittedCount > 0 else {
-            return MarkerLabelLayout(
-                placements: placements,
-                omittedCount: 0,
-                overflowPlacement: nil
-            )
-        }
-
-        let overflowIndex = Int.min
-        while true {
-            let overflowRequest = MarkerLabelRequest(
-                index: overflowIndex,
-                anchor: CGPoint(x: imageSize.width, y: imageSize.height),
-                size: artifactLabelSize("+\(omittedCount)", selected: true)
-            )
-            if var overflowPlacement = markerLabelPlacements(
-                requests: [overflowRequest],
-                obstacles: obstacles,
-                imageSize: imageSize,
-                initialOccupiedRects: placements.values.map(\.rect)
-            )[overflowIndex] {
-                overflowPlacement.drawsLeader = false
-                return MarkerLabelLayout(
-                    placements: placements,
-                    omittedCount: omittedCount,
-                    overflowPlacement: overflowPlacement
-                )
-            }
-
-            // Preserve at least one real label so the summary never replaces the
-            // highest-priority candidate on a physically tiny canvas.
-            guard placements.count > 1,
-                  let lowestPriorityRequest = requests.reversed().first(where: {
-                      placements[$0.index] != nil
-                  })
-            else {
-                return MarkerLabelLayout(
-                    placements: placements,
-                    omittedCount: omittedCount,
-                    overflowPlacement: nil
-                )
-            }
-            placements.removeValue(forKey: lowestPriorityRequest.index)
-            omittedCount += 1
-        }
-    }
-
-    private func markerLabelPlacements(
-        requests: [MarkerLabelRequest],
-        obstacles: [CGRect],
-        imageSize: CGSize,
-        initialOccupiedRects: [CGRect] = []
-    ) -> [Int: ArtifactMarkerLabelPlacement] {
-        guard imageSize.width.isFinite,
-              imageSize.height.isFinite,
-              imageSize.width > 0,
-              imageSize.height > 0
-        else {
-            return [:]
-        }
-
-        let imageBounds = CGRect(origin: .zero, size: imageSize)
-        let margin = min(6, min(imageSize.width, imageSize.height) * 0.05)
-        let insetBounds = imageBounds.insetBy(dx: margin, dy: margin)
-
-        var occupiedRects = initialOccupiedRects
-        var placements: [Int: ArtifactMarkerLabelPlacement] = [:]
-        for request in requests {
-            let anchor = request.anchor
-            let labelSize = request.size
-            let safeBounds = insetBounds.width >= labelSize.width && insetBounds.height >= labelSize.height
-                ? insetBounds
-                : imageBounds
-            let candidates = artifactLabelCandidateRects(
-                anchor: anchor,
-                labelSize: labelSize,
-                bounds: safeBounds,
-                occupiedRects: occupiedRects
-            )
-
-            var bestRect: CGRect?
-            var bestScore = CGFloat.greatestFiniteMagnitude
-            for (candidateIndex, rect) in candidates.enumerated() {
-                let labelOverlap = occupiedRects.reduce(CGFloat.zero) {
-                    $0 + rectangleIntersectionArea($1, rect)
-                }
-                guard labelOverlap == 0 else {
-                    continue
-                }
-                let obstacleOverlap = obstacles.reduce(CGFloat.zero) {
-                    $0 + rectangleIntersectionArea($1, rect)
-                }
-                let anchorPenalty: CGFloat = rect.insetBy(dx: -2, dy: -2).contains(anchor) ? 10_000 : 0
-                if obstacleOverlap == 0, anchorPenalty == 0 {
-                    bestRect = rect
-                    break
-                }
-                let distance = hypot(rect.midX - anchor.x, rect.midY - anchor.y)
-                let score = obstacleOverlap * 25 + anchorPenalty +
-                    distance * 0.05 + CGFloat(candidateIndex) * 0.0001
-                if score < bestScore {
-                    bestScore = score
-                    bestRect = rect
-                }
-            }
-
-            guard let rect = bestRect else {
-                continue
-            }
-            let leaderDestination = nearestPoint(on: rect, to: anchor)
-            let drawsLeader = hypot(
-                leaderDestination.x - anchor.x,
-                leaderDestination.y - anchor.y
-            ) > 18
-            placements[request.index] = ArtifactMarkerLabelPlacement(
-                rect: rect,
-                anchor: anchor,
-                drawsLeader: drawsLeader
-            )
-            occupiedRects.append(rect)
-        }
-        return placements
-    }
-
-    private func artifactMarkerPoints(
-        _ item: ArtifactTrailItem,
-        imageHeight: CGFloat
-    ) -> [CGPoint] {
-        if item.path.count >= 2 {
-            return item.path.map {
-                CGPoint(x: CGFloat($0.x), y: imageHeight - CGFloat($0.y))
-            }
-        }
-        return [
-            CGPoint(x: CGFloat(item.x1), y: imageHeight - CGFloat(item.y1)),
-            CGPoint(x: CGFloat(item.x2), y: imageHeight - CGFloat(item.y2)),
-        ]
-    }
-
-    private func artifactLabelCandidateRects(
-        anchor: CGPoint,
-        labelSize: CGSize,
-        bounds: CGRect,
-        occupiedRects: [CGRect]
-    ) -> [CGRect] {
-        guard bounds.width >= labelSize.width, bounds.height >= labelSize.height else {
-            return []
-        }
-
-        var candidates: [CGRect] = []
-        var seenOrigins = Set<String>()
-        func appendCandidate(_ origin: CGPoint) {
-            let maximumX = bounds.maxX - labelSize.width
-            let maximumY = bounds.maxY - labelSize.height
-            let clampedOrigin = CGPoint(
-                x: min(max(origin.x, bounds.minX), maximumX),
-                y: min(max(origin.y, bounds.minY), maximumY)
-            )
-            let key = "\(Int((clampedOrigin.x * 10).rounded())):\(Int((clampedOrigin.y * 10).rounded()))"
-            guard seenOrigins.insert(key).inserted else {
-                return
-            }
-            candidates.append(CGRect(origin: clampedOrigin, size: labelSize))
-        }
-
-        for gap in [CGFloat(8), 18, 34, 58, 86, 120] {
-            let origins = [
-                CGPoint(x: anchor.x + gap, y: anchor.y - labelSize.height - gap),
-                CGPoint(x: anchor.x + gap, y: anchor.y + gap),
-                CGPoint(x: anchor.x - labelSize.width - gap, y: anchor.y - labelSize.height - gap),
-                CGPoint(x: anchor.x - labelSize.width - gap, y: anchor.y + gap),
-                CGPoint(x: anchor.x - labelSize.width * 0.5, y: anchor.y + gap),
-                CGPoint(x: anchor.x - labelSize.width * 0.5, y: anchor.y - labelSize.height - gap),
-                CGPoint(x: anchor.x + gap, y: anchor.y - labelSize.height * 0.5),
-                CGPoint(x: anchor.x - labelSize.width - gap, y: anchor.y - labelSize.height * 0.5),
-            ]
-            for origin in origins {
-                appendCandidate(origin)
-            }
-        }
-
-        let spacing: CGFloat = 4
-        for occupied in occupiedRects {
-            let alignedY = [
-                occupied.minY,
-                occupied.midY - labelSize.height * 0.5,
-                occupied.maxY - labelSize.height,
-            ]
-            for y in alignedY {
-                appendCandidate(CGPoint(x: occupied.maxX + spacing, y: y))
-                appendCandidate(CGPoint(x: occupied.minX - labelSize.width - spacing, y: y))
-            }
-            let alignedX = [
-                occupied.minX,
-                occupied.midX - labelSize.width * 0.5,
-                occupied.maxX - labelSize.width,
-            ]
-            for x in alignedX {
-                appendCandidate(CGPoint(x: x, y: occupied.maxY + spacing))
-                appendCandidate(CGPoint(x: x, y: occupied.minY - labelSize.height - spacing))
-            }
-        }
-
-        let columnCount = max(
-            1,
-            min(20, Int(floor((bounds.width + spacing) / (labelSize.width + spacing))))
-        )
-        let rowCount = max(
-            1,
-            min(20, Int(floor((bounds.height + spacing) / (labelSize.height + spacing))))
-        )
-        let horizontalSpan = max(0, bounds.width - labelSize.width)
-        let verticalSpan = max(0, bounds.height - labelSize.height)
-        var gridOrigins: [CGPoint] = []
-        gridOrigins.reserveCapacity(columnCount * rowCount)
-        for row in 0..<rowCount {
-            let y = rowCount == 1
-                ? bounds.midY - labelSize.height * 0.5
-                : bounds.minY + verticalSpan * CGFloat(row) / CGFloat(rowCount - 1)
-            for column in 0..<columnCount {
-                let x = columnCount == 1
-                    ? bounds.midX - labelSize.width * 0.5
-                    : bounds.minX + horizontalSpan * CGFloat(column) / CGFloat(columnCount - 1)
-                gridOrigins.append(CGPoint(x: x, y: y))
-            }
-        }
-        gridOrigins.sort { left, right in
-            let leftDistance = hypot(
-                left.x + labelSize.width * 0.5 - anchor.x,
-                left.y + labelSize.height * 0.5 - anchor.y
-            )
-            let rightDistance = hypot(
-                right.x + labelSize.width * 0.5 - anchor.x,
-                right.y + labelSize.height * 0.5 - anchor.y
-            )
-            if leftDistance != rightDistance {
-                return leftDistance < rightDistance
-            }
-            if left.y != right.y {
-                return left.y < right.y
-            }
-            return left.x < right.x
-        }
-        for origin in gridOrigins.prefix(80) {
-            appendCandidate(origin)
-        }
-        return candidates
-    }
-
-    private func rectangleIntersectionArea(_ lhs: CGRect, _ rhs: CGRect) -> CGFloat {
-        let intersection = lhs.intersection(rhs)
-        guard intersection.isNull == false, intersection.isEmpty == false else {
-            return 0
-        }
-        return intersection.width * intersection.height
-    }
-
-    private func nearestPoint(on rect: CGRect, to point: CGPoint) -> CGPoint {
-        CGPoint(
-            x: min(max(point.x, rect.minX), rect.maxX),
-            y: min(max(point.y, rect.minY), rect.maxY)
-        )
-    }
-
-    private func cloudMarkerBounds(_ item: CloudRegionItem, imageHeight: CGFloat) -> CGRect {
-        CGRect(
-            x: CGFloat(item.x),
-            y: imageHeight - CGFloat(item.y) - CGFloat(item.height),
-            width: CGFloat(item.width),
-            height: CGFloat(item.height)
-        )
-    }
-
-    private func drawCloudMarker(
-        _ item: CloudRegionItem,
-        selected: Bool,
-        imageHeight: CGFloat,
-        labelPlacement: ArtifactMarkerLabelPlacement?,
-        in context: CGContext
-    ) {
-        let color = CGColor(red: 0.25, green: 0.78, blue: 1.0, alpha: 1.0)
-        let bounds = cloudMarkerBounds(item, imageHeight: imageHeight)
-        context.saveGState()
-        context.setFillColor(color.copy(alpha: selected ? 0.18 : 0.06) ?? color)
-        for mask in item.maskRects {
-            context.fill(CGRect(
-                x: CGFloat(mask.x),
-                y: imageHeight - CGFloat(mask.y) - CGFloat(mask.height),
-                width: CGFloat(mask.width),
-                height: CGFloat(mask.height)
-            ))
-        }
-        context.setStrokeColor(color.copy(alpha: selected ? 0.96 : 0.28) ?? color)
-        context.setLineWidth(selected ? 4.0 : 2.0)
-        context.stroke(bounds)
-        if let labelPlacement {
-            if labelPlacement.drawsLeader {
-                let destination = nearestPoint(on: labelPlacement.rect, to: labelPlacement.anchor)
-                context.setStrokeColor(color.copy(alpha: selected ? 0.82 : 0.42) ?? color)
-                context.setLineWidth(selected ? 1.5 : 1.0)
-                context.move(to: labelPlacement.anchor)
-                context.addLine(to: destination)
-                context.strokePath()
-            }
-            drawArtifactLabel(
-                item.displayLabel,
-                color: color,
-                selected: selected,
-                rect: labelPlacement.rect,
-                in: context
-            )
-        }
-        context.restoreGState()
-    }
-
-    private func drawArtifactMarker(
-        _ item: ArtifactTrailItem,
-        selected: Bool,
-        imageHeight: CGFloat,
-        labelPlacement: ArtifactMarkerLabelPlacement?,
-        in context: CGContext
-    ) {
-        let color = artifactMarkerColor(item.kind)
-        let markerPoints = artifactMarkerPoints(item, imageHeight: imageHeight)
-        guard let firstPoint = markerPoints.first, let lastPoint = markerPoints.last else {
-            return
-        }
-        let lineWidth = max(2.0, CGFloat(item.width))
-        let alpha: CGFloat = selected ? 0.96 : 0.18
-        let haloAlpha: CGFloat = selected ? 0.34 : 0.08
-
-        context.saveGState()
-        context.setLineCap(.round)
-        context.setLineJoin(.round)
-
-        context.setStrokeColor(color.copy(alpha: haloAlpha) ?? color)
-        context.setLineWidth(lineWidth + (selected ? 12 : 5))
-        context.addLines(between: markerPoints)
-        context.strokePath()
-
-        context.setStrokeColor(color.copy(alpha: alpha) ?? color)
-        context.setLineWidth(selected ? 3.5 : 1.5)
-        context.addLines(between: markerPoints)
-        context.strokePath()
-
-        context.setFillColor(color.copy(alpha: selected ? 0.90 : 0.25) ?? color)
-        context.fillEllipse(in: CGRect(x: firstPoint.x - 4, y: firstPoint.y - 4, width: 8, height: 8))
-        context.setStrokeColor(color.copy(alpha: alpha) ?? color)
-        context.setLineWidth(selected ? 2.0 : 1.0)
-        context.strokeEllipse(in: CGRect(x: lastPoint.x - 5, y: lastPoint.y - 5, width: 10, height: 10))
-        if selected, let labelPlacement {
-            if labelPlacement.drawsLeader {
-                let destination = nearestPoint(on: labelPlacement.rect, to: labelPlacement.anchor)
-                context.setStrokeColor(color.copy(alpha: 0.82) ?? color)
-                context.setLineWidth(1.5)
-                context.move(to: labelPlacement.anchor)
-                context.addLine(to: destination)
-                context.strokePath()
-            }
-            drawArtifactLabel(
-                item.displayLabel,
-                color: color,
-                selected: true,
-                rect: labelPlacement.rect,
-                in: context
-            )
-        }
-        context.restoreGState()
-    }
-
-    private func drawArtifactLabel(
-        _ text: String,
-        color: CGColor,
-        selected: Bool,
-        x: CGFloat,
-        y: CGFloat,
-        in context: CGContext
-    ) {
-        let labelSize = artifactLabelSize(text, selected: selected)
-        let rect = CGRect(
-            x: x + 8,
-            y: y - labelSize.height - 8,
-            width: labelSize.width,
-            height: labelSize.height
-        )
-        drawArtifactLabel(text, color: color, selected: selected, rect: rect, in: context)
-    }
-
-    private func drawArtifactLabel(
-        _ text: String,
-        color: CGColor,
-        selected: Bool,
-        rect: CGRect,
-        in context: CGContext
-    ) {
-        guard let labelImage = makeArtifactLabelImage(text, color: color, selected: selected) else {
-            return
-        }
-
-        context.saveGState()
-        context.setBlendMode(.normal)
-        context.draw(labelImage, in: rect)
-        context.restoreGState()
-    }
-
-    private func drawMarkerOverflowSummary(_ layout: MarkerLabelLayout, in context: CGContext) {
-        guard let text = layout.overflowText,
-              let placement = layout.overflowPlacement
-        else {
-            return
-        }
-        drawArtifactLabel(
-            text,
-            color: CGColor(gray: 0.92, alpha: 1.0),
-            selected: true,
-            rect: placement.rect,
-            in: context
-        )
-    }
-
-    func makeArtifactLabelImage(_ text: String, color: CGColor, selected: Bool) -> CGImage? {
-        let labelSize = artifactLabelSize(text, selected: selected)
-        let labelWidth = Int(labelSize.width)
-        let labelHeight = Int(labelSize.height)
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let labelContext = CGContext(
-                  data: nil,
-                  width: labelWidth,
-                  height: labelHeight,
-                  bitsPerComponent: 8,
-                  bytesPerRow: 0,
-                  space: colorSpace,
-                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              )
-        else {
-            return nil
-        }
-        drawArtifactLabelContents(
-            text,
-            color: color,
-            selected: selected,
-            bounds: CGRect(origin: .zero, size: labelSize),
-            in: labelContext
-        )
-        return labelContext.makeImage()
-    }
-
-    private func artifactLabelSize(_ text: String, selected: Bool) -> CGSize {
-        let fontSize: CGFloat = selected ? 22 : 16
-        let labelWidth = Int(ceil(max(42, CGFloat(text.count) * fontSize * 0.62 + 14)))
-        let labelHeight = Int(ceil(fontSize + 10))
-        return CGSize(width: labelWidth, height: labelHeight)
-    }
-
-    private func drawArtifactLabelContents(
-        _ text: String,
-        color: CGColor,
-        selected: Bool,
-        bounds: CGRect,
-        in context: CGContext
-    ) {
-        let fontSize: CGFloat = selected ? 22 : 16
-        let backgroundAlpha: CGFloat = selected ? 0.78 : 0.36
-        let textAlpha: CGFloat = selected ? 1.0 : 0.55
-        let lineWidth: CGFloat = selected ? 2.0 : 1.0
-        let pathBounds = bounds.insetBy(dx: lineWidth * 0.5, dy: lineWidth * 0.5)
-        let backgroundPath = CGPath(roundedRect: pathBounds, cornerWidth: 5, cornerHeight: 5, transform: nil)
-        context.setFillColor(CGColor(gray: 0.0, alpha: backgroundAlpha))
-        context.addPath(backgroundPath)
-        context.fillPath()
-        context.setStrokeColor(color.copy(alpha: selected ? 0.96 : 0.35) ?? color)
-        context.setLineWidth(lineWidth)
-        context.addPath(backgroundPath)
-        context.strokePath()
-
-        let textColor = selected ? CGColor(gray: 1.0, alpha: textAlpha) : (color.copy(alpha: textAlpha) ?? color)
-        let font = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, fontSize, nil)
-        let characters = Array(text.utf16)
-        var glyphs = Array(repeating: CGGlyph(), count: characters.count)
-        var advances = Array(repeating: CGSize.zero, count: characters.count)
-        guard CTFontGetGlyphsForCharacters(font, characters, &glyphs, characters.count) else {
-            return
-        }
-        CTFontGetAdvancesForGlyphs(font, .horizontal, glyphs, &advances, glyphs.count)
-        let textY = max(3, (bounds.height - fontSize) * 0.5 + 2)
-        var cursorX = bounds.minX + 7
-        context.setFillColor(textColor)
-        for index in glyphs.indices {
-            if let glyphPath = CTFontCreatePathForGlyph(font, glyphs[index], nil) {
-                var transform = CGAffineTransform(
-                    translationX: cursorX,
-                    y: bounds.minY + textY
-                )
-                if let positionedPath = glyphPath.copy(using: &transform) {
-                    context.addPath(positionedPath)
-                }
-            }
-            cursorX += advances[index].width
-        }
-        context.fillPath()
-    }
-
-    private func artifactMarkerColor(_ kind: String) -> CGColor {
-        switch kind {
-        case "airplane":
-            return CGColor(red: 0.20, green: 0.62, blue: 1.0, alpha: 1.0)
-        case "drone":
-            return CGColor(red: 1.0, green: 0.62, blue: 0.05, alpha: 1.0)
-        case "satellite":
-            return CGColor(red: 0.15, green: 0.82, blue: 0.92, alpha: 1.0)
-        case "meteor":
-            return CGColor(red: 0.20, green: 0.90, blue: 0.35, alpha: 1.0)
-        default:
-            return CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
-        }
-    }
-
-}
-
-private actor LayerPreviewWorker {
-    func render(_ body: @Sendable () throws -> Void) throws {
-        try Task.checkCancellation()
-        try body()
-    }
 }

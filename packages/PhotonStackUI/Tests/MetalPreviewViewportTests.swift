@@ -66,6 +66,14 @@ func viewportSamplesOriginalCornersAndBuildsMips() async throws {
     let viewport = try #require(view.subviews.first as? MetalPreviewViewport)
     #expect(viewport.hitTest(CGPoint(x: 50, y: 50)) == nil)
     #expect(viewport.frame.width <= 640)
+    let original = view.displayedPixels
+    view.setMemoryPressure(true)
+    #expect(view.subviews.isEmpty)
+    #expect(view.displayedPixels === original)
+    view.setMemoryPressure(false)
+    let restored = ContinuousClock.now + .seconds(3)
+    while view.subviews.isEmpty && ContinuousClock.now < restored { try await Task.sleep(for: .milliseconds(20)) }
+    #expect(view.subviews.first is MetalPreviewViewport)
     view.alignmentStars = [CGPoint(x: 0.5, y: 0.5)]
     #expect(view.subviews.isEmpty)
     view.alignmentStars = []

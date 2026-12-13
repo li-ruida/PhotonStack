@@ -4,6 +4,7 @@ import CoreImage
 import Darwin
 import ImageIO
 import PhotonStackAppCore
+import PhotonStackProcessing
 import SwiftUI
 
 enum NativePreviewZoom {
@@ -183,6 +184,17 @@ actor NativePreviewImageLoader {
         let url: URL
         let resolution: NativePreviewResolution
     }
+    private var pressureMonitor: PreviewMemoryMonitor?
+    private var underPressure = false
+
+    func setMemoryPressure(_ active: Bool) {
+        underPressure = active
+        if active {
+            entries.removeAll()
+            order.removeAll()
+        }
+    }
+
     private var entries: [Key: Entry] = [:]
     private var order: [Key] = []
     // Keep one native 61 MP RGBA8 preview on smaller machines, and two on
@@ -196,6 +208,14 @@ actor NativePreviewImageLoader {
 
     func loadFrame(_ url: URL, resolution: NativePreviewResolution) throws -> NativePreviewFrame? {
         try Task.checkCancellation()
+        if pressureMonitor == nil {
+            pressureMonitor = PreviewMemoryMonitor { [weak self] active in
+                Task {
+                    await self?.setMemoryPressure(active)
+                    if active { await EngineCurvePreview.clearCachedSourceAsync() }
+                }
+            }
+        }
         let key = Key(url: url, resolution: resolution)
         guard let version = PreviewFileVersion(url.path) else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
@@ -209,7 +229,7 @@ actor NativePreviewImageLoader {
         guard version == PreviewFileVersion(url.path) else { return nil }
         let entry = Entry(frame: frame, version: version)
         entries.removeValue(forKey: key); order.removeAll { $0 == key }
-        if entry.cost <= byteLimit {
+        if !underPressure, entry.cost <= byteLimit {
             entries[key] = entry; order.append(key)
             while order.count > 2 || entries.values.reduce(0, { $0 + $1.cost }) > byteLimit {
                 entries.removeValue(forKey: order.removeFirst())
@@ -231,6 +251,15 @@ final class NativePreviewImageView: NSImageView {
     var displayedPixels: CGImage? {
         didSet { if oldValue !== displayedPixels { prepareViewport() } }
     }
+    private var pressureMonitor: PreviewMemoryMonitor?
+    private var underPressure = false
+
+    func setMemoryPressure(_ active: Bool) {
+        guard active != underPressure else { return }
+        underPressure = active
+        prepareViewport()
+    }
+
     private var viewport: MetalPreviewViewport?
     private var upload: Task<Void, Never>?
 
@@ -252,6 +281,12 @@ final class NativePreviewImageView: NSImageView {
         needsDisplay = true
         guard window != nil, canvasInteraction != nil, alignmentStars.isEmpty,
               let pixels = displayedPixels, max(pixels.width, pixels.height) >= 1024 else { return }
+        if pressureMonitor == nil {
+            pressureMonitor = PreviewMemoryMonitor { [weak self] active in
+                MainActor.assumeIsolated { self?.setMemoryPressure(active) }
+            }
+        }
+        guard !underPressure else { return }
         upload = Task { [weak self] in
             // Avoid an upload for each intermediate frame during rapid selection.
             try? await Task.sleep(for: .milliseconds(55))

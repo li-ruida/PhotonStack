@@ -40,3 +40,18 @@ Use `tools/scripts/test-swift.sh` with its isolated settings and scratch directo
 The workflow can relinquish an aligned RGBA allocation to `SpillWriter`. It encodes independent 65,536-pixel blocks into one scratch block and compacts them into the original allocation. Shared references remain read-only. A 256-pixel patch retains all low 24 color bits, a common high byte per channel, coverage codes and an exact exception table. Raw patches and entire raw blocks bypass expansion. Block offsets have run-local lifetime. Never use this codec for project interchange.
 
 The reader accounts for retained decoded windows separately from the transient per-worker block. Corrupt offsets, incomplete patches and short reads fail the stage. Tests compare arbitrary float bit patterns, exceptional coverage, unaligned strip boundaries, raw blocks and truncated files, including a sanitizer run.
+
+### Reference comparisons on Apple M5 Pro
+
+One Release run per configuration with the same M31 light sequence and automatic backend. The comparison uses the owned-buffer codec in `cc6cf09`. These observations are workload-specific. Wall time includes validation, I/O, stack and development.
+
+| Lights | Selected | Reference / candidate seconds | Reference / candidate peak resident GiB | Reference / candidate sampled spill GiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 30 | 6.22 / 6.30 | 6.96 / 6.87 | 0 / 0 |
+| 64 | 57 | 10.16 / 8.97 | 9.97 / 9.66 | 3.63 / 2.26 |
+| 272 | 251 | 50.37 / 40.09 | 10.19 / 10.20 | 29.53 / 17.54 |
+| 711 | 654 | 135.70 / 107.00 | 10.85 / 10.38 | 83.92 / 49.48 |
+
+Every frame report and output image digest matched. Longer runs benefit from reduced spill size. The smallest sequence fits in memory and showed no end-to-end gain.
+
+`runWindows` reserves one scratch workspace per active lane for the duration of an image pass. Nonlocal RGB denoising computes the reflected border once per tile, reuses the 60 edge arrays and copies the central output region only. A separate comparison with the reference code used one and six workers on 1×5, 129×116 and 547×534 inputs, including partial patches and fractional masks. Both modes produced byte-identical floats.

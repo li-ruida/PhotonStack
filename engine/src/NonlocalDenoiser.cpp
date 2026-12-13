@@ -1,3 +1,4 @@
+#include "photonstack/Runtime/WindowScheduler.hpp"
 #include "photonstack/ParallelRanges.hpp"
 #include "photonstack/NonlocalDenoiser.hpp"
 #include <algorithm>
@@ -35,32 +36,41 @@ bool completeFinite(const ImageBuffer& a) {
 ImageBuffer conservativeRGB(const ImageBuffer& image, const ImageBuffer& blend,
                            const NonlocalDenoiseOptions& options, double weightSum) {
     ImageBuffer output = image;
-    constexpr std::size_t tile = 128, halo = 16;
     struct Edge { int dx, dy; std::vector<double> weights; };
-    const auto sample = [&image](std::int64_t x, std::int64_t y, int c) {
-        return double(image.pixels[(std::size_t(reflect(y, image.height)) * image.width +
-                                    reflect(x, image.width)) * image.channels + c]);
+    struct Scratch {
+        std::vector<std::array<double, 3>> rgb, result;
+        std::vector<std::array<float, 3>> reflected;
+        std::vector<double> mask, degree, integral;
+        std::array<Edge, 60> edges;
     };
-    const auto columns = (std::size_t(image.width) + tile - 1) / tile;
-    const auto rows = (std::size_t(image.height) + tile - 1) / tile;
-    const detail::ScopedRangeWorkerLimit memoryLimit(std::max<std::size_t>(1, detail::workingMemoryBudget() / (20ULL << 20)));
-    detail::parallelRanges(rows * columns, 1, [&](std::size_t first, std::size_t last) {
-        for (auto block = first; block < last; ++block) {
-            const auto ty = block / columns * tile, tx = block % columns * tile;
-            const auto right = std::min(tx + tile, std::size_t(image.width));
-            const auto bottom = std::min(ty + tile, std::size_t(image.height));
+    const image::TileLayout layout(image.width, image.height, 128, 128, 16);
+    runtime::runWindows<Scratch>(layout, 20ULL << 20, detail::workingMemoryBudget(),
+        [&](image::Window window, Scratch& scratch) {
+            const std::size_t tx = window.output.x, ty = window.output.y;
+            const auto right = tx + window.output.width, bottom = ty + window.output.height;
             bool active = false;
             for (auto y = ty; y < bottom && !active; ++y)
                 for (auto x = tx; x < right; ++x)
                     active |= blend.pixels[(y * image.width + x) * blend.channels] > 0;
-            if (!active) continue;
-            const auto x0 = tx > halo ? tx - halo : 0, y0 = ty > halo ? ty - halo : 0;
-            const auto x1 = std::min(right + halo, std::size_t(image.width));
-            const auto y1 = std::min(bottom + halo, std::size_t(image.height));
-            const int width = static_cast<int>(x1 - x0), height = static_cast<int>(y1 - y0);
+            if (!active) return;
+            const std::size_t x0 = window.input.x, y0 = window.input.y;
+            const int width = int(window.input.width), height = int(window.input.height);
             const auto count = std::size_t(width) * height;
-            std::vector<std::array<double, 3>> rgb(count), result(count);
-            std::vector<double> mask(count), degree(count, 1);
+            auto& [rgb, result, reflected, mask, degree, integral, edges] = scratch;
+            rgb.resize(count);
+            mask.resize(count);
+            degree.assign(count, 1);
+            // The search radius is five and patch radius is three. Reflect
+            // the neighborhood once, keeping the original float precision.
+            const auto pitch = std::size_t(width) + 16;
+            reflected.resize((height + 16) * pitch);
+            for (int y = 0; y < height + 16; ++y) {
+                const auto row = std::size_t(reflect(std::int64_t(y0) + y - 8, image.height)) * image.width;
+                for (int x = 0; x < width + 16; ++x) {
+                    const auto source = (row + reflect(std::int64_t(x0) + x - 8, image.width)) * image.channels;
+                    std::copy_n(image.pixels.data() + source, 3, reflected[y * pitch + x].data());
+                }
+            }
             for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
                 const auto i = std::size_t(y) * width + x;
                 const auto pixel = (y0 + y) * image.width + x0 + x;
@@ -68,10 +78,9 @@ ImageBuffer conservativeRGB(const ImageBuffer& image, const ImageBuffer& blend,
                 mask[i] = blend.pixels[pixel * blend.channels];
             }
             result = rgb;
-            std::vector<Edge> edges;
-            edges.reserve(60);
+            std::size_t edgeIndex = 0;
             const auto stride = std::size_t(width) + 7;
-            std::vector<double> integral((height + 7) * stride);
+            integral.resize((height + 7) * stride);
             // Each undirected edge is evaluated once. Degrees include all
             // incident edges, even when the blend map blocks their transfer.
             for (int dy = 0; dy <= 5; ++dy) for (int dx = -5; dx <= 5; ++dx) {
@@ -80,17 +89,21 @@ ImageBuffer conservativeRGB(const ImageBuffer& image, const ImageBuffer& blend,
                 for (int y = 0; y < height + 6; ++y) {
                     double row = 0;
                     for (int x = 0; x < width + 6; ++x) {
-                        const auto gx = std::int64_t(x0) + x - 3, gy = std::int64_t(y0) + y - 3;
+                        const auto& a = reflected[(y + 5) * pitch + x + 5];
+                        const auto& b = reflected[(y + 5 + dy) * pitch + (x + 5 + dx)];
                         double distance = 0;
                         for (int c = 0; c < 3; ++c) {
-                            const double d = sample(gx + dx, gy + dy, c) - sample(gx, gy, c);
+                            const double d = double(b[c]) - double(a[c]);
                             distance += options.luminanceWeights[c] * d * d;
                         }
                         row += weightSum * distance;
                         integral[(y + 1) * stride + x + 1] = integral[y * stride + x + 1] + row;
                     }
                 }
-                Edge edge{dx, dy, std::vector<double>(count)};
+                auto& edge = edges[edgeIndex++];
+                edge.dx = dx;
+                edge.dy = dy;
+                edge.weights.resize(count);
                 for (int y = 0; y < height - dy; ++y)
                     for (int x = std::max(0, -dx); x < std::min(width, width - dx); ++x) {
                         const auto i = std::size_t(y) * width + x;
@@ -104,7 +117,6 @@ ImageBuffer conservativeRGB(const ImageBuffer& image, const ImageBuffer& blend,
                         degree[i] += weight;
                         degree[j] += weight;
                     }
-                edges.push_back(std::move(edge));
             }
             // q_ij is symmetric and sum_j(q_ij) <= mask_i <= 1. Thus each
             // output is a convex combination, with no transfer into a protected
@@ -129,8 +141,7 @@ ImageBuffer conservativeRGB(const ImageBuffer& image, const ImageBuffer& blend,
                 const auto pixel = (y * image.width + x) * image.channels;
                 for (int c = 0; c < 3; ++c) output.pixels[pixel + c] = static_cast<float>(result[i][c]);
             }
-        }
-    });
+        });
     return output;
 }
 }
@@ -160,29 +171,33 @@ NonlocalDenoiseResult NonlocalDenoiser::apply(const ImageBuffer& image, const Im
             return error("Blend map must be grayscale with weights in [0,1]");
     }
     NonlocalDenoiseResult result;
-    result.image = image;
     result.ok = true;
-    if (options.h == 0) return result;
+    if (options.h == 0) { result.image = image; return result; }
     if (options.mode == NonlocalDenoiseMode::ConservativeRGB) {
         result.image = conservativeRGB(image, blend, options, totalWeight);
         return result;
     }
-    constexpr std::size_t tile = 128;
-    const auto columns = (std::size_t(image.width) + tile - 1) / tile;
-    const auto rows = (std::size_t(image.height) + tile - 1) / tile;
-    const detail::ScopedRangeWorkerLimit memoryLimit(std::max<std::size_t>(1, detail::workingMemoryBudget() / (4ULL << 20)));
-    detail::parallelRanges(rows * columns, 1, [&](std::size_t first, std::size_t last) {
-        for (auto block = first; block < last; ++block) {
-            const auto ty = block / columns * tile, tx = block % columns * tile;
-            const auto w = std::min(tile, image.width - tx), h = std::min(tile, image.height - ty);
+    result.image = image;
+    struct Scratch {
+        std::vector<std::array<double, 3>> rgb, accum;
+        std::vector<double> luminance, norm, integral;
+    };
+    const image::TileLayout layout(image.width, image.height, 128, 128);
+    runtime::runWindows<Scratch>(layout, 4ULL << 20, detail::workingMemoryBudget(),
+        [&](image::Window window, Scratch& scratch) {
+            const std::size_t tx = window.output.x, ty = window.output.y;
+            const std::size_t w = window.output.width, h = window.output.height;
             bool active = false;
             for (std::size_t y = 0; y < h && !active; ++y)
                 for (std::size_t x = 0; x < w; ++x)
                     active |= blend.pixels[((ty + y) * image.width + tx + x) * blend.channels] > 0;
-            if (!active) continue;
+            if (!active) return;
             const auto ew = w + 16, eh = h + 16;
-            std::vector<std::array<double, 3>> rgb(ew * eh), accum(w * h);
-            std::vector<double> luminance(ew * eh), norm(w * h, 1);
+            auto& [rgb, accum, luminance, norm, integral] = scratch;
+            rgb.resize(ew * eh);
+            accum.resize(w * h);
+            luminance.assign(ew * eh, 0);
+            norm.assign(w * h, 1);
             for (std::size_t y = 0; y < eh; ++y) {
                 for (std::size_t x = 0; x < ew; ++x) {
                     const auto source = (std::size_t(reflect(std::int64_t(ty + y) - 8, image.height)) * image.width +
@@ -198,7 +213,7 @@ NonlocalDenoiseResult NonlocalDenoiser::apply(const ImageBuffer& image, const Im
             // Summed-area squared differences make each patch query constant
             // time. Local tiles bound both memory and cancellation error.
             const auto stride = w + 7;
-            std::vector<double> integral((h + 7) * stride);
+            integral.resize((h + 7) * stride);
             for (int dy = -5; dy <= 5; ++dy) {
                 for (int dx = -5; dx <= 5; ++dx) {
                     if (dx == 0 && dy == 0) continue;
@@ -240,8 +255,7 @@ NonlocalDenoiseResult NonlocalDenoiser::apply(const ImageBuffer& image, const Im
                     }
                 }
             }
-        }
-    });
+        });
     return result;
 }
 } // namespace photonstack

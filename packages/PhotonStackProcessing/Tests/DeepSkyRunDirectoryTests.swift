@@ -11,7 +11,10 @@ import Testing
     let files = FileManager.default
     try files.createDirectory(at: first.output, withIntermediateDirectories: false)
     let cache = first.output.appendingPathComponent("analysis-cache.bin")
-    try Data([1]).write(to: cache)
+    try Data(repeating: 1, count: 80).write(to: cache)
+    let partial = try await DeepSkyRunDirectory.prepare(in: root, recipe: recipe, backend: .cpu, previous: nil)
+    #expect(partial.candidate == nil)
+    try Data(repeating: 1, count: 65).write(to: cache.appendingPathExtension("sha256"))
     let retry = try await DeepSkyRunDirectory.prepare(in: root, recipe: recipe + "stack.sigma-low \"3\"\n",
                                                      backend: .cpu, previous: nil)
     #expect(retry.output != first.output)

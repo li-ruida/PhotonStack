@@ -43,7 +43,10 @@ public struct DeepSkyRunDirectory: Sendable {
         guard let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey,
                                                              .contentModificationDateKey, .fileSizeKey]),
               info.isRegularFile == true, info.isSymbolicLink != true,
-              let size = info.fileSize, size > 0, size <= 768 << 20 else { return nil }
+              let size = info.fileSize, size >= 80, size <= 768 << 20,
+              let digest = try? file.appendingPathExtension("sha256")
+                .resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              digest.isRegularFile == true, digest.isSymbolicLink != true, digest.fileSize == 65 else { return nil }
         return info.contentModificationDate
     }
 }

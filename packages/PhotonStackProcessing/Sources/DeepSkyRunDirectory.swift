@@ -27,11 +27,12 @@ public struct DeepSkyRunDirectory: Sendable {
                   folder.isDirectory == true, folder.isSymbolicLink != true else { continue }
             let file = run.appendingPathComponent("analysis-cache.bin")
             guard let date = modificationDate(file) else { continue }
-            if newest == nil || date > newest!.date { newest = (file, date) }
+            if date > (newest?.date ?? .distantPast) { newest = (file, date) }
         }
         if let previous, !previous.isEmpty {
             let url = URL(fileURLWithPath: previous)
-            if let date = modificationDate(url), newest == nil || date > newest!.date {
+            // Preserve the recorded spelling on ties (including /var vs /private/var).
+            if let date = modificationDate(url), date >= (newest?.date ?? .distantPast) {
                 newest = (url, date)
             }
         }

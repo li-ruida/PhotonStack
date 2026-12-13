@@ -91,3 +91,15 @@ private actor ExecutionOrder {
     try await ProcessingScheduler.shared.run(.sequence) {}
 }
 #endif
+
+@Test func sequenceAdmissionUsesRealCommandAndSubcommandNames() {
+    typealias Work = ProcessingScheduler.Work
+    for command in ["frequency-stack", "mosaic", "master", "sensor-master-build", "calibration-resume",
+                    "ser-extract", "time-series", "narrowband-stack"] {
+        #expect(Work([command]) == .sequence)
+    }
+    #expect(Work(["artifacts", "clean-sequence"]) == .sequence)
+    #expect(Work(["artifacts", "detect"]) == .image)
+    #expect(Work(["develop"]) == .image)
+    #expect(Work(["ser-inspect"]) == .interactive)
+}

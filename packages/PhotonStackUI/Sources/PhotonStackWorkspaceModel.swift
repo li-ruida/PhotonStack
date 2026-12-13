@@ -6157,7 +6157,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 .flatMap { artifact -> ProcessingArtifact? in
                     let outputs = Array(artifact.outputURLs.prefix(lights.count))
                     guard outputs.count == lights.count,
-                          outputs.allSatisfy(Self.isUsableCachedOutput),
+                          outputs.allSatisfy(CachedImage.isUsable),
                           self.registeredArtifactMatches(artifact, lights: lights)
                     else {
                         return nil
@@ -6780,9 +6780,13 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
 
     private func mosaicInputSignature(_ panels: [PhotonStackAsset]) -> String {
         panels.map { panel in
-            let frames = panel.mosaicFolder?.frames ?? [panel.originalURL]
-            return stableDigest(frames.map { "\($0.path)|\(fileSignature($0))" }.joined(separator: "\n"))
+            MosaicPanelProcessor.sourceKey(panel.mosaicFolder?.frames ?? [panel.originalURL])
         }.joined(separator: ",")
+    }
+
+    private func mosaicGraph(signature: String) -> MosaicGraph {
+        MosaicGraph(panels: signature.components(separatedBy: ","), engine: cacheBuildIdentity,
+                    backend: computeBackend, stitch: mosaicStitchParameters, previewWidth: parameters.mosaicPreviewWidth)
     }
 
     private func preparedMosaicInputs(_ panels: [PhotonStackAsset], progressEnd: Double = 0) async throws -> [URL] {
@@ -6814,46 +6818,18 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     private func preparedPanelMaster(_ group: MosaicPanelFolder, panel: PhotonStackAsset, index: Int, count: Int) async throws -> URL {
-        let fm = FileManager.default
-        if let missing = group.frames.first(where: { !fm.isReadableFile(atPath: $0.path) }) {
-            throw PhotonStackAppCore.WorkflowError("找不到原片 / Missing frame\n\(missing.path)")
-        }
-        let scientific = group.frames.allSatisfy { [.fits, .raw].contains(AssetKind.detect(from: $0)) }
         let fingerprint = mosaicInputSignature([panel])
-        let key = stableDigest([cacheBuildIdentity, computeBackend.rawValue, fingerprint].joined(separator: "|"))
-        let root = (currentProjectDirectory?.appendingPathComponent("processing") ?? previewDirectory)
-            .appendingPathComponent("mosaic-panels", isDirectory: true)
-        let output = root.appendingPathComponent(key).appendingPathExtension(scientific ? "fits" : "tiff")
-        if Self.isUsableCachedOutput(output) { return output }
-
+        guard let key = mosaicGraph(signature: fingerprint).panelKey(0) else { throw DeepSkyRecipeError.invalidReport }
+        let root = deepSkyWorkingDirectory.appendingPathComponent("mosaic-panels", isDirectory: true)
+        let plan = MosaicPanelProcessor(frames: group.frames, root: root, key: key, fingerprint: fingerprint)
+        if let hit = try await plan.cachedMaster() { return hit }
+        try Task.checkCancellation()
         let status = language == .simplifiedChinese ? "正在堆栈天区" : "Stacking panel"
         stackingMosaicPanel = "\(status) \(index + 1)/\(count) · \(panel.displayName) (\(group.frames.count))"
         defer { stackingMosaicPanel = nil }
-        let staging = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: staging) }
-        let master: URL
-        if scientific && group.frames.count >= 3 {
-            if deepSkySchema == nil { deepSkySchema = try await processingService.deepSkySchema() }
-            guard let schema = deepSkySchema else { throw DeepSkyRecipeError.unsupportedVersion }
-            let recipe = try DeepSkySettings().recipe(schema: schema, inputs: group.frames)
-            let recipeURL = staging.appendingPathComponent("recipe.txt")
-            try recipe.write(to: recipeURL, atomically: true, encoding: .utf8)
-            let report = try await processingService.deepSky(recipe: recipeURL, outputDirectory: staging.appendingPathComponent("run"),
-                analyzeOnly: false, analysisWorkers: analysisWorkerCount, stackWorkers: stackWorkerCount, computeBackend: computeBackend)
-            master = URL(fileURLWithPath: report.master)
-        } else {
-            master = staging.appendingPathComponent(output.lastPathComponent)
-            _ = try await processingService.stack(inputs: group.frames, output: master, method: .average, alignment: .similarity)
-        }
-        try Task.checkCancellation()
-        guard Self.isUsableCachedOutput(master) else { throw DeepSkyRecipeError.invalidReport }
-        guard fingerprint == mosaicInputSignature([panel]) else { throw DeepSkyRecipeError.inputsChanged }
-        // Same-volume rename publishes only complete masters, including on concurrent runs.
-        guard rename(master.path, output.path) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        return output
+        if plan.requiresRecipe && deepSkySchema == nil { deepSkySchema = try await processingService.deepSkySchema() }
+        return try await plan.render(using: processingService, schema: deepSkySchema, backend: computeBackend,
+                                     analysisWorkers: analysisWorkerCount, stackWorkers: stackWorkerCount)
     }
 
     public func runMosaic() async {
@@ -7068,20 +7044,15 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         }
     }
 
-    func inspectSER(_ input:URL,byteOrder:String) async throws -> SerSequenceInfo {
-        let result=try await processingService.runCLI(arguments:["ser-inspect","--input",input.path,"--byte-order",byteOrder])
-        let info=try JSONDecoder().decode(SerSequenceInfo.self,from:Data(result.standardOutput.utf8))
-        guard info.isValid,info.byteOrder==byteOrder,URL(fileURLWithPath:info.source).resolvingSymlinksInPath()==input.resolvingSymlinksInPath() else {throw ProcessingServiceError.invalidReport(command:"ser-inspect")}
-        return info
+    func inspectSER(_ input: URL, byteOrder: String) async throws -> SerSequenceInfo {
+        try await processingService.inspectSER(input, byteOrder: byteOrder)
     }
 
-    func startSERImport(_ options:SerImportOptions,output:URL) {
+    func startSERImport(_ options: SerImportOptions, output: URL) {
         launch {
-            await self.runJob(title:self.language == .simplifiedChinese ? "导入 SER 序列":"Import SER sequence",kind:.export) {
-                let info=try await self.inspectSER(options.input,byteOrder:options.byteOrder)
-                guard options.isValid(total:info.frames) else {throw ProcessingServiceError.invalidArguments("Choose a valid SER frame range.")}
-                _ = try await self.processingService.runCLI(arguments:["ser-extract"]+options.arguments+["--output-dir",output.path])
-                let count=try await SerImportProducts.verify(at:output,options:options)
+            let title = self.language == .simplifiedChinese ? "导入 SER 序列" : "Import SER sequence"
+            await self.runJob(title: title, kind: .export) {
+                let count = try await self.processingService.extractSER(options, into: output)
                 try Task.checkCancellation()
                 // Queue through the normal importer: in mosaic mode this folder is
                 // one panel; in the single-target workflow these are light frames.
@@ -10291,7 +10262,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                     $0.id == artifactID && $0.kind == .stackMaster
                 })?.previewURL
             }
-            .flatMap { Self.isUsableCachedOutput($0) ? $0 : nil }
+            .flatMap { CachedImage.isUsable($0) ? $0 : nil }
         let reusableArtifactOutput = artifactOutput.flatMap { output -> URL? in
             switch mode {
             case .preview:
@@ -10380,12 +10351,12 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 sourceInputs = Array(replayRegisteredSequence.outputs.prefix(expectedCount))
                 self.replayRegisteredSequence = nil
             } else if recordedInputs.count == expectedCount,
-                      recordedInputs.allSatisfy(Self.isUsableCachedOutput) {
+                      recordedInputs.allSatisfy(CachedImage.isUsable) {
                 sourceInputs = recordedInputs
             } else {
                 let artifactOutputs = Array(registeredArtifact.outputURLs.prefix(expectedCount))
                 if artifactOutputs.count == expectedCount,
-                   artifactOutputs.allSatisfy(Self.isUsableCachedOutput) {
+                   artifactOutputs.allSatisfy(CachedImage.isUsable) {
                     sourceInputs = artifactOutputs
                 } else {
                     let rebuiltOutputs = try await rebuildRegisteredSequenceInputs(
@@ -10400,7 +10371,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         } else if operation.parameters["calibrationLightIDs"] == nil,
                   recordedInputCount > 0,
                   recordedInputs.count == recordedInputCount,
-                  recordedInputs.allSatisfy(Self.isUsableCachedOutput) {
+                  recordedInputs.allSatisfy(CachedImage.isUsable) {
             sourceInputs = recordedInputs
         } else {
             let calibrationOperation = calibrationOperation(before: operation)
@@ -10719,7 +10690,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         guard resolvedOutput.path.hasPrefix(directoryPrefix) else {
             return false
         }
-        return isUsableCachedOutput(resolvedOutput)
+        return CachedImage.isUsable(resolvedOutput)
     }
 
     private static func outputExtension(_ pathExtension: String, matchesFormat format: String) -> Bool {
@@ -11770,7 +11741,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         _ = try await processingService.convert(input: input, output: output, options: workflow.exportOptions,
                                                rawOptions: workflow.parameters.rawProcessingOptions)
         try Task.checkCancellation()
-        guard Self.isUsableCachedOutput(output) else { throw PhotonStackAppCore.WorkflowError("导出结果不存在 / Export did not produce a result") }
+        guard CachedImage.isUsable(output) else { throw PhotonStackAppCore.WorkflowError("导出结果不存在 / Export did not produce a result") }
         return output
     }
 
@@ -12940,17 +12911,24 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         guard recorded["panelIDs"] == panels.map(\.id.uuidString).joined(separator: ","),
               mosaicStitchParameters.allSatisfy({ recorded[$0.key] == $0.value }) else { return (preview, false) }
         if recorded["panelSignature"] == signature { return (preview, true) }
+        // Legacy UI state can recognize its old generation key. New render
+        // requests always use the current graph and verify the panel receipt.
+        if let prior = recorded["panelSignature"], prior.split(separator: ",").first?.count ?? 0 <= 16 {
+            let legacy = panels.map { panel in
+                let frames = panel.mosaicFolder?.frames ?? [panel.originalURL]
+                return stableDigest(frames.map { "\($0.path)|\(fileSignature($0))" }.joined(separator: "\n"))
+            }.joined(separator: ",")
+            if prior == legacy { return (preview, true) }
+        }
         // Projects saved before folder stacking recorded the master paths and modification times.
         let legacy = recorded["panelSignature"]?.hasPrefix("/") == true && panels.allSatisfy { $0.mosaicFolder == nil }
         return (preview, legacy && recorded["panelSignature"] == inputSignature(panels.map(\.originalURL)))
     }
 
     private func makeCachedMosaicPreviewOutput(for panels: [PhotonStackAsset], signature: String? = nil) -> URL {
-        var settings = mosaicStitchParameters
-        settings["panels"] = signature ?? mosaicInputSignature(panels)
-        settings["previewWidth"] = String(parameters.mosaicPreviewWidth)
+        let graph = mosaicGraph(signature: signature ?? mosaicInputSignature(panels))
         return makeCachedPreviewOutput(prefix: "mosaic-preview", input: panels.first?.originalURL ?? previewDirectory,
-                                       parameters: settings)
+                                       parameters: ["node": graph.previewKey])
     }
 
     private func makeBatchOutputURL(for item: BatchQueueItem, parameters: [String: String]) throws -> URL {
@@ -12992,7 +12970,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     private func cachedResultIfAvailable(output: URL, command: String) -> ProcessingCommandResult? {
-        guard Self.isUsableCachedOutput(output), hasValidatedCacheReceipt(for: output) else {
+        guard CachedImage.isUsable(output), hasValidatedCacheReceipt(for: output) else {
             invalidateCacheReceipt(for: output)
             return nil
         }
@@ -13051,7 +13029,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     private func recordValidatedCacheOutput(_ output: URL, rawDecodeStatus: RawDecodeStatus? = nil) {
-        guard isManagedPreviewCacheOutput(output), Self.isUsableCachedOutput(output) else {
+        guard isManagedPreviewCacheOutput(output), CachedImage.isUsable(output) else {
             invalidateCacheReceipt(for: output)
             return
         }
@@ -13369,66 +13347,6 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         }
         try Task.checkCancellation()
         return result
-    }
-
-    nonisolated fileprivate static func isUsableCachedOutput(_ output: URL) -> Bool {
-        var isDirectory = ObjCBool(false)
-        guard FileManager.default.fileExists(atPath: output.path, isDirectory: &isDirectory),
-              isDirectory.boolValue == false,
-              let resourceValues = try? output.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-              resourceValues.isRegularFile == true,
-              resourceValues.isSymbolicLink != true,
-              let attributes = try? FileManager.default.attributesOfItem(atPath: output.path),
-              ((attributes[.size] as? NSNumber)?.int64Value ?? 0) > 0
-        else {
-            return false
-        }
-
-        let pathExtension = output.pathExtension.lowercased()
-        if ["fit", "fits", "fts"].contains(pathExtension) {
-            return isReadableFITS(output)
-        }
-        let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "tif", "tiff", "heic", "heif", "hif"]
-        guard imageExtensions.contains(pathExtension) else {
-            return true
-        }
-        guard let source = CGImageSourceCreateWithURL(output as CFURL, nil),
-              CGImageSourceGetCount(source) > 0
-        else {
-            return false
-        }
-        let validationOptions = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: 8,
-            kCGImageSourceShouldCacheImmediately: true,
-        ] as CFDictionary
-        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, validationOptions) else {
-            return false
-        }
-        return thumbnail.width > 0 && thumbnail.height > 0
-    }
-
-    nonisolated private static func isReadableFITS(_ url: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            return false
-        }
-        defer { try? handle.close() }
-        let header: Data
-        let fileSize: UInt64
-        do {
-            guard let data = try handle.read(upToCount: 80) else {
-                return false
-            }
-            header = data
-            fileSize = try handle.seekToEnd()
-        } catch {
-            return false
-        }
-        guard header.count == 80, fileSize >= 2_880 else {
-            return false
-        }
-        let keyword = String(decoding: header.prefix(10), as: UTF8.self)
-        return keyword.hasPrefix("SIMPLE  =") || keyword.hasPrefix("XTENSION=")
     }
 
     private func batchParameters(for kind: ProcessingOperationKind) -> [String: String] {

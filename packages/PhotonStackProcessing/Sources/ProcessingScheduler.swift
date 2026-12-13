@@ -11,12 +11,15 @@ actor ProcessingScheduler {
 
         init(_ arguments: [String]) {
             switch arguments.first {
-            case "preview", "review-preview", "inspect", "histogram", "version", "--version":
+            case "preview", "review-preview", "inspect", "ser-inspect", "histogram", "version", "--version":
                 self = .interactive
             case "deep-sky":
                 self = arguments.contains("--output-dir") ? .sequence : .interactive
-            case "stack", "drizzle", "register-batch", "mosaic", "calibration-run",
-                 "frequency-stack", "run", "ser", "clean-sequence":
+            case "artifacts":
+                self = arguments.dropFirst().first == "clean-sequence" ? .sequence : .image
+            case "stack", "drizzle", "register-batch", "mosaic", "master", "calibration-run",
+                 "calibration-resume", "sensor-master-build", "sensor-master-replay", "time-series",
+                 "frequency-stack", "run", "ser-extract", "narrowband-stack":
                 self = .sequence
             default:
                 self = .image

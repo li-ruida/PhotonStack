@@ -63,6 +63,11 @@ public struct DeepSkyGraph: Sendable {
         ])
     }
 
+    public func fingerprint(_ stage: Stage) -> String {
+        // The fixed schema above contains every Stage.
+        graph.keys[stage]!.hex
+    }
+
     public func matches(_ stage: Stage, in other: Self) -> Bool {
         graph.keys[stage] == other.graph.keys[stage]
     }

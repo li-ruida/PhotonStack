@@ -93,3 +93,9 @@ Viewport tests cover orientation and crop using a four-color Metal render target
 ## Scene lifetime
 
 Each editor owns a scene coordinator. Library selection and indexes, canvas state, job progress and bounded edit history live in separate Observation stores. The workspace model remains the command facade for existing controls. Reading selection alone does not subscribe a view to worker progress. Closing a workspace retires its foreground and batch generations. A cancelled job is still entered in the ledger unless its scene has already been retired. Results and partial reports must belong to the current job.
+
+## Restart and preview transport
+
+The interactive app names each new workflow directory with a schema, backend, registration node digest and unique attempt ID. A retry considers a previously reported analysis and matching sibling runs with a complete analysis file. The engine validates the payload, original inputs, calibration, options and build before accepting it. This works across worker or application restarts when the processing directory survives. Later processing restarts in a new directory. Incomplete output images and spill blocks are never promoted. A forced stop during a 32-frame integration followed by a cache hit yielded all five reference FITS/TIFF digests.
+
+The packaged application routes bounded preview requests (width 1 through 4096) through the interactive lane to the in-process bridge, preserving the same raw decoding parameters, output transaction and CLI entry point. An explicit external worker retains its own command protocol. Full-size requests and sequence jobs run in a child process.

@@ -4551,8 +4551,11 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             if self.deepSkySchema == nil { self.deepSkySchema = try await self.processingService.deepSkySchema() }
             let recipe = try self.deepSkyRecipeText()
             let root = self.currentProjectDirectory?.appendingPathComponent("processing", isDirectory: true) ?? self.previewDirectory
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            let directory = root.appendingPathComponent("deep-sky-\(UUID().uuidString)", isDirectory: true)
+            let run = try await DeepSkyRunDirectory.prepare(in: root, recipe: recipe, backend: self.computeBackend,
+                previous: self.deepSkySettings.lastReport?.analysisCache)
+            try Task.checkCancellation()
+            guard self.activeProgressJobID == jobID else { throw CancellationError() }
+            let directory = run.output
             let recipeURL = root.appendingPathComponent("recipe-\(UUID().uuidString).txt")
             try recipe.write(to: recipeURL, atomically: true, encoding: .utf8)
             defer { try? FileManager.default.removeItem(at: recipeURL) }
@@ -4567,8 +4570,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                         stackWorkers: self.stackWorkerCount,
                         computeBackend: self.computeBackend,
                         buildIdentity: self.cacheBuildIdentity,
-                        analysisCache: self.deepSkySettings.lastReport?.analysisCache
-                            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+                        analysisCache: run.candidate
                     )
                 }
             } catch {

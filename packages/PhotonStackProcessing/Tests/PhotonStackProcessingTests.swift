@@ -1461,3 +1461,28 @@ private func writeSolidTestPNG(to url: URL, red: CGFloat, green: CGFloat, blue: 
     #expect(try rgba(image) == rgba(reference))
 }
 #endif
+
+#if os(macOS)
+@Test func bundledPreviewUsesTheBridgeAndExternalWorkersKeepTheirCommandContract() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let input = root.appendingPathComponent("source.png")
+    try writeSolidTestPNG(to: input, red: 0.45, green: 0.55, blue: 0.12)
+    let worker = root.appendingPathComponent("absent")
+    let embedded = CLIProcessingService(bundledWorker: worker)
+    let output = root.appendingPathComponent("embedded.png")
+    let reply = try await embedded.makePreview(input: input, output: output, width: 1, rawOptions: .init())
+    #expect(reply.standardOutput.contains("\"curveApplied\": false"))
+    let other = root.appendingPathComponent("external.png")
+    if let path = ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"] {
+        let external = CLIProcessingService(executableURL: URL(fileURLWithPath: path))
+        let cli = try await external.makePreview(input: input, output: other, width: 1, rawOptions: .init())
+        #expect(cli.command.first == path)
+        #expect(try Data(contentsOf: output) == Data(contentsOf: other))
+    }
+    await #expect(throws: (any Error).self) {
+        _ = try await embedded.makePreview(input: input, output: other, width: 4097, rawOptions: .init())
+    }
+}
+#endif

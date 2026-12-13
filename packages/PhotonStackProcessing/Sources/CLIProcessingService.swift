@@ -230,10 +230,18 @@ public final class CLIProcessingService: ProcessingService {
     public let executableURL: URL
 
     private let workingDirectoryURL: URL?
+    private let embeddedPreviews: Bool
 
     public init(executableURL: URL, workingDirectoryURL: URL? = nil) {
         self.executableURL = executableURL
         self.workingDirectoryURL = workingDirectoryURL
+        self.embeddedPreviews = false
+    }
+
+    init(bundledWorker: URL) {
+        executableURL = bundledWorker
+        workingDirectoryURL = nil
+        embeddedPreviews = true
     }
 
     /// Run a user-selected image tool directly, with a staged, validated output.
@@ -246,6 +254,12 @@ public final class CLIProcessingService: ProcessingService {
     }
 
     public static func makeDefault(fileManager: FileManager = .default) -> any ProcessingService {
+        // Only the app's own worker and linked bridge are built as a pair.
+        if let worker = bundledExecutableURL(fileManager: fileManager),
+           worker.deletingLastPathComponent().path == Bundle.main.executableURL?.deletingLastPathComponent().path,
+           Bundle.main.bundleURL.pathExtension == "app" {
+            return CLIProcessingService(bundledWorker: worker)
+        }
         guard let executableURL = defaultExecutableURL(fileManager: fileManager) else {
             return UnavailableProcessingService()
         }
@@ -433,7 +447,16 @@ public final class CLIProcessingService: ProcessingService {
     }
 
     public func makePreview(input: URL, output: URL, width: Int = 1600, rawOptions: RawProcessingOptions) async throws -> ProcessingCommandResult {
-        try await run([
+        // Keep full-resolution jobs in a disposable process. Bounded
+        // interactive requests use exactly the same C entry point as preview.
+        if embeddedPreviews, (1...4096).contains(width) {
+            let result = try await ProcessingScheduler.shared.run(.interactive) {
+                try await EngineCurvePreview.runIfAvailableAsync(using: self, input: input, output: output,
+                    width: width, rawOptions: rawOptions, points: [], channel: .rgb)
+            }
+            if let result { return result }
+        }
+        return try await run([
             "preview",
             "--input", input.path,
             "--output", output.path,

@@ -83,3 +83,9 @@ New macOS project saves use a `.photonstack` directory. Plain directories contai
 `Registration/TransformGeometry.hpp` defines the shared point mappings and finite checks for fitting and rendering. `Registration/Resampler.cpp` owns the CPU row streaming, coordinate grid, interpolation, distortion warping and Metal dispatch. A prepared reference owns its centroid fits and at most two immutable matching indexes for the dense catalog and a brightness-ranked prefix. A cell stores a 32-bit chain head. Inserting in reverse preserves the previous traversal and tie order.
 
 On the same 32/64/272-frame recipes, the star-matching stage reported 0.015/0.038/0.180 seconds compared with 0.034/0.076/0.331 seconds on the reference. End-to-end times were 6.25/9.22/40.18 seconds. This change helps matching but the stage is a small part of the total. All frame reports and file hashes matched.
+
+## Native display
+
+The canvas keeps its NSScrollView geometry and gesture handlers. Large sRGB display bitmaps can be uploaded once into a mipmapped Metal texture. The drawable follows the intersection of the document with the visible clip, scaled to backing pixels. Sampling is linear with mip selection when fitting and nearest at pixel zoom. Bitmap changes cancel prior uploads. Small, unsupported, oversized and annotated images retain the AppKit path. Neither path feeds display pixels back into scientific export.
+
+Viewport tests cover orientation and crop using a four-color Metal render target, visible-area bounds, texture lifetime during source changes and AppKit overlay fallback. The test target runs these device checks when Metal is available.

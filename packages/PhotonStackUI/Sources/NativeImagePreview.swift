@@ -28,6 +28,12 @@ final class NativePreviewScrollView: NSScrollView {
     override func layout() {
         super.layout()
         viewportLaidOut?()
+        (documentView as? NativePreviewImageView)?.refreshViewport()
+    }
+
+    override func reflectScrolledClipView(_ clipView: NSClipView) {
+        super.reflectScrolledClipView(clipView)
+        (documentView as? NativePreviewImageView)?.refreshViewport()
     }
 
     override func viewDidMoveToWindow() {
@@ -217,8 +223,63 @@ actor NativePreviewImageLoader {
 // default interpolation otherwise blends even an integer 2x enlargement.
 // Keep the normal smooth downsampling when fitting a larger image to a window.
 final class NativePreviewImageView: NSImageView {
-    weak var canvasInteraction: CanvasInteractionController?
-    var displayedPixels: CGImage?
+    weak var canvasInteraction: CanvasInteractionController? {
+        didSet {
+            if (oldValue == nil) != (canvasInteraction == nil) { prepareViewport() }
+        }
+    }
+    var displayedPixels: CGImage? {
+        didSet { if oldValue !== displayedPixels { prepareViewport() } }
+    }
+    private var viewport: MetalPreviewViewport?
+    private var upload: Task<Void, Never>?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        prepareViewport()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        refreshViewport()
+    }
+
+    private func prepareViewport() {
+        upload?.cancel()
+        upload = nil
+        viewport?.removeFromSuperview()
+        viewport = nil
+        needsDisplay = true
+        guard window != nil, canvasInteraction != nil, alignmentStars.isEmpty,
+              let pixels = displayedPixels, max(pixels.width, pixels.height) >= 1024 else { return }
+        upload = Task { [weak self] in
+            // Avoid an upload for each intermediate frame during rapid selection.
+            try? await Task.sleep(for: .milliseconds(55))
+            guard !Task.isCancelled, let source = await PreviewTextureLoader.shared.prepare(pixels),
+                  !Task.isCancelled, let self, self.displayedPixels === pixels else { return }
+            let view = MetalPreviewViewport(source: source)
+            self.viewport = view
+            self.addSubview(view)
+            self.refreshViewport()
+            self.needsDisplay = true
+        }
+    }
+
+    func refreshViewport() {
+        guard let viewport else { return }
+        guard let scroll = enclosingScrollView,
+              let region = PreviewViewportRegion(bounds: bounds, visible: visibleRect, flipped: isFlipped,
+                                                 scale: scroll.magnification * (window?.backingScaleFactor ?? 1)) else {
+            if !viewport.isHidden { viewport.isHidden = true; needsDisplay = true }
+            return
+        }
+        if viewport.isHidden {
+            viewport.isHidden = false
+            viewport.needsDisplay = true
+            needsDisplay = true
+        }
+        viewport.update(region, nearest: usesNearestNeighbor)
+    }
     var doubleClick: (() -> Void)?
     private var pointerTracking: NSTrackingArea?
     private var lastSampleTime: TimeInterval = 0
@@ -311,7 +372,10 @@ final class NativePreviewImageView: NSImageView {
     }
 
     var alignmentStars: [CGPoint] = [] {
-        didSet { if alignmentStars != oldValue { needsDisplay = true } }
+        didSet {
+            if alignmentStars.isEmpty != oldValue.isEmpty { prepareViewport() }
+            if alignmentStars != oldValue { needsDisplay = true }
+        }
     }
 
     var usesNearestNeighbor = false {
@@ -319,6 +383,7 @@ final class NativePreviewImageView: NSImageView {
             guard usesNearestNeighbor != oldValue else { return }
             layer?.magnificationFilter = usesNearestNeighbor ? .nearest : .linear
             layer?.minificationFilter = usesNearestNeighbor ? .nearest : .linear
+            refreshViewport()
             needsDisplay = true
         }
     }
@@ -330,7 +395,7 @@ final class NativePreviewImageView: NSImageView {
         defer {
             if let previousInterpolation { context?.imageInterpolation = previousInterpolation }
         }
-        super.draw(dirtyRect)
+        if viewport?.isHidden != false { super.draw(dirtyRect) }
         guard image != nil else { return }
         let magnification = enclosingScrollView?.magnification ?? 1
         let zoom = magnification.isFinite && magnification > 0 ? magnification : 1
@@ -479,6 +544,7 @@ struct NativeImagePreview: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
+        (coordinator.imageView as? NativePreviewImageView)?.displayedPixels = nil
         coordinator.canvasInteraction?.detachNative(owner: ObjectIdentifier(coordinator))
         coordinator.cancelImageLoad()
         coordinator.cancelDeferredFitZoom()
@@ -566,7 +632,10 @@ struct NativeImagePreview: NSViewRepresentable {
             }
             // Main-canvas processing keeps the previous image until replacement
             // pixels arrive. Other previews retain their original clear-on-load.
-            if sourceChanged && canvasInteraction == nil { imageView?.image = nil }
+            if sourceChanged && canvasInteraction == nil {
+                imageView?.image = nil
+                (imageView as? NativePreviewImageView)?.displayedPixels = nil
+            }
             let interaction = canvasInteraction
             let owner = ObjectIdentifier(self)
             Task { @MainActor [weak interaction] in
@@ -633,6 +702,7 @@ struct NativeImagePreview: NSViewRepresentable {
                     scrollView?.reflectScrolledClipView(scrollView?.contentView ?? NSClipView())
                 }
             }
+            (imageView as? NativePreviewImageView)?.refreshViewport()
             imageView?.needsDisplay = true
         }
 

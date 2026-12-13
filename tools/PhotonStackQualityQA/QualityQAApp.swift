@@ -52,7 +52,7 @@ struct QualityQAApp: App {
 
 
     @ViewBuilder private var qaContent: some View {
-        #if DEBUG
+        #if DEBUG || PHOTONSTACK_QA
         if let tool = configuration.sheet {
             PhotonStackSheetQAHarness(model: model, repository: workflows, root: root, tool: tool)
                 .photonStackTheme(appearance: model.appearance, canvasBackground: model.canvasBackground)

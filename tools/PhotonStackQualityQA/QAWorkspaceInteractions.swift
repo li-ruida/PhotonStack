@@ -26,7 +26,7 @@ extension QAAutomation {
                 report["firstResponderClass"] = active.firstResponder.map { String(describing: type(of: $0)) } ?? NSNull()
                 report["firstResponderIdentifier"] = active.firstResponder.flatMap { identifier($0) } ?? NSNull()
                 report["attachedSheet"] = window.attachedSheet != nil
-                #if DEBUG
+                #if DEBUG || PHOTONSTACK_QA
                 report.merge(PhotonStackWorkspaceUIInspection.snapshot(in: window)) { _, new in new }
                 #endif
                 let prefix = output.appendingPathComponent(name + "-" + checkpoint)

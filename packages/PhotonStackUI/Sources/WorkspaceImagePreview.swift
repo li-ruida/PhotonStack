@@ -51,7 +51,10 @@ struct PhotonStackPreview: View {
                   onFit: fit, onActualSize: actualSize, onZoomOut: zoomOut, onZoomIn: zoomIn,
                   canCompare: comparisonURL != nil,
                   sourceMenu: AnyView(sourceMenu),
-                  onCompareResults: model.isProcessing ? nil : { showResultComparison = true },
+                  onCompareResults: model.isProcessing ? nil : {
+                      interaction.releaseTemporaryActions()
+                      showResultComparison = true
+                  },
                   provenanceIdentifier: isScientific(displayedURL) ? "workspace.single-frame-preview" : nil,
                   pixelReadout: AnyView(CanvasPixelReadout(pixels: interaction.pixels, chinese: chinese)),
                   loadingLabel: loadingLabel, progress: model.progressFraction) {
@@ -163,7 +166,12 @@ struct PhotonStackPreview: View {
                             currentURL: currentURL, inputURL: model.currentInputURL,
                             operations: model.project.editGraph.operations)
     }
-    private var isComparing: Bool { (comparing || heldComparison || externallyComparing) && comparisonURL != nil }
+    private var isComparing: Bool {
+        // AppKit defers publishing the footer release during sheet attachment.
+        // Exclude a transient hold in the very update that presents the sheet.
+        let temporary = !showResultComparison && (heldComparison || externallyComparing)
+        return (comparing || temporary) && comparisonURL != nil
+    }
     private var displayedURL: URL? { isComparing ? comparisonURL : currentURL }
     private func isScientific(_ url: URL?) -> Bool { ["fit", "fits", "fts"].contains(url?.pathExtension.lowercased() ?? "") }
 

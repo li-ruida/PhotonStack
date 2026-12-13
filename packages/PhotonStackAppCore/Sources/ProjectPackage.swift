@@ -17,9 +17,21 @@ struct ProjectPackage: Codable {
         let folder: UUID
         let digest: String
         let generation: String
+        // The archived copy has its own identity. Older packages are verified
+        // once on the next save, then unchanged masters need only a stat.
+        let archiveGeneration: String?
     }
     let project: PhotonStackProject
     let products: [String: Product]
+
+    private static func archiveGeneration(_ file: URL) throws -> String {
+        var info = stat()
+        guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            throw JournalError.damagedRevision
+        }
+        let changed = info.st_ctimespec
+        return "\(info.st_dev):\(info.st_ino):\(info.st_size):\(changed.tv_sec):\(changed.tv_nsec)"
+    }
 
     private static func generation(_ file: URL) throws -> String {
         let values = try FileManager.default.attributesOfItem(atPath: file.path)
@@ -101,28 +113,39 @@ struct ProjectPackage: Codable {
                 (auxiliary.contains(url.path) && ["txt","json","csv"].contains(url.pathExtension.lowercased()))
         }, by: { $0.deletingLastPathComponent().standardizedFileURL.path })
 
-        var prior = previous?.products ?? [:]
+        var prior: [String: (Product, URL)] = [:]
         for (path, product) in previous?.products ?? [:] {
             let archived = try productURL(path, folder: product.folder, in: root)
-            prior[archived.path] = product
+            prior[path] = (product, archived)
+            prior[archived.path] = (product, archived)
         }
         var products: [String: Product] = [:]
         for group in groups.values {
             var retained: [String: Product] = [:]
+            var expectedDigests: [String: String] = [:]
             var inputs: [String: URL] = [:]
             for file in group {
                 let path = file.path
-                let exists = fm.fileExists(atPath: path)
-                if let old = prior[path] {
-                    let archived = try productURL(path, folder: old.folder, in: root)
-                    if fm.fileExists(atPath: archived.path),
-                       !exists || archived.path == path || (try? generation(file)) == old.generation {
-                        retained[path] = old
-                        inputs[path] = archived
+                if let (old, archived) = prior[path],
+                   archived.path == path || !fm.fileExists(atPath: path) || (try? generation(file)) == old.generation {
+                    expectedDigests[path] = old.digest
+                    // If the archive vanished, a surviving external source
+                    // can rebuild it only when the copied bytes still match.
+                    if archived.path != path, !fm.fileExists(atPath: archived.path), fm.fileExists(atPath: path) {
+                        inputs[path] = file
                         continue
                     }
+                    let stamp = try archiveGeneration(archived)
+                    if stamp != old.archiveGeneration {
+                        guard try digest(archived) == old.digest,
+                              try archiveGeneration(archived) == stamp else { throw JournalError.damagedRevision }
+                    }
+                    retained[path] = Product(folder: old.folder, digest: old.digest,
+                                             generation: old.generation, archiveGeneration: stamp)
+                    inputs[path] = archived
+                    continue
                 }
-                if exists { inputs[path] = file }
+                if fm.fileExists(atPath: path) { inputs[path] = file }
                 else if evidence.contains(file) { throw JournalError.damagedRevision }
             }
             if retained.count == inputs.count && Set(retained.values.map(\.folder)).count <= 1 {
@@ -139,9 +162,14 @@ struct ProjectPackage: Codable {
                 let target = try productURL(path, folder: folder, in: root)
                 try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try fm.copyItem(at: file, to: target)
+                let stamp = try archiveGeneration(target)
                 let hash = try digest(target)
-                guard try generation(file) == original else { throw JournalError.damagedRevision }
-                products[path] = Product(folder: folder, digest: hash, generation: retained[path]?.generation ?? original)
+                guard try generation(file) == original, try archiveGeneration(target) == stamp else {
+                    throw JournalError.damagedRevision
+                }
+                if let expected = expectedDigests[path], hash != expected { throw JournalError.damagedRevision }
+                products[path] = Product(folder: folder, digest: hash,
+                                         generation: retained[path]?.generation ?? original, archiveGeneration: stamp)
             }
         }
         return Self(project: project, products: products)

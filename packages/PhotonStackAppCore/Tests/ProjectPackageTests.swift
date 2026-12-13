@@ -80,3 +80,64 @@ private func fixture() throws -> URL {
     let recovered = try await repository.load(from: folder, revision: prior.id)
     #expect(recovered.name == "Stable")
 }
+
+@Test(arguments: ["missing", "replaced", "regrouped"])
+func packageAutosaveRejectsDamagedProducts(_ damage: String) async throws {
+    let root = try fixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let folder = root.appendingPathComponent("archive.photonstack")
+    let master = root.appendingPathComponent("master.fits")
+    let preview = root.appendingPathComponent("developed.tiff")
+    try Data([1, 2, 3]).write(to: master)
+    try Data([4]).write(to: preview)
+    var project = PhotonStackProject(name: "Original")
+    project.artifacts = [ProcessingArtifact(kind: .stackMaster, name: "Stack", outputURLs: [master, preview])]
+    let repository = ProjectRepository()
+    try await repository.save(project, to: folder)
+    var reopened = try await repository.load(from: folder)
+    let archived = try #require(reopened.artifacts.first?.outputURLs.first)
+    if damage == "missing" {
+        try FileManager.default.removeItem(at: archived)
+    } else {
+        try Data([7, 8, 9]).write(to: archived, options: .atomic)
+    }
+    if damage == "regrouped" {
+        // A new sibling forces the old master to be copied alongside it.
+        try Data([5]).write(to: preview)
+        reopened = project
+    }
+    reopened.name = "Updated"
+    await #expect(throws: (any Error).self) { try await repository.autosave(reopened, to: folder) }
+    #expect(try await repository.history(in: folder).count == 1)
+}
+
+@Test func packageVerifiesLegacyProductsAndRebuildsMissingCopyFromSource() async throws {
+    let root = try fixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let folder = root.appendingPathComponent("archive.photonstack")
+    let master = root.appendingPathComponent("master.fits")
+    try Data([1, 2, 3]).write(to: master)
+    var project = PhotonStackProject(name: "Original")
+    project.artifacts = [ProcessingArtifact(kind: .stackMaster, name: "Stack", outputURLs: [master])]
+    let repository = ProjectRepository()
+    try await repository.save(project, to: folder)
+    let reopened = try await repository.load(from: folder)
+    let archived = try #require(reopened.artifacts.first?.outputURLs.first)
+    let firstFolder = archived.deletingLastPathComponent().lastPathComponent
+    let legacy = """
+    {"project":{"id":"\(project.id)"},"products":{"\(archived.path)":{
+    "folder":"\(firstFolder)","generation":"legacy",
+    "digest":"039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81"}}}
+    """
+    let index = try JSONDecoder().decode(ProjectPackage.Index.self, from: Data(legacy.utf8))
+    let verified = try ProjectPackage.archive(reopened, in: folder, previous: index)
+    let product = try #require(verified.products[archived.path])
+    #expect(product.archiveGeneration != nil)
+    #expect(product.folder.uuidString == firstFolder)
+    try FileManager.default.removeItem(at: archived)
+    try await repository.autosave(project, to: folder)
+    let repaired = try await repository.load(from: folder)
+    let copy = try #require(repaired.artifacts.first?.outputURLs.first)
+    #expect(copy != archived)
+    #expect(try Data(contentsOf: copy) == Data([1, 2, 3]))
+}

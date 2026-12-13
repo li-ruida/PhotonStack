@@ -405,22 +405,16 @@ private enum EditOperationParameterRule {
     }
 }
 
-@Observable @MainActor
-private final class ProcessingProgressState {
-    var fraction: Double?
-    var message: String?
-    var output = ""
-}
-
 @MainActor
 public final class PhotonStackWorkspaceModel: ObservableObject {
-    // Keep these derived collections local to one asset generation. A canvas
-    // selection, job update or histogram refresh does not change membership.
-    private var assetOffsets: [UUID: Int]?
-    private var assetsByRole: [CalibrationFrameRole: [PhotonStackAsset]]?
-    private var cachedBatchAssets: [PhotonStackAsset]?
-    private var cachedMosaicAssets: [PhotonStackAsset]?
-    var cachedSidebarAssetGroups: SidebarAssetGroups?
+    let scene = WorkspaceSceneCoordinator()
+    var library: WorkspaceLibraryStore { scene.library }
+    var canvas: WorkspaceCanvasStore { scene.canvas }
+    var jobStore: WorkspaceJobStore { scene.jobs }
+    var cachedSidebarAssetGroups: SidebarAssetGroups? {
+        get { library.groups }
+        set { library.groups = newValue }
+    }
 
     @Published public private(set) var project: PhotonStackProject {
         didSet {
@@ -431,14 +425,11 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             let after = project.deepSkySettings
             let assetsChanged = oldValue.id != project.id || oldValue.assets != project.assets
             if assetsChanged {
-                assetOffsets = nil
-                assetsByRole = nil
-                cachedBatchAssets = nil
+                library.invalidateAssets()
             }
             if assetsChanged || oldValue.mosaicWorkflow != project.mosaicWorkflow ||
                 oldValue.template != project.template || oldValue.mosaicPanelOrder != project.mosaicPanelOrder {
-                cachedSidebarAssetGroups = nil
-                cachedMosaicAssets = nil
+                library.invalidatePanels()
             }
             if assetsChanged ||
                 before?.version != after?.version || before?.values != after?.values ||
@@ -447,7 +438,10 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             }
         }
     }
-    @Published public private(set) var selectedAssetID: PhotonStackAsset.ID?
+    public private(set) var selectedAssetID: PhotonStackAsset.ID? {
+        get { library.selectedAssetID }
+        set { library.selectedAssetID = newValue }
+    }
     @Published public private(set) var parameters: ProcessingParameters
     @Published public var language: AppLanguage
     @Published public var selectedTemplate: ProjectTemplate
@@ -464,48 +458,98 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     @Published public private(set) var recentProjects: [RecentProject]
     @Published public private(set) var customCurvePresets: [CustomCurvePreset]
     @Published public private(set) var currentProjectDirectory: URL?
-    @Published public private(set) var previewURL: URL?
-    @Published public private(set) var previewOperationID: EditOperation.ID?
-    @Published private var currentResultBookmark: WorkspaceResultBookmark?
-    @Published public private(set) var editGraphNeedsReplay = false
-    @Published public private(set) var canvasMode: WorkspaceCanvasMode = .sourcePreview
-    @Published public private(set) var histogram: HistogramSnapshot?
-    @Published public private(set) var curveReferenceHistogram: HistogramSnapshot?
-    @Published public private(set) var jobs: [ProcessingJob] = []
-    @Published public private(set) var batchQueue: [BatchQueueItem] = []
-    @Published public private(set) var batchRegistrationSelection: Set<PhotonStackAsset.ID> = []
-    @Published public private(set) var pendingAssetImportCount = 0
-    @Published public private(set) var activeLayerID: ProcessingLayer.ID?
-    @Published public private(set) var isBatchRunning = false
-    @Published public private(set) var isBatchPaused = false
-    private let processingProgress = ProcessingProgressState()
-    public private(set) var commandOutput: String {
-        get { processingProgress.output }
-        set { processingProgress.output = newValue }
+    public private(set) var previewURL: URL? {
+        get { canvas.previewURL }
+        set { canvas.previewURL = newValue }
     }
-    @Published public private(set) var isProcessing = false
+    public private(set) var previewOperationID: EditOperation.ID? {
+        get { canvas.previewOperationID }
+        set { canvas.previewOperationID = newValue }
+    }
+    @Published private var currentResultBookmark: WorkspaceResultBookmark?
+    public private(set) var editGraphNeedsReplay: Bool {
+        get { canvas.editGraphNeedsReplay }
+        set { canvas.editGraphNeedsReplay = newValue }
+    }
+    public private(set) var canvasMode: WorkspaceCanvasMode {
+        get { canvas.canvasMode }
+        set { canvas.canvasMode = newValue }
+    }
+    public private(set) var histogram: HistogramSnapshot? {
+        get { canvas.histogram }
+        set { canvas.histogram = newValue }
+    }
+    public private(set) var curveReferenceHistogram: HistogramSnapshot? {
+        get { canvas.curveReferenceHistogram }
+        set { canvas.curveReferenceHistogram = newValue }
+    }
+    public private(set) var jobs: [ProcessingJob] {
+        get { jobStore.jobs }
+        set { jobStore.jobs = newValue }
+    }
+    @Published public private(set) var batchQueue: [BatchQueueItem] = []
+    public private(set) var batchRegistrationSelection: Set<PhotonStackAsset.ID> {
+        get { library.batchRegistrationSelection }
+        set { library.batchRegistrationSelection = newValue }
+    }
+    public private(set) var pendingAssetImportCount: Int {
+        get { library.pendingAssetImportCount }
+        set { library.pendingAssetImportCount = newValue }
+    }
+    public private(set) var activeLayerID: ProcessingLayer.ID? {
+        get { canvas.activeLayerID }
+        set { canvas.activeLayerID = newValue }
+    }
+    public private(set) var isBatchRunning: Bool {
+        get { jobStore.isBatchRunning }
+        set { jobStore.isBatchRunning = newValue }
+    }
+    public private(set) var isBatchPaused: Bool {
+        get { jobStore.isBatchPaused }
+        set { jobStore.isBatchPaused = newValue }
+    }
+    public private(set) var commandOutput: String {
+        get { jobStore.output }
+        set { jobStore.output = newValue }
+    }
+    public private(set) var isProcessing: Bool {
+        get { jobStore.isProcessing }
+        set { jobStore.isProcessing = newValue }
+    }
     public private(set) var progressFraction: Double? {
-        get { processingProgress.fraction }
-        set { processingProgress.fraction = newValue }
+        get { jobStore.fraction }
+        set { jobStore.fraction = newValue }
     }
     @Published private(set) var stackingMosaicPanel: String?
     public private(set) var progressMessage: String? {
-        get { processingProgress.message }
-        set { processingProgress.message = newValue }
+        get { jobStore.message }
+        set { jobStore.message = newValue }
     }
     @Published public private(set) var errorMessage: String?
-    @Published public private(set) var canCancel = false
-    @Published public private(set) var canStepBack = false
-    @Published public private(set) var canUndoEditGraph = false
-    @Published public private(set) var canRedoEditGraph = false
-    @Published public private(set) var isRawPreviewUpdating = false
-    @Published public private(set) var rawDecodeStatus: RawDecodeStatus?
+    public private(set) var canCancel: Bool {
+        get { jobStore.canCancel }
+        set { jobStore.canCancel = newValue }
+    }
+    public var canStepBack: Bool { history.canStepBack }
+    public var canUndoEditGraph: Bool { history.canUndo }
+    public var canRedoEditGraph: Bool { history.canRedo }
+    public private(set) var isRawPreviewUpdating: Bool {
+        get { canvas.isRawPreviewUpdating }
+        set { canvas.isRawPreviewUpdating = newValue }
+    }
+    public private(set) var rawDecodeStatus: RawDecodeStatus? {
+        get { canvas.rawDecodeStatus }
+        set { canvas.rawDecodeStatus = newValue }
+    }
     @Published public private(set) var mosaicQualityReport: MosaicQualityReport?
     @Published public private(set) var registrationReport: RegistrationReport?
     @Published public private(set) var artifactTrailReport: ArtifactTrailReport?
     @Published public private(set) var artifactMarkedPreviewURL: URL?
     @Published public private(set) var cloudRegionReport: CloudRegionReport?
-    @Published public private(set) var detectedStarCount: Int?
+    public private(set) var detectedStarCount: Int? {
+        get { canvas.detectedStarCount }
+        set { canvas.detectedStarCount = newValue }
+    }
     @Published public private(set) var pendingAssetRemovalIDs: [PhotonStackAsset.ID] = []
     @Published public private(set) var pendingArtifactRemovalID: ProcessingArtifact.ID?
     @Published public private(set) var pendingPreviewCacheCleanupPlan: PreviewCacheCleanupPlan?
@@ -520,8 +564,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     private let settingsRepository: any AppSettingsStoring
     private var previewDirectory: URL
     private let usesManagedPreviewDirectory: Bool
-    private var activeTask: Task<Void, Never>?
-    private var batchTask: Task<Void, Never>?
+    private var activeTask: Task<Void, Never>? { scene.foreground }
+    private var batchTask: Task<Void, Never>? { scene.batch }
     private var rawPreviewTask: Task<Void, Never>?
     private var curvePreviewTask: Task<Void, Never>?
     private var histogramRefreshTask: Task<Void, Never>?
@@ -536,24 +580,24 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     private var rawPreviewGeneration = 0
     private var histogramRefreshGeneration = 0
     private var metadataRefreshGeneration = 0
-    private var foregroundGeneration = 0
-    private var batchGeneration = 0
+    private var batchGeneration: Int { scene.batchGeneration }
     private var autosaveGeneration = 0
     private var settingsPersistenceGeneration = 0
     private var appearanceRevision = 0
     private var canvasBackgroundRevision = 0
     private var projectChangeGeneration = 0
-    @Published public private(set) var foregroundTaskRequested = false
-    private var previewHistory: [PreviewHistoryState] = []
+    public private(set) var foregroundTaskRequested: Bool {
+        get { jobStore.foregroundTaskRequested }
+        set { jobStore.foregroundTaskRequested = newValue }
+    }
+    var history: WorkspaceHistoryStore { scene.history }
     private var pendingLayerOpacityAdjustment: LayerAdjustmentSession?
     private var pendingLayerMaskAdjustment: LayerAdjustmentSession?
-    private var editGraphUndoStack: [EditGraphHistoryState] = []
-    private var editGraphRedoStack: [EditGraphHistoryState] = []
     private var pendingAssetImportURLs: [URL] = []
     private var batchRegistrationCandidateIDs: Set<PhotonStackAsset.ID> = []
     private var progressObserver: NotificationObserverToken?
-    let workerControls = WorkspaceWorkerControls()
-    private var activeProgressJobID: UUID?
+    var workerControls: WorkspaceWorkerControls { scene.controls }
+    private var activeProgressJobID: UUID? { jobStore.activeJobID }
     private var activeBatchItemIDs: Set<BatchQueueItem.ID> = []
     private var batchProgressJobItems: [UUID: BatchQueueItem.ID] = [:]
     private var batchItemProgress: [BatchQueueItem.ID: Double] = [:]
@@ -619,7 +663,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         var project = project
         if project.mosaicWorkflow ?? (project.template == .mosaic) { project.regroupMosaicLightSequences() }
         self.project = project
-        self.canvasMode = project.workspaceState?.canvasMode
+        self.scene.canvas.canvasMode = project.workspaceState?.canvasMode
             ?? (project.layers.contains(where: { $0.kind != .mask }) ? .layerComposite : .sourcePreview)
         self.parameters = Self.normalizedProcessingParameters(parameters)
         self.language = language
@@ -637,7 +681,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         self.customCurvePresets = AppSettings(customCurvePresets: customCurvePresets).customCurvePresets
         self.batchQueue = Self.restoredBatchQueue(from: project.batchQueue)
         self.batchRegistrationCandidateIDs = Self.batchRegistrationCandidateIDs(in: project)
-        self.batchRegistrationSelection = self.batchRegistrationCandidateIDs
+        self.scene.library.batchRegistrationSelection = self.batchRegistrationCandidateIDs
         self.processingService = processingService
         self.calibrationLibrary = CalibrationLibrary(service: processingService)
         self.projectRepository = projectRepository
@@ -690,15 +734,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     func asset(withID id: UUID) -> PhotonStackAsset? {
-        if assetOffsets == nil {
-            var offsets = [UUID: Int](minimumCapacity: project.assets.count)
-            for (index, asset) in project.assets.enumerated() where offsets[asset.id] == nil {
-                offsets[asset.id] = index
-            }
-            assetOffsets = offsets
-        }
-        guard let index = assetOffsets?[id] else { return nil }
-        return project.assets[index]
+        library.asset(withID: id, in: project)
     }
 
     public var currentInputURL: URL? {
@@ -840,11 +876,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     public var canModifyProcessingConfiguration: Bool {
-        activeTask == nil &&
-            batchTask == nil &&
-            foregroundTaskRequested == false &&
-            isProcessing == false &&
-            isBatchRunning == false
+        scene.available
     }
 
     public var canModifyWorkspaceProducts: Bool {
@@ -1358,10 +1390,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     public var batchRegistrationAssets: [PhotonStackAsset] {
-        if let cachedBatchAssets { return cachedBatchAssets }
-        let assets = Self.batchRegistrationAssets(in: project)
-        cachedBatchAssets = assets
-        return assets
+        library.batchAssets(in: project)
     }
 
     public var hasVisiblePreviewLayers: Bool {
@@ -1694,28 +1723,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     public var mosaicAssets: [PhotonStackAsset] {
-        if let cachedMosaicAssets { return cachedMosaicAssets }
-        let mosaic = usesMosaicWorkflow
-        let panelIDs = Set(project.mosaicPanelOrder)
-        let panels = project.assets.filter {
-            $0.role == .mosaic || (mosaic && $0.role == .light && panelIDs.contains($0.id))
-        }
-        var orderIndex: [PhotonStackAsset.ID: Int] = [:]
-        for (offset, assetID) in project.mosaicPanelOrder.enumerated()
-            where orderIndex[assetID] == nil {
-            orderIndex[assetID] = offset
-        }
-        let ordered = panels.enumerated().sorted { left, right in
-            let leftOrder = orderIndex[left.element.id] ?? Int.max
-            let rightOrder = orderIndex[right.element.id] ?? Int.max
-            if leftOrder == rightOrder {
-                return left.offset < right.offset
-            }
-            return leftOrder < rightOrder
-        }
-        .map(\.element)
-        cachedMosaicAssets = ordered
-        return ordered
+        library.panels(in: project, mosaic: usesMosaicWorkflow)
     }
 
     public var mosaicPlan: MosaicPlanSummary {
@@ -2093,7 +2101,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     private func restoreConsecutiveAppliedCurves(command: String) -> Bool {
         var restored = false
         while project.editGraph.operations.last?.kind == .curves,
-              let previous = previewHistory.last,
+              let previous = history.previews.last,
               isSingleCurveHistoryTransition(from: previous.editGraph, to: project.editGraph) {
             guard restorePreviousPreviewState(command: command) else {
                 break
@@ -2712,19 +2720,13 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         rawPreviewTask?.cancel()
         rawPreviewTask = nil
         isRawPreviewUpdating = false
-        batchGeneration += 1
-        let generation = batchGeneration
-        isBatchRunning = true
-        isBatchPaused = false
-        isProcessing = true
-        canCancel = true
+        scene.startBatch { generation in
+            await self.runBatchQueue(generation: generation)
+        }
         activeBatchItemIDs = Set(batchQueue.lazy.filter { $0.status == .queued }.map(\.id))
         batchProgressJobItems.removeAll()
         batchItemProgress = Dictionary(uniqueKeysWithValues: activeBatchItemIDs.map { ($0, 0) })
         updateBatchAggregateProgress()
-        batchTask = Task { @MainActor in
-            await self.runBatchQueue(generation: generation)
-        }
     }
 
     public func pauseBatchQueue() {
@@ -2968,12 +2970,12 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             add(item.inputURL)
             add(item.outputURL)
         }
-        for state in previewHistory {
+        for state in history.previews {
             add(state.previewURL)
             add(state.editGraph)
             add(state.layers)
         }
-        for state in editGraphUndoStack + editGraphRedoStack {
+        for state in history.undoStack + history.redoStack {
             add(state.editGraph)
             add(state.layers)
         }
@@ -3094,9 +3096,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     public func cancelCurrentTask() {
-        activeTask?.cancel()
-        workerControls.reset()
-        batchTask?.cancel()
+        scene.cancel()
         cancelRawPreviewUpdate()
         commandOutput = localized(.cancelledTask)
     }
@@ -3108,35 +3108,13 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             return
         }
 
-        activeTask?.cancel()
-        workerControls.reset()
-        batchTask?.cancel()
+        if isBatchRunning || batchTask != nil { markRunningBatchItemsCancelled() }
+        scene.interrupt()
         cancelRawPreviewUpdate()
-        if isBatchRunning || batchTask != nil {
-            markRunningBatchItemsCancelled()
-        }
-        foregroundGeneration += 1
-        batchGeneration += 1
-        activeTask = nil
-        batchTask = nil
-        activeProgressJobID = nil
         activeBatchItemIDs.removeAll()
         batchProgressJobItems.removeAll()
         batchItemProgress.removeAll()
-        isProcessing = false
-        foregroundTaskRequested = false
-        isBatchRunning = false
-        isBatchPaused = false
-        canCancel = false
-        progressFraction = nil
-        progressMessage = nil
         commandOutput = localized(.cancelledTask)
-
-        for index in jobs.indices where jobs[index].status == .running {
-            jobs[index].status = .cancelled
-            jobs[index].finishedAt = Date()
-            jobs[index].message = "Cancelled"
-        }
     }
 
     public var canImportAssetsImmediately: Bool {
@@ -4568,6 +4546,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     public func runDeepSkyWorkflow(analyzeOnly: Bool) async {
         guard !rejectMissingAsset(in: lightAssets) else { return }
         await runJob(title: analyzeOnly ? "Deep Sky Frame Assessment" : "Deep Sky Recipe", kind: .stack) {
+            let jobID = self.activeProgressJobID
             try await self.calibrationLibrary.verifyStackProject(self.project)
             if self.deepSkySchema == nil { self.deepSkySchema = try await self.processingService.deepSkySchema() }
             let recipe = try self.deepSkyRecipeText()
@@ -4593,6 +4572,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                     )
                 }
             } catch {
+                try Task.checkCancellation()
+                guard self.activeProgressJobID == jobID else { throw CancellationError() }
                 // Even selection safeguards return a reviewable report. Never
                 // interpret process failure as a successful stack.
                 if let data = try? Data(contentsOf: directory.appendingPathComponent("report.json")),
@@ -4606,6 +4587,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 throw error
             }
             try Task.checkCancellation()
+            guard self.activeProgressJobID == jobID else { throw CancellationError() }
             var settings = self.deepSkySettings
             settings.lastReport = report
             self.lastPerformance = report.performance
@@ -5836,7 +5818,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             for path in try DeepSkyResultReuse.calibrationSourcePaths(values: settings.values) { addSourcePath(path) }
             try addRecipe(settings.lastReport?.recipe)
         }
-        for graph in [project.editGraph] + previewHistory.map(\.editGraph) + (editGraphUndoStack + editGraphRedoStack).map(\.editGraph) {
+        for graph in [project.editGraph] + history.previews.map(\.editGraph) + (history.undoStack + history.redoStack).map(\.editGraph) {
             for operation in graph.operations { try addRecipe(operation.parameters["recipe"]) }
         }
         if let additionalSource { paths.insert(additionalSource.path) }
@@ -5983,8 +5965,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     private func performLayerCompositeMutation(_ mutation: () -> Void) -> Bool {
         let projectSnapshot = project
         let activeLayerSnapshot = activeLayerID
-        let previewHistorySnapshot = previewHistory
-        let canStepBackSnapshot = canStepBack
+        let previewHistorySnapshot = history.previews
         let errorMessageSnapshot = errorMessage
 
         mutation()
@@ -5993,8 +5974,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             guard self.projectChangeGeneration == expectedGeneration else { return }
             self.project = projectSnapshot
             self.activeLayerID = activeLayerSnapshot
-            self.previewHistory = previewHistorySnapshot
-            self.canStepBack = canStepBackSnapshot
+            self.history.previews = previewHistorySnapshot
         }
         guard refreshVisibleLayerStackPreview(onFailure: processingService.requiresExistingInputFiles ? rollback : nil) else {
             if processingService.requiresExistingInputFiles == false {
@@ -6005,8 +5985,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             }
             project = projectSnapshot
             activeLayerID = activeLayerSnapshot
-            previewHistory = previewHistorySnapshot
-            canStepBack = canStepBackSnapshot
+            history.previews = previewHistorySnapshot
             return false
         }
         triggerAutosave()
@@ -7411,7 +7390,6 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         replaceMarkedPreview(nil)
         histogram = nil
         curveReferenceHistogram = nil
-        canStepBack = previewHistory.isEmpty == false
         errorMessage = nil
         commandOutput = ""
         triggerAutosave()
@@ -7822,8 +7800,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
 
             let projectSnapshot = project
             let activeLayerSnapshot = activeLayerID
-            let previewHistoryCount = previewHistory.count
-            let canStepBackSnapshot = canStepBack
+            let previewHistorySnapshot = history.previews
             appendPreviewHistoryState()
             project.appendArtifact(artifact)
             project.layers[layerIndex].maskArtifactID = artifact.id
@@ -7833,19 +7810,13 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                 guard self.projectChangeGeneration == expectedGeneration else { return }
                 self.project = projectSnapshot
                 self.activeLayerID = activeLayerSnapshot
-                if self.previewHistory.count > previewHistoryCount {
-                    self.previewHistory.removeLast(self.previewHistory.count - previewHistoryCount)
-                }
-                self.canStepBack = canStepBackSnapshot
+                self.history.previews = previewHistorySnapshot
                 try? FileManager.default.removeItem(at: output)
             }
             guard refreshVisibleLayerStackPreview(onFailure: rollback) else {
                 project = projectSnapshot
                 activeLayerID = activeLayerSnapshot
-                if previewHistory.count > previewHistoryCount {
-                    previewHistory.removeLast(previewHistory.count - previewHistoryCount)
-                }
-                canStepBack = canStepBackSnapshot
+                history.previews = previewHistorySnapshot
                 try? FileManager.default.removeItem(at: output)
                 return false
             }
@@ -8891,31 +8862,27 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
 
     public func undoEditGraphChange() {
         guard canModifyWorkspaceProducts,
-              let previous = editGraphUndoStack.popLast()
+              let previous = history.undo(current: currentEditGraphHistoryState())
         else {
             return
         }
 
-        editGraphRedoStack.append(currentEditGraphHistoryState())
         restoreEditGraphHistoryState(previous)
         editGraphNeedsReplay = true
         project.updatedAt = Date()
-        updateEditGraphHistoryAvailability()
         triggerAutosave()
     }
 
     public func redoEditGraphChange() {
         guard canModifyWorkspaceProducts,
-              let next = editGraphRedoStack.popLast()
+              let next = history.redo(current: currentEditGraphHistoryState())
         else {
             return
         }
 
-        editGraphUndoStack.append(currentEditGraphHistoryState())
         restoreEditGraphHistoryState(next)
         editGraphNeedsReplay = true
         project.updatedAt = Date()
-        updateEditGraphHistoryAvailability()
         triggerAutosave()
     }
 
@@ -8927,32 +8894,13 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     private func launch(_ operation: @escaping @MainActor () async -> Void) {
-        guard activeTask == nil, batchTask == nil, isBatchRunning == false, isProcessing == false else {
-            return
-        }
-
+        guard scene.available else { return }
         cancelCurvePreview()
-        foregroundGeneration += 1
-        let generation = foregroundGeneration
         rawPreviewGeneration += 1
-        foregroundTaskRequested = true
         rawPreviewTask?.cancel()
         rawPreviewTask = nil
         isRawPreviewUpdating = false
-
-        let task = Task { @MainActor in
-            await operation()
-            guard self.foregroundGeneration == generation else {
-                return
-            }
-            if self.isProcessing == false {
-                self.activeTask = nil
-                self.canCancel = false
-            }
-            self.foregroundTaskRequested = false
-            self.importPendingAssetsIfPossible()
-        }
-        activeTask = task
+        scene.launch(operation) { [weak self] in self?.importPendingAssetsIfPossible() }
     }
 
     private func setPreview(
@@ -9122,10 +9070,9 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     private func clearPreviewHistory() {
-        previewHistory.removeAll()
+        history.previews.removeAll()
         pendingLayerOpacityAdjustment = nil
         pendingLayerMaskAdjustment = nil
-        canStepBack = false
     }
 
     private func appendPreviewHistoryState() {
@@ -9145,16 +9092,12 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     private func appendPreviewHistoryState(_ state: PreviewHistoryState) {
-        previewHistory.append(state)
-        if previewHistory.count > 50 {
-            previewHistory.removeFirst(previewHistory.count - 50)
-        }
-        canStepBack = true
+        history.appendPreview(state)
     }
 
     @discardableResult
     private func restorePreviousPreviewState(command: String) -> Bool {
-        guard let previous = previewHistory.popLast() else {
+        guard let previous = history.previews.popLast() else {
             return false
         }
 
@@ -9186,7 +9129,6 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         replaceMarkedPreview(nil)
         histogram = nil
         curveReferenceHistogram = nil
-        canStepBack = previewHistory.isEmpty == false
         clearEditGraphHistory()
         errorMessage = historyPreviewIsMissing ? localized(.missingWorkspaceSourceError) : nil
         commandOutput = command
@@ -9195,21 +9137,11 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     private func clearEditGraphHistory() {
-        editGraphUndoStack.removeAll()
-        editGraphRedoStack.removeAll()
-        updateEditGraphHistoryAvailability()
+        history.clearEdits()
     }
 
     private func recordEditGraphUndoSnapshot() {
-        let snapshot = currentEditGraphHistoryState()
-        if editGraphUndoStack.last != snapshot {
-            editGraphUndoStack.append(snapshot)
-        }
-        if editGraphUndoStack.count > 50 {
-            editGraphUndoStack.removeFirst(editGraphUndoStack.count - 50)
-        }
-        editGraphRedoStack.removeAll()
-        updateEditGraphHistoryAvailability()
+        history.record(currentEditGraphHistoryState())
     }
 
     private func currentEditGraphHistoryState() -> EditGraphHistoryState {
@@ -9232,11 +9164,6 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         activeLayerID = state.activeLayerID.flatMap { layerID in
             state.layers.contains(where: { $0.id == layerID }) ? layerID : nil
         }
-    }
-
-    private func updateEditGraphHistoryAvailability() {
-        canUndoEditGraph = editGraphUndoStack.isEmpty == false
-        canRedoEditGraph = editGraphRedoStack.isEmpty == false
     }
 
     private func recordOperation(
@@ -13794,18 +13721,10 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         defer {
             if batchGeneration == generation {
                 persistBatchQueue()
-                isBatchRunning = false
-                isBatchPaused = false
-                batchTask = nil
+                scene.finishBatch(generation: generation)
                 activeBatchItemIDs.removeAll()
                 batchProgressJobItems.removeAll()
                 batchItemProgress.removeAll()
-                isProcessing = jobs.contains { $0.status == .running }
-                canCancel = isProcessing
-                if isProcessing == false {
-                    progressFraction = nil
-                    progressMessage = nil
-                }
                 importPendingAssetsIfPossible()
             }
         }
@@ -14177,21 +14096,11 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     private func assets(with role: CalibrationFrameRole) -> [PhotonStackAsset] {
-        if assetsByRole == nil {
-            assetsByRole = Dictionary(grouping: project.assets, by: \.role)
-        }
-        return assetsByRole?[role] ?? []
-    }
-
-    private static func batchRegistrationAssets(in project: PhotonStackProject) -> [PhotonStackAsset] {
-        let supportedKinds: Set<AssetKind> = [.raw, .fits, .tiff, .jpeg, .heif, .png]
-        let lights = project.assets.filter { $0.role == .light }
-        let sourceAssets = lights.isEmpty ? project.assets : lights
-        return sourceAssets.filter { supportedKinds.contains($0.kind) }
+        library.assets(with: role, in: project)
     }
 
     private static func batchRegistrationCandidateIDs(in project: PhotonStackProject) -> Set<PhotonStackAsset.ID> {
-        Set(batchRegistrationAssets(in: project).map(\.id))
+        Set(WorkspaceLibraryStore.batchRegistrationAssets(in: project).map(\.id))
     }
 
     private func resetBatchRegistrationSelection(selectAll: Bool) {
@@ -15393,15 +15302,12 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
 
         let jobID = UUID()
         let startedAt = Date()
-        let job = ProcessingJob(id: jobID, title: title, kind: kind, status: .running, outputURL: outputURL)
-        jobs.append(job)
-        activeProgressJobID = jobID
-        isProcessing = true
-        canCancel = true
+        jobStore.begin(ProcessingJob(id: jobID, title: title, kind: kind, status: .running, outputURL: outputURL))
         updateProgress(0, message: language.processingJobTitle(title))
         errorMessage = nil
 
         do {
+            try Task.checkCancellation()
             let progressScope = ProcessingProgressScope()
             let message = try await ProcessingProgressContext.$jobID.withValue(jobID) {
                 try await ProcessingProgressContext.$progressScope.withValue(progressScope) {
@@ -15447,37 +15353,11 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             finishJob(id: jobID, status: .failed, message: message, outputURL: outputURL, durationMilliseconds: Date().timeIntervalSince(startedAt) * 1000.0)
         }
 
-        guard activeProgressJobID == jobID else {
-            return
-        }
-        isProcessing = jobs.contains { $0.status == .running }
-        canCancel = isProcessing
-        if isProcessing == false {
-            progressFraction = nil
-            progressMessage = nil
-        }
-        activeProgressJobID = nil
-        activeTask = nil
+        jobStore.finish(id: jobID)
     }
 
     private func updateProgress(_ fraction: Double, message: String? = nil) {
-        guard fraction.isFinite else {
-            return
-        }
-        let incoming = min(max(fraction, 0), 1)
-        if isProcessing,
-           let progressFraction,
-           incoming < progressFraction
-        {
-            if let message {
-                progressMessage = message
-            }
-            return
-        }
-        progressFraction = incoming
-        if let message {
-            progressMessage = message
-        }
+        jobStore.update(fraction, message: message)
     }
 
     private func handleProcessingProgress(_ event: ProcessingProgressEvent) {
@@ -15811,26 +15691,9 @@ private enum ConsoleCommandError: Error {
     case unclosedQuote
 }
 
-private struct PreviewHistoryState {
-    var previewURL: URL?
-    var previewOperationID: EditOperation.ID?
-    var editGraphNeedsReplay: Bool
-    var canvasMode: WorkspaceCanvasMode
-    var activeLayerID: ProcessingLayer.ID?
-    var layers: [ProcessingLayer]
-    var editGraph: EditGraph
-}
-
 private struct LayerAdjustmentSession {
     var layerID: ProcessingLayer.ID
     var historyState: PreviewHistoryState
-}
-
-private struct EditGraphHistoryState: Equatable {
-    var editGraph: EditGraph
-    var previewOperationID: EditOperation.ID?
-    var layers: [ProcessingLayer]
-    var activeLayerID: ProcessingLayer.ID?
 }
 
 private struct ReplayRegisteredSequence {

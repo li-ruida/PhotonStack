@@ -89,3 +89,7 @@ On the same 32/64/272-frame recipes, the star-matching stage reported 0.015/0.03
 The canvas keeps its NSScrollView geometry and gesture handlers. Large sRGB display bitmaps can be uploaded once into a mipmapped Metal texture. The drawable follows the intersection of the document with the visible clip, scaled to backing pixels. Sampling is linear with mip selection when fitting and nearest at pixel zoom. Bitmap changes cancel prior uploads. Small, unsupported, oversized and annotated images retain the AppKit path. Neither path feeds display pixels back into scientific export.
 
 Viewport tests cover orientation and crop using a four-color Metal render target, visible-area bounds, texture lifetime during source changes and AppKit overlay fallback. The test target runs these device checks when Metal is available.
+
+## Scene lifetime
+
+Each editor owns a scene coordinator. Library selection and indexes, canvas state, job progress and bounded edit history live in separate Observation stores. The workspace model remains the command facade for existing controls. Reading selection alone does not subscribe a view to worker progress. Closing a workspace retires its foreground and batch generations. A cancelled job is still entered in the ledger unless its scene has already been retired. Results and partial reports must belong to the current job.

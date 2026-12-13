@@ -14,21 +14,20 @@
 #include <fstream>
 #include <iomanip>
 
+#include "photonstack/Runtime/FrameResources.hpp"
+#include "photonstack/WorkingMemory.hpp"
 #include "photonstack/ImageCodec.hpp"
 #include "photonstack/ImageInspector.hpp"
 #include "photonstack/NonlocalDenoiser.hpp"
 
 #include <algorithm>
-#include "photonstack/Runtime/FrameResources.hpp"
 #include <cmath>
 #include <limits>
 #include <numeric>
-#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <optional>
 #include <utility>
-#include "photonstack/WorkingMemory.hpp"
 
 namespace photonstack {
 namespace fs = std::filesystem;
@@ -470,7 +469,7 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         runtime::FrameResources resources(inputs.size(), unreserved,
             alignFrames || (streamSelected && !o.analysisOnly), directCache && !o.analysisOnly);
         const auto memoryBudget = resources.transientBytes();
-        std::mutex cacheWriter;
+        storage::SpillWriter cacheWriter;
         const auto saveAligned = [&](std::size_t index, auto&& image) {
             if (o.quality.overrides.size() == inputs.size() &&
                 o.quality.overrides[index] == FrameSelectionOverride::Reject) return;
@@ -479,13 +478,9 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
             if (directCache) {
                 const auto bytes = image.pixels.size() * sizeof(float);
                 const bool resident = resources.retainRegistered(index, bytes);
-                // Avoid concurrent large writes contending for the same
-                // volume while other workers are reading and registering.
-                std::unique_lock writer(cacheWriter, std::defer_lock);
-                if (!resident) writer.lock();
                 const auto r = detail::writeRegisteredFrame(aligned[index], std::forward<decltype(image)>(image),
                                                              o.stack.normalizeBackground,
-                                                             registered[index], resident);
+                                                             registered[index], resident, &cacheWriter);
                 if (resident && !registered[index].resident) resources.releaseRegistered(index);
                 ensure(r.ok, r.errorCode, r.message);
             } else write(image, aligned[index]);

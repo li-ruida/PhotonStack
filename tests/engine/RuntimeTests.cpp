@@ -3,6 +3,9 @@
 #include "photonstack/Runtime/TilePipeline.hpp"
 #include "photonstack/Storage/FrameTileReader.hpp"
 #include <atomic>
+#include <bit>
+#include <cstring>
+#include <random>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -98,6 +101,64 @@ void storageWindows() {
     require(!truncated.read(0, 0, values) && !truncated.read(0, 1, values));
 }
 
+void archive() {
+    using storage::PackedFrame;
+    constexpr auto block = PackedFrame::samplesPerBlock;
+    const auto root = fs::temp_directory_path() /
+        ("photon-archive-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    require(fs::create_directory(root));
+    struct Cleanup { fs::path dir; ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); } } cleanup{root};
+    std::mt19937 random(10101);
+    PixelStorage data(block * 3 + 1500);
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        std::uint32_t bits = random();
+        if (i < block || i >= 2 * block) {
+            if ((i & 3) == 3) bits = std::array<std::uint32_t, 4>{0, 0x3f7fffff, 0x3f800000, 0x3f800001}[(i/4+1) % 4];
+            else bits = (i/4+1) % 4 ? (0x44000000 | (bits & 0xffffff)) : 0;
+        }
+        data[i] = std::bit_cast<float>(bits);
+    }
+    // Exercise patches with all exceptional lanes, an exceptional reference
+    // color, hidden pixels, signed zero and alpha not representable in 2 bits.
+    data[0] = -0.F;
+    data[1] = std::bit_cast<float>(0x7fc01234u);
+    data[3] = .3F;
+    std::copy_n(data.data() + block, 1024, data.data() + 4096);
+    data[128*4] = 200000.F;
+    std::vector<char> encoded(block * sizeof(float));
+    PixelStorage actual(block);
+    for (unsigned length : {1, 17, 1023, 1024, 1025, 4096, 8191, int(block)}) {
+        for (unsigned start : {0U, unsigned(block)}) {
+            const auto n = PackedFrame::encode({data.data()+start, length}, encoded);
+            require(n && n <= length * sizeof(float));
+            require(PackedFrame::decode({encoded.data(), n}, {actual.data(), length}));
+            require(std::memcmp(data.data()+start, actual.data(), length * sizeof(float)) == 0);
+            if (n != length * sizeof(float)) {
+                require(!PackedFrame::decode({encoded.data(), n-1}, {actual.data(), length}));
+                require(!PackedFrame::decode({encoded.data(), n+1}, {actual.data(), length}));
+            }
+        }
+    }
+    std::shared_ptr<const PackedFrame> index;
+    storage::SpillWriter writer;
+    require(writer.write(root/"pixels", PixelStorage(data), index));
+    require(index && index->offsets.size() == 5 && index->offsets.back() == fs::file_size(root/"pixels"));
+    for (auto budget : {0U, 65536U, 4U << 20}) {
+        storage::FrameTileReader reader({{root/"pixels", {}, index}}, data.size(), 128, budget);
+        require(reader.bufferedBytes() <= budget);
+        for (std::size_t i = 0; i < 128; ++i) {
+            const auto start = std::size_t(random() % data.size());
+            const auto size = std::min<std::size_t>(1 + random() % (2 * block), data.size() - start);
+            actual.resize(size);
+            require(reader.read(0, start, actual));
+            require(!std::memcmp(actual.data(), data.data() + start, size * sizeof(float)));
+        }
+    }
+    fs::resize_file(root/"pixels", index->offsets.back()-1);
+    storage::FrameTileReader broken({{root/"pixels", {}, index}}, data.size(), 128, 4U << 20);
+    require(!broken.read(0, data.size()-1, {actual.data(), 1}));
+}
+
 void pipeline() {
     const auto caller = std::this_thread::get_id();
     for (bool overlap : {false, true}) for (unsigned failure : {0, 1, 2, 3}) {
@@ -132,4 +193,4 @@ void pipeline() {
     }
 }
 } // namespace
-int main() { geometry(); accounting(); storageWindows(); pipeline(); }
+int main() { geometry(); accounting(); storageWindows(); archive(); pipeline(); }

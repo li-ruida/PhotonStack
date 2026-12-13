@@ -1,5 +1,6 @@
 #pragma once
 #include "photonstack/PixelStorage.hpp"
+#include "photonstack/Storage/PackedFrame.hpp"
 #include <filesystem>
 #include <memory>
 #include <span>
@@ -10,6 +11,7 @@ namespace photonstack::storage {
 struct FrameSource {
     std::filesystem::path path;
     std::shared_ptr<const PixelStorage> resident;
+    std::shared_ptr<const PackedFrame> packed{};
 };
 
 // Raw, run-owned interleaved float planes. Different frames may be read

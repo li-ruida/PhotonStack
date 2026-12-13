@@ -92,6 +92,7 @@ let package = Package(
                 "src/StageProfile.cpp",
                 "src/WorkerPool.cpp",
                 "src/Storage/FrameTileReader.cpp",
+                "src/Storage/PackedFrame.cpp",
                 "src/Stacker.cpp",
                 "src/StarDetector.cpp",
                 "src/StarCentroid.cpp",

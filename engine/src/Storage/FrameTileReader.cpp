@@ -67,7 +67,7 @@ struct FrameTileReader::Impl {
     };
     std::vector<FrameSource> sources;
     std::size_t samples, windowBytes = 0, allocated = 0;
-    std::unique_ptr<char[]> buffer;
+    std::unique_ptr<float[]> buffer;
     std::vector<Window> windows;
 
     Impl(std::vector<FrameSource> frames, std::size_t length, std::size_t strip, std::size_t budget)
@@ -80,13 +80,16 @@ struct FrameTileReader::Impl {
         const auto bytes = strip * sizeof(float);
         // Read adjacent strips together on long sequences, and avoid one
         // system call per pixel on very small tiles. Never grow past budget.
-        if (bytes < 16384 || sources.size() >= 64) {
+        const bool packed = std::any_of(sources.begin(), sources.end(), [](auto& f) { return bool(f.packed); });
+        constexpr auto blockSize = PackedFrame::samplesPerBlock * sizeof(float);
+        if (packed || bytes < 16384 || sources.size() >= 64) {
             const std::size_t limit = bytes < 16384 ? 256U << 10 : 2U << 20;
             const auto capacity = std::min({limit, budget / diskCount, samples * sizeof(float)});
-            if (capacity / bytes >= 2) {
-                windowBytes = capacity / bytes * bytes;
+            if (packed && budget / diskCount >= blockSize) windowBytes = blockSize;
+            else if (capacity / bytes >= 2) windowBytes = capacity / bytes * bytes;
+            if (windowBytes) {
                 allocated = windowBytes * diskCount;
-                try { buffer = std::make_unique_for_overwrite<char[]>(allocated); }
+                try { buffer = std::make_unique_for_overwrite<float[]>(allocated / sizeof(float)); }
                 catch (const std::bad_alloc&) { allocated = windowBytes = 0; }
             }
         }
@@ -95,7 +98,7 @@ struct FrameTileReader::Impl {
         for (std::size_t i = 0; i < sources.size(); ++i) {
             if (sources[i].resident) continue;
             auto& window = windows[i];
-            if (windowBytes) window.data = buffer.get() + slot++ * windowBytes;
+            if (windowBytes) window.data = reinterpret_cast<char*>(buffer.get()) + slot++ * windowBytes;
             if (remaining) {
                 auto file = std::make_unique<File>();
                 if (file->open(sources[i].path, sources.size() >= 64)) {
@@ -134,6 +137,45 @@ bool FrameTileReader::read(std::size_t frame, std::size_t first, std::span<float
     File temporary;
     if (!window.file && !temporary.open(source.path, state.sources.size() >= 64)) return false;
     auto& file = window.file ? *window.file : temporary;
+    if (source.packed) {
+        const auto& offsets = source.packed->offsets;
+        constexpr auto block = PackedFrame::samplesPerBlock;
+        if (offsets.size() != 2 + (state.samples - 1) / block || offsets.front() != 0) return false;
+        // The retained window is optional. Under pressure the reader can
+        // still serve a strip with one transient block per active worker.
+        std::unique_ptr<float[]> temporaryBlock;
+        float* decoded = nullptr;
+        if (state.windowBytes >= block * sizeof(float)) decoded = reinterpret_cast<float*>(window.data);
+        else {
+            temporaryBlock = std::make_unique_for_overwrite<float[]>(block);
+            decoded = temporaryBlock.get();
+        }
+        std::unique_ptr<char[]> encoded;
+        while (!destination.empty()) {
+            const auto index = first / block;
+            const auto start = index * block;
+            const auto samples = std::min(block, state.samples - start);
+            if (window.first != start * sizeof(float) || !window.bytes) {
+                window.bytes = 0;
+                if (offsets[index + 1] <= offsets[index] || offsets[index + 1] > state.samples * sizeof(float))
+                    return false;
+                const auto length = offsets[index + 1] - offsets[index];
+                if (length > samples * sizeof(float)) return false;
+                if (!encoded) encoded = std::make_unique_for_overwrite<char[]>(block * sizeof(float));
+                if (!file.read(offsets[index], encoded.get(), length) ||
+                    !PackedFrame::decode({encoded.get(), length}, {decoded, samples})) return false;
+                if (!temporaryBlock) {
+                    window.first = start * sizeof(float);
+                    window.bytes = samples * sizeof(float);
+                }
+            }
+            const auto count = std::min(samples - first % block, destination.size());
+            std::copy_n(decoded + first % block, count, destination.data());
+            destination = destination.subspan(count);
+            first += count;
+        }
+        return true;
+    }
     if (bytes >= state.windowBytes)
         return file.read(offset, reinterpret_cast<char*>(destination.data()), bytes);
     window.bytes = 0;

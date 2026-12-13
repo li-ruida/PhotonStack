@@ -13,6 +13,7 @@
 #include "photonstack/Stacker.hpp"
 
 #include <algorithm>
+#include <type_traits>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -1290,7 +1291,8 @@ StackResult stackCachedRobustFrames(const std::vector<std::filesystem::path>& pa
     std::vector<storage::FrameSource> sources;
     sources.reserve(frameCount);
     for (std::size_t i = 0; i < frameCount; ++i)
-        sources.push_back({paths[i], registered.empty() ? nullptr : registered[i].resident});
+        sources.push_back({paths[i], registered.empty() ? nullptr : registered[i].resident,
+                           registered.empty() ? nullptr : registered[i].packed});
     storage::FrameTileReader reader(std::move(sources), output.sampleCount(), plan.strips.pixels * output.channels,
                                     detail::workingMemoryBudget() / 2);
     const auto readerCount = plan.readers;
@@ -1682,9 +1684,9 @@ static StackResult stackInputs(const std::vector<std::filesystem::path>& inputs,
                 StackProgressReporter progress(options, inputs.size());
                 return normalizeSingleFrameCoverage(std::move(output), progress, 0, 1);
             }
-            std::ifstream frame(inputs.front(), std::ios::binary);
-            const auto bytes = static_cast<std::streamsize>(output.sampleCount() * sizeof(float));
-            if (!frame.read(reinterpret_cast<char*>(output.pixels.data()), bytes))
+            storage::FrameTileReader reader({{inputs.front(), {}, shape.packed}}, output.sampleCount(),
+                                              output.sampleCount(), 0);
+            if (!reader.read(0, 0, output.pixels))
                 return stackError("TemporaryStorageReadFailed", "Unable to read the registered frame");
             StackProgressReporter progress(options, inputs.size());
             return normalizeSingleFrameCoverage(std::move(output), progress, 0, 1);
@@ -1716,7 +1718,8 @@ StackResult Stacker::stack(const std::vector<std::filesystem::path>& inputs, con
 
 template<class Image>
 static StackResult storeRegisteredFrame(const std::filesystem::path& path, Image&& image,
-                                        bool normalize, detail::RegisteredFrame& metadata, bool retainInMemory) {
+                                        bool normalize, detail::RegisteredFrame& metadata, bool retainInMemory,
+                                         storage::SpillWriter* writer) {
     if (image.channels != 4 || image.colorEncoding != ColorEncoding::Linear || image.pixels.size() != image.sampleCount())
         return stackError("TemporaryStorageInvalid", "Expected registered linear RGBA samples");
     metadata = {image.width, image.height, normalize ? sampledBackground(image) : std::array<float,3>{}, {}};
@@ -1729,17 +1732,32 @@ static StackResult storeRegisteredFrame(const std::filesystem::path& path, Image
             // Retention is optional; spill to the existing exact disk format.
         }
     }
+    if (writer) {
+        const detail::StageScope timer(detail::Stage::Write);
+        bool saved;
+        if constexpr (std::is_lvalue_reference_v<Image>)
+            saved = writer->writeRaw(path, image.pixels);
+        else
+            saved = writer->write(path, std::move(image.pixels), metadata.packed);
+        if (!saved)
+            return stackError("TemporaryStorageWriteFailed", "Unable to write registered frame: " + path.string());
+        StackResult result;
+        result.ok = true;
+        return result;
+    }
     return writeCachedFrame(path, image);
 }
 
 StackResult detail::writeRegisteredFrame(const std::filesystem::path& path, const ImageBuffer& image,
-                                         bool normalize, RegisteredFrame& metadata, bool retainInMemory) {
-    return storeRegisteredFrame(path, image, normalize, metadata, retainInMemory);
+                                         bool normalize, RegisteredFrame& metadata, bool retainInMemory,
+                                         storage::SpillWriter* writer) {
+    return storeRegisteredFrame(path, image, normalize, metadata, retainInMemory, writer);
 }
 
 StackResult detail::writeRegisteredFrame(const std::filesystem::path& path, ImageBuffer&& image,
-                                         bool normalize, RegisteredFrame& metadata, bool retainInMemory) {
-    return storeRegisteredFrame(path, std::move(image), normalize, metadata, retainInMemory);
+                                         bool normalize, RegisteredFrame& metadata, bool retainInMemory,
+                                         storage::SpillWriter* writer) {
+    return storeRegisteredFrame(path, std::move(image), normalize, metadata, retainInMemory, writer);
 }
 
 StackResult detail::combineRegisteredFrames(const std::vector<std::filesystem::path>& inputs,

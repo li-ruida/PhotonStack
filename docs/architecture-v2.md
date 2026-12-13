@@ -34,3 +34,9 @@ Use `tools/scripts/test-swift.sh` with its isolated settings and scratch directo
 - `TileLayout` separates non-overlapping output rectangles from input neighborhoods. `StripLayout` represents the linear, frame-major layout used by robust stack kernels, including partial rows.
 - `FrameTileReader` keeps immutable source ownership and independent per-frame read windows. Only one caller may read each frame at a time. Reads output tightly packed float samples.
 - `TilePlan` fits both buffers inside the configured shared tile cap. For suitable Metal reductions CPU workers load and normalize the next strip while the caller reduces the current strip. Publication and cancellation remain on the caller after speculative work has joined.
+
+### Temporary frame storage
+
+The workflow can relinquish an aligned RGBA allocation to `SpillWriter`. It encodes independent 65,536-pixel blocks into one scratch block and compacts them into the original allocation. Shared references remain read-only. A 256-pixel patch retains all low 24 color bits, a common high byte per channel, coverage codes and an exact exception table. Raw patches and entire raw blocks bypass expansion. Block offsets have run-local lifetime. Never use this codec for project interchange.
+
+The reader accounts for retained decoded windows separately from the transient per-worker block. Corrupt offsets, incomplete patches and short reads fail the stage. Tests compare arbitrary float bit patterns, exceptional coverage, unaligned strip boundaries, raw blocks and truncated files, including a sanitizer run.

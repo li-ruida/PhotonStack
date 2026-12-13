@@ -1,4 +1,5 @@
 #include "DeepSkyCommand.hpp"
+#include "WorkerControl.hpp"
 #include "OutputPath.hpp"
 #include "photonstack/StageProfile.hpp"
 #include "DeepSkyPreflight.hpp"
@@ -364,7 +365,10 @@ int runDeepSkyCommand(const std::vector<std::string>& args) {
         recipe.options.gpuAcceleration = recipe.options.computeBackend != ComputeBackend::CPU && gpuAcceleration.value_or(true);
         if (!fromMaster.empty() && (analysisOnly || !inputDirectory.empty() || recipePath.empty() || !analysisCache.empty()))
             throw std::invalid_argument("--from-master requires a recipe and cannot analyze or import lights");
-        const auto progress = [](const std::string& stage, double fraction, std::size_t frame, std::size_t total) {
+        runtime::WorkerControl control;
+        control.checkpoint();
+        const auto progress = [&control](const std::string& stage, double fraction, std::size_t frame, std::size_t total) {
+                control.checkpoint();
                 std::cout << "{\"type\":\"progress\",\"task\":\"deep-sky\",\"command\":\"deep-sky\",\"stage\":" << json(stage)
                     << ",\"progress\":" << fraction << ",\"step\":" << frame << ",\"total\":" << total << "}\n" << std::flush;
             };

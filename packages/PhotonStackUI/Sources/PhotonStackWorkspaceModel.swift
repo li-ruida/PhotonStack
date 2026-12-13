@@ -552,6 +552,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     private var pendingAssetImportURLs: [URL] = []
     private var batchRegistrationCandidateIDs: Set<PhotonStackAsset.ID> = []
     private var progressObserver: NotificationObserverToken?
+    let workerControls = WorkspaceWorkerControls()
     private var activeProgressJobID: UUID?
     private var activeBatchItemIDs: Set<BatchQueueItem.ID> = []
     private var batchProgressJobItems: [UUID: BatchQueueItem.ID] = [:]
@@ -3094,6 +3095,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
 
     public func cancelCurrentTask() {
         activeTask?.cancel()
+        workerControls.reset()
         batchTask?.cancel()
         cancelRawPreviewUpdate()
         commandOutput = localized(.cancelledTask)
@@ -3107,6 +3109,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         }
 
         activeTask?.cancel()
+        workerControls.reset()
         batchTask?.cancel()
         cancelRawPreviewUpdate()
         if isBatchRunning || batchTask != nil {
@@ -4534,9 +4537,11 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             let recipe = try self.deepSkyRecipeText()
             try recipe.write(to: recipeURL, atomically: true, encoding: .utf8)
             defer { try? FileManager.default.removeItem(at: recipeURL) }
-            let report = try await self.processingService.finishDeepSky(recipe: recipeURL,
-                master: URL(fileURLWithPath: previous.master), outputDirectory: directory, previous: previous,
-                buildIdentity: self.cacheBuildIdentity)
+            let report = try await self.workerControls.run {
+                try await self.processingService.finishDeepSky(recipe: recipeURL,
+                    master: URL(fileURLWithPath: previous.master), outputDirectory: directory, previous: previous,
+                    buildIdentity: self.cacheBuildIdentity)
+            }
             try Task.checkCancellation()
             var settings = self.deepSkySettings; settings.lastReport = report
             self.project.deepSkySettings = settings
@@ -4574,17 +4579,19 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             defer { try? FileManager.default.removeItem(at: recipeURL) }
             let report: DeepSkyReport
             do {
-                report = try await self.processingService.deepSky(
-                    recipe: recipeURL,
-                    outputDirectory: directory,
-                    analyzeOnly: analyzeOnly,
-                    analysisWorkers: self.analysisWorkerCount,
-                    stackWorkers: self.stackWorkerCount,
-                    computeBackend: self.computeBackend,
-                    buildIdentity: self.cacheBuildIdentity,
-                    analysisCache: self.deepSkySettings.lastReport?.analysisCache
-                        .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
-                )
+                report = try await self.workerControls.run {
+                    try await self.processingService.deepSky(
+                        recipe: recipeURL,
+                        outputDirectory: directory,
+                        analyzeOnly: analyzeOnly,
+                        analysisWorkers: self.analysisWorkerCount,
+                        stackWorkers: self.stackWorkerCount,
+                        computeBackend: self.computeBackend,
+                        buildIdentity: self.cacheBuildIdentity,
+                        analysisCache: self.deepSkySettings.lastReport?.analysisCache
+                            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+                    )
+                }
             } catch {
                 // Even selection safeguards return a reviewable report. Never
                 // interpret process failure as a successful stack.

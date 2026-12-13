@@ -63,3 +63,9 @@ Every frame report and output image digest matched. Longer runs benefit from red
 `DeepSkyGraph` models calibration, registration, review, manual selection, integration, crop, channel alignment, background, noise, development and retained outputs. The display policy recognizes legacy defaults. The receipt policy keeps the exact ordered inputs and stack settings. Source generations, engine digest, backend, master digest and report validation remain in the processing service.
 
 `EditDependencyGraph` indexes earlier producers by canonical path when importing linear history. Replay, workflow capture and full-size export use the target's ancestry. An ambiguous producer blocks its descendants. Pure preview transforms also validate cache receipts and effective settings. Sequence macros and layer composites retain their additional source checks.
+
+## Worker admission and control
+
+The desktop scheduler admits CLI subprocesses across workspaces using separate interactive and image lanes. Large sequence commands consume the image lane and share the existing native CPU pool and device budgets within the child process. Queue order respects task priority, with FIFO at equal priority. Cancellation removes queued work or triggers the active child's termination handler.
+
+For a foreground deep-sky workflow the parent connects a private socket to the child's standard input. The coordinator honors pause and resume at progress boundaries. Already issued work can finish. A paused process retains memory, scheduler admission and temporary products. Cancellation is still available. A lost controller releases the wait. Normal CLI calls leave stdin untouched. This control is independent of durable recovery after process termination.

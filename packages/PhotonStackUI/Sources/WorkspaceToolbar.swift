@@ -263,6 +263,19 @@ struct WorkspaceToolbar: ToolbarContent {
     @ViewBuilder
     private var primaryAction: some View {
         if model.hasActiveProcessing {
+            if model.workerControls.available {
+                let paused = model.workerControls.pauseRequested
+                Button {
+                    model.workerControls.togglePause()
+                } label: {
+                    Label(paused ? (chinese ? "继续" : "Resume") : (chinese ? "暂停" : "Pause"),
+                          systemImage: paused ? "play.fill" : "pause.fill")
+                }
+                .labelStyle(.iconOnly)
+                .accessibilityIdentifier("workspace.worker.pause")
+                .help(paused ? (chinese ? "继续处理" : "Resume processing")
+                      : (chinese ? "在下一个进度检查点暂停" : "Pause at the next progress checkpoint"))
+            }
             Button(chinese ? "取消" : "Cancel") { model.cancelCurrentTask() }
                 .disabled(!model.canCancel)
                 .help(model.canCancel

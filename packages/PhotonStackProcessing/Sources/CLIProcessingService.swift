@@ -941,6 +941,19 @@ public final class CLIProcessingService: ProcessingService {
     }
 
     private func run(_ arguments: [String], externalOutputIndex: Int? = nil) async throws -> ProcessingCommandResult {
+        try await ProcessingScheduler.shared.run(.init(arguments)) {
+            try await self.execute(arguments, externalOutputIndex: externalOutputIndex)
+        }
+    }
+
+    private func execute(_ arguments: [String], externalOutputIndex: Int?) async throws -> ProcessingCommandResult {
+        let control = arguments.first == "deep-sky" && arguments.contains("--recipe")
+            && arguments.contains("--output-dir") ? WorkerPauseControl.current : nil
+        let workerInput = try control?.connect()
+        defer {
+            try? workerInput?.close()
+            control?.disconnect()
+        }
         let processBox = ProcessBox()
         let startedAt = Date()
         let progressJobID = ProcessingProgressContext.jobID
@@ -976,6 +989,10 @@ public final class CLIProcessingService: ProcessingService {
                 ]
                 if let rawCache = inheritedEnvironment["LIBRAW_DATA_PATH"] {
                     environment["LIBRAW_DATA_PATH"] = rawCache
+                }
+                if let workerInput {
+                    process.standardInput = workerInput
+                    environment["PHOTONSTACK_WORKER_CONTROL"] = "stdin-v1"
                 }
                 process.environment = environment
                 process.standardOutput = outputPipe

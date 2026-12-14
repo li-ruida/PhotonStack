@@ -22,6 +22,13 @@ int main() {
     fs::create_directory(root);
     struct Cleanup { fs::path p; ~Cleanup() { std::error_code e; fs::remove_all(p, e); } } cleanup{root};
     {
+        using detail::distortionReferenceScore;
+        require(distortionReferenceScore(3.5, 66, 134) > distortionReferenceScore(3.9, 132, 134));
+        require(distortionReferenceScore(3.5, 66, 134) < distortionReferenceScore(5.0, 0, 134));
+        require(distortionReferenceScore(1.1, 0, 9) > distortionReferenceScore(1, 4, 9));
+        require(distortionReferenceScore(.75, 0, 9) == .75);
+        require(distortionReferenceScore(4, 0, 1) == 4);
+        require(distortionReferenceScore(4, 0, 6) == distortionReferenceScore(4, 5, 6));
         const auto megapixel = 1024ULL * 1024;
         const auto gib = 1024ULL * megapixel;
         require(detail::analysisFrameCapacity(8 * megapixel, 8 * megapixel, 711, 192, 3 * gib, 12) == 4);
@@ -206,6 +213,20 @@ int main() {
     require(finish.ok && finish.masterReused && finish.frames.empty());
     require(ImageCodec().read(finish.developed).image.pixels == developed.image.pixels);
     require(!DeepSkyWorkflow().finishMaster(result.master, root / "finish", options).ok);
+    {
+        auto mask = ImageCodec().read(result.master).image;
+        require(mask.channels == 4);
+        const auto middle = (64 * mask.width + 48) * 4 + 3;
+        mask.pixels[middle] = std::nextafter(1.0F, 0.0F);
+        for (unsigned y = 0; y < mask.height; ++y)
+            mask.pixels[(y * mask.width + 5) * 4 + 3] = 0.999F;
+        const auto path = root / "rounded-coverage.fits";
+        require(FitsCodec().write(mask, path).ok);
+        const auto digest = fileSHA256(path);
+        const auto rounded = DeepSkyWorkflow().finishMaster(path, root / "rounded-finish", options);
+        require(rounded.ok && rounded.cropX == 6 && rounded.cropWidth == 90 && rounded.cropHeight == 128);
+        require(fileSHA256(path) == digest);
+    }
     require(!result.denoiseStretchLocked && !finish.denoiseStretchLocked);
     auto lockedOptions = options;
     lockedOptions.lockDenoiseStretch = true;

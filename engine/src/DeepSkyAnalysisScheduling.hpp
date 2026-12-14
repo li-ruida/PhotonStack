@@ -13,6 +13,15 @@ namespace photonstack::detail {
 
 inline constexpr std::size_t maximumAnalysisFrameWorkers = 32;
 
+// In a drifting wide field the endpoint frames share less sky. Favor a
+// sharp frame near the middle, but let a substantially better endpoint win.
+// Keep measured scores above the coverage-only fallback (at most one).
+inline double distortionReferenceScore(double score, std::size_t index, std::size_t count) {
+    if (count < 3 || score <= 1) return score;
+    const double offset = 2.0 * double(index) / double(count - 1) - 1.0;
+    return 1.0 + (score - 1.0) * (1.0 - 0.25 * offset * offset);
+}
+
 inline std::size_t analysisFrameCapacity(std::uint64_t pixels, std::uint64_t referencePixels,
                                          std::size_t frames, std::uint32_t sampleSide,
                                          std::uint64_t memoryBudget, std::size_t cpuLimit,

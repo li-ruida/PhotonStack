@@ -65,7 +65,8 @@ PolynomialCorrectionFit fitPolynomialCorrection(const std::vector<MatchedStarPai
                                                 const std::vector<std::size_t>& indices,
                                                 const DistortionTransform& transform,
                                                 std::uint32_t width,
-                                                std::uint32_t height);
+                                                std::uint32_t height,
+                                                std::size_t termCount = kPolynomialFitTermCount);
 PolynomialCorrectionFit fitPolynomialCorrectionRobust(const std::vector<MatchedStarPair>& pairs,
                                                       const DistortionTransform& transform,
                                                       std::uint32_t width,

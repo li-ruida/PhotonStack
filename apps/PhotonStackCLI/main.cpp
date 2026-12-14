@@ -603,6 +603,9 @@ int registerImage(const std::vector<std::string>& args) {
               << "  \"detectedMovingStars\": " << registrationResult.detectedMovingStars << ",\n"
               << "  \"inlierRatio\": " << registrationResult.inlierRatio << ",\n"
               << "  \"usedFallback\": " << (registrationResult.usedFallback ? "true" : "false") << ",\n"
+              << "  \"distortionValidationStars\": " << registrationResult.distortionValidation.stars << ",\n"
+              << "  \"distortionEdgeErrorP90\": " << registrationResult.distortionValidation.edgeP90 << ",\n"
+              << "  \"distortionEdgePatchAgreement\": " << registrationResult.distortionValidation.edgePatchAgreement << ",\n"
               << "  \"message\": \"" << jsonEscape(registrationResult.message) << "\",\n"
               << "  \"output\": \"" << jsonEscape(outputPath->string()) << "\"\n"
               << "}\n";

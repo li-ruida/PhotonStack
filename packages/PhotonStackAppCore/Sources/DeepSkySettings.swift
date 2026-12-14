@@ -274,11 +274,17 @@ public struct DeepSkyReport: Codable, Equatable, Sendable {
         public var starShapeCount: Int? = nil
         public var fwhmEstimator: String? = nil
         public var matches: Int
+        public var distortionValidation: DistortionValidation? = nil
+        public var integrationWeight: Double? = nil
         public var positiveFraction, negativeFraction, residualRms: Double
         public var rejectedLowSamples, rejectedHighSamples, stackComparedSamples: UInt64
         public var errorCode, message: String
         public var reasons, warnings: [String]
         public var trails: [Trail]?
+        public struct DistortionValidation: Codable, Equatable, Sendable {
+            public var stars, edgeStars, patches, edgePatches: Int
+            public var p90, edgeP90, patchAgreement, edgePatchAgreement: Double
+        }
         public struct Trail: Codable, Equatable, Sendable {
             public var sign, samples: Int
             public var x1, y1, x2, y2: Double
@@ -300,6 +306,18 @@ public struct DeepSkyReport: Codable, Equatable, Sendable {
               Set(frames.map(\.input)).count == inputCount,
               selectedCount == frames.filter(\.selected).count,
               frames.allSatisfy({ !$0.selected || $0.usable }) else { throw DeepSkyRecipeError.invalidReport }
+        for frame in frames {
+            if let weight = frame.integrationWeight, !weight.isFinite || weight <= 0 {
+                throw DeepSkyRecipeError.invalidReport
+            }
+            if let v = frame.distortionValidation {
+                guard v.edgeStars >= 0, v.stars >= v.edgeStars, v.edgePatches >= 0, v.patches >= v.edgePatches,
+                      v.p90.isFinite, v.p90 >= 0, v.edgeP90.isFinite, v.edgeP90 >= 0,
+                      (0...1).contains(v.patchAgreement), (0...1).contains(v.edgePatchAgreement) else {
+                    throw DeepSkyRecipeError.invalidReport
+                }
+            }
+        }
         if !noiseReferencePaths.isEmpty || independentLuminanceNoise == true {
             guard !analysisOnly, noiseReferencePaths.count == 3,
                   frames.allSatisfy({ !$0.selected || $0.sha256?.count == 64 }) else {

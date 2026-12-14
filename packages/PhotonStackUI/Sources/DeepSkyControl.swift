@@ -78,6 +78,7 @@ struct DeepSkyRecipeSheet: View {
                 }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 280)
                     .help(chinese ? "排除只跳过本次堆栈，原片保留" : "Exclusion skips this stack; original files are retained")
                 Spacer(minLength: 8)
+                if let schema = model.deepSkySchema { SkyProfileControl(model: model, schema: schema) }
                 StackModeControl(model: model)
                 DeepSkyPreflightView(model: model)
             }

@@ -57,6 +57,8 @@ add_library(photonstack_engine STATIC
   src/RawCodec.cpp
   src/Registration.cpp
   src/Registration/TransformFit.cpp
+  src/Registration/WideFieldFit.cpp
+  src/Registration/WideFieldBootstrap.cpp
   src/Registration/Resampler.cpp
   src/ReconstructionProtection.cpp
   src/ScientificDisplayBridge.cpp

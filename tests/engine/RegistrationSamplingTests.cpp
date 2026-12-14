@@ -73,6 +73,11 @@ int main() {
         return true;
     }));
     require(sharp.applyTranslation(source,{.37F,-.42F}).pixels==b.pixels);
+    DistortionTransform polynomialOnly;
+    polynomialOnly.usePolynomial = true;
+    polynomialOnly.polynomialDx[0] = -.37F;
+    polynomialOnly.polynomialDy[0] = .42F;
+    require(sharp.applyDistortion(source, polynomialOnly).pixels == b.pixels);
     for(std::size_t i=0;i<source.pixelCount();++i) for(int c=0;c<3;++c) source.pixels[i*4+c]=-42;
     b=sharp.applySimilarity(source,transform);
     require(std::fabs(b.pixels[(16*33+16)*4]+42)<1e-5);

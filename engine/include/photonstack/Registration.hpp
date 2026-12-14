@@ -82,6 +82,17 @@ struct RegistrationOptions {
     bool collectAlignmentStars = false;
 };
 
+struct DistortionValidation {
+    std::size_t stars = 0;
+    std::size_t edgeStars = 0;
+    float p90 = 0;
+    float edgeP90 = 0;
+    std::size_t patches = 0;
+    std::size_t edgePatches = 0;
+    float patchAgreement = 0;
+    float edgePatchAgreement = 0;
+};
+
 struct RegistrationResult {
     bool ok = false;
     Translation translation;
@@ -101,6 +112,7 @@ struct RegistrationResult {
     // All native pairs used during refinement (including fit outliers), in
     // [reference x,y, moving x,y] order, to allow independent validation stars.
     std::vector<std::array<float, 4>> centroidRefinementPairs;
+    DistortionValidation distortionValidation;
     std::string errorCode;
     std::string message;
 };

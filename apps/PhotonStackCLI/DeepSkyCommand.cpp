@@ -174,7 +174,17 @@ std::string report(const DeepSkyWorkflowResult& r, const DeepSkyRecipe& recipe, 
             << ",\"inlierRatio\":" << f.registration.inlierRatio << ",\"registrationFallback\":" << boolean(f.registration.usedFallback)
             << ",\"centroidRefined\":" << boolean(f.registration.usedCentroidRefinement)
             << ",\"centroidRms\":" << f.registration.centroidRefinementRms
-            << ",\"registrationTransform\":{\"scale\":" << f.registration.transform.scale
+            << ",\"integrationWeight\":" << f.integrationWeight
+            << ",\"distortionValidation\":";
+        const auto& validation = f.registration.distortionValidation;
+        if (validation.patches) {
+            out << "{\"stars\":" << validation.stars << ",\"edgeStars\":" << validation.edgeStars
+                << ",\"p90\":" << validation.p90 << ",\"edgeP90\":" << validation.edgeP90
+                << ",\"patches\":" << validation.patches << ",\"edgePatches\":" << validation.edgePatches
+                << ",\"patchAgreement\":" << validation.patchAgreement
+                << ",\"edgePatchAgreement\":" << validation.edgePatchAgreement << '}';
+        } else out << "null";
+        out << ",\"registrationTransform\":{\"scale\":" << f.registration.transform.scale
             << ",\"rotationRadians\":" << f.registration.transform.rotationRadians
             << ",\"dx\":" << f.registration.transform.dx << ",\"dy\":" << f.registration.transform.dy << '}'
             << ",\"positiveFraction\":" << a.positiveFraction << ",\"negativeFraction\":" << a.negativeFraction

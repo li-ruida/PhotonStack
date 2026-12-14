@@ -81,6 +81,7 @@ struct DeepSkyFrameReport {
     SequenceFrameAssessment assessment;
     bool reference = false;
     double alignedCoverage = 0;
+    float integrationWeight = 1;
     std::string errorCode, message;
     std::uint64_t rejectedLowSamples = 0, rejectedHighSamples = 0, comparedSamples = 0;
 };

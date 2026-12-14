@@ -535,13 +535,13 @@ PolynomialCorrectionFit fitPolynomialCorrection(const std::vector<MatchedStarPai
                                                 const std::vector<std::size_t>& indices,
                                                 const DistortionTransform& transform,
                                                 std::uint32_t width,
-                                                std::uint32_t height) {
-    if (indices.size() < kPolynomialFitTermCount) {
+                                                std::uint32_t height, std::size_t termCount) {
+    if (termCount == 0 || termCount > DistortionTransform::polynomialTermCount || indices.size() < termCount) {
         return {};
     }
 
-    std::vector<std::vector<double>> matrixX(kPolynomialFitTermCount, std::vector<double>(kPolynomialFitTermCount + 1, 0.0));
-    std::vector<std::vector<double>> matrixY(kPolynomialFitTermCount, std::vector<double>(kPolynomialFitTermCount + 1, 0.0));
+    std::vector<std::vector<double>> matrixX(termCount, std::vector<double>(termCount + 1, 0.0));
+    auto matrixY = matrixX;
     const auto baseSource = [&](const MatchedStarPair& pair) {
         return transform.useProjective ? inverseProjectivePoint(pair.reference.x, pair.reference.y, transform.projective)
                                        : inverseSimilarityPoint(pair.reference.x, pair.reference.y, transform.global);
@@ -557,19 +557,19 @@ PolynomialCorrectionFit fitPolynomialCorrection(const std::vector<MatchedStarPai
         const double targetDx = static_cast<double>(pair.moving.x) - baseSourceX;
         const double targetDy = static_cast<double>(pair.moving.y) - baseSourceY;
         const auto terms = polynomialTerms(pair.reference.x, pair.reference.y, width, height);
-        for (std::size_t row = 0; row < kPolynomialFitTermCount; ++row) {
-            matrixX[row][kPolynomialFitTermCount] += terms[row] * targetDx;
-            matrixY[row][kPolynomialFitTermCount] += terms[row] * targetDy;
-            for (std::size_t column = 0; column < kPolynomialFitTermCount; ++column) {
+        for (std::size_t row = 0; row < termCount; ++row) {
+            matrixX[row][termCount] += terms[row] * targetDx;
+            matrixY[row][termCount] += terms[row] * targetDy;
+            for (std::size_t column = 0; column < termCount; ++column) {
                 matrixX[row][column] += terms[row] * terms[column];
                 matrixY[row][column] += terms[row] * terms[column];
             }
         }
     }
 
-    if (validIndices.size() < kPolynomialFitTermCount) return {};
+    if (validIndices.size() < termCount) return {};
     const double regularization = std::max(1.0e-8, static_cast<double>(validIndices.size()) * 1.0e-7);
-    for (std::size_t diagonal = 0; diagonal < kPolynomialFitTermCount; ++diagonal) {
+    for (std::size_t diagonal = 0; diagonal < termCount; ++diagonal) {
         const double scale = diagonal == 0 ? regularization * 0.01 : regularization;
         matrixX[diagonal][diagonal] += scale;
         matrixY[diagonal][diagonal] += scale;
@@ -578,13 +578,13 @@ PolynomialCorrectionFit fitPolynomialCorrection(const std::vector<MatchedStarPai
     std::vector<double> solutionX;
     std::vector<double> solutionY;
     if (!solveLinearSystem(matrixX, solutionX) || !solveLinearSystem(matrixY, solutionY) ||
-        solutionX.size() != kPolynomialFitTermCount || solutionY.size() != kPolynomialFitTermCount) {
+        solutionX.size() != termCount || solutionY.size() != termCount) {
         return {};
     }
 
     PolynomialCorrectionFit fit;
     fit.ok = true;
-    for (std::size_t index = 0; index < kPolynomialFitTermCount; ++index) {
+    for (std::size_t index = 0; index < termCount; ++index) {
         fit.dx[index] = static_cast<float>(solutionX[index]);
         fit.dy[index] = static_cast<float>(solutionY[index]);
         if (!std::isfinite(fit.dx[index]) || !std::isfinite(fit.dy[index])) return {};

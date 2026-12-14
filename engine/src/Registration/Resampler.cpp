@@ -1,4 +1,5 @@
 #include "TransformGeometry.hpp"
+#include "WideFieldFit.hpp"
 #include "photonstack/StageProfile.hpp"
 #include "photonstack/ParallelRanges.hpp"
 #include "../StraightAlphaSampling.hpp"
@@ -493,6 +494,15 @@ class DistortionCoordinateMapper {
 
 } // namespace
 
+std::vector<std::pair<float, float>> registration::distortionSourcePositions(const DistortionTransform& transform,
+    std::uint32_t width, std::uint32_t height, std::span<const MatchedStarPair> pairs) {
+    const DistortionCoordinateMapper mapper(transform, width, height);
+    std::vector<std::pair<float, float>> positions;
+    positions.reserve(pairs.size());
+    for (const auto& pair : pairs) positions.push_back(mapper.sourceForTarget(pair.reference.x, pair.reference.y));
+    return positions;
+}
+
 bool Registration::renderTranslationRows(const ImageBuffer& image, Translation translation,
                                          const RegistrationRowConsumer& consumer, const RegistrationPixelGrid* grid) const {
     if (!std::isfinite(translation.dx) || !std::isfinite(translation.dy)) {
@@ -568,7 +578,7 @@ bool Registration::renderDistortionRows(const ImageBuffer& image, const Distorti
     if (!validImageBuffer(image) || !finiteDistortionTransform(transform)) {
         return false;
     }
-    if (transform.controlPoints.empty() && !transform.useProjective)
+    if (transform.controlPoints.empty() && !transform.useProjective && !transform.usePolynomial)
         return renderSimilarityRows(image, transform.global, consumer, grid);
     const DistortionCoordinateMapper mapper(transform, image.width, image.height);
     return renderMappedRows(image, consumer, grid,
@@ -649,7 +659,7 @@ ImageBuffer Registration::applyAffine(const ImageBuffer& image, AffineTransform 
 ImageBuffer Registration::applyDistortion(const ImageBuffer& image, const DistortionTransform& transform,
                                           const RegistrationPixelGrid* grid) const {
     const detail::StageScope scope(detail::Stage::Warp);
-    if (backend_ == ComputeBackend::Metal && transform.controlPoints.empty() && !transform.useProjective &&
+    if (backend_ == ComputeBackend::Metal && transform.controlPoints.empty() && !transform.useProjective && !transform.usePolynomial &&
         finiteDistortionTransform(transform)) return applySimilarity(image, transform.global, grid);
     return collectRegisteredRows(image, grid, [&](const auto& consume) {
         return renderDistortionRows(image, transform, consume, grid);

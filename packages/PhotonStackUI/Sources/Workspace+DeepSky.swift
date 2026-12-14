@@ -368,6 +368,16 @@ extension PhotonStackWorkspaceModel {
                     settings.lastReport = partial
                     self.project.deepSkySettings = settings
                     self.triggerAutosave()
+                    if partial.errorCode == "SelectionNeedsReview" {
+                        let rejected = partial.frames.filter { $0.errorCode == "RegistrationRejected" }.count
+                        let minimum = DeepSkyReview.minimumKept(settings: settings, count: partial.inputCount)
+                        let detail = self.language == .simplifiedChinese
+                            ? "保留 \(partial.selectedCount)/\(partial.inputCount) 张，至少需要 \(minimum) 张。" +
+                                (rejected > 0 ? "\(rejected) 张配准失败，请检查配准模型和参考帧。" : "请复查排除原因和手动标记。")
+                            : "Kept \(partial.selectedCount)/\(partial.inputCount) frames, minimum \(minimum). " +
+                                (rejected > 0 ? "Registration failed for \(rejected) frames. Check alignment and reference frame." : "Review exclusions and manual decisions.")
+                        throw ProcessingServiceError.invalidArguments(detail)
+                    }
                 }
                 throw error
             }

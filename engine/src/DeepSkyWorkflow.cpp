@@ -150,6 +150,15 @@ void finishImage(ImageBuffer stacked, const fs::path& directory, const DeepSkyWo
                std::isfinite(o.backgroundDenoiseStrength) && o.backgroundDenoiseStrength >= 0 && o.backgroundDenoiseStrength <= 1,
                "ArgumentInvalid", "Invalid denoise options");
         emit("crop", .86);
+        // Resampling a constant unit mask can round down by one Float32 ULP.
+        // A single such interior pixel splits the common-coverage rectangle.
+        // Canonicalize only that neighbor on the working copy, leaving the
+        // linear master and genuinely fractional coverage untouched.
+        if (stacked.channels == 4) {
+            const float roundedUnit = std::nextafter(1.0F, 0.0F);
+            for (std::size_t i = 3; i < stacked.pixels.size(); i += 4)
+                if (stacked.pixels[i] == roundedUnit) stacked.pixels[i] = 1.0F;
+        }
         auto rectangle = coverageRectangle(stacked, o.cropCoverage);
         ensure(rectangle.w > 2ULL * o.cropInset + 15 && rectangle.h > 2ULL * o.cropInset + 15,
             "CoverageInsufficient", "No sufficiently large common-coverage rectangle; review registration and crop settings");
@@ -616,7 +625,9 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                     ? 1 + f.native.validFraction * std::sqrt(double(f.native.starCount) + 1) *
                         (1 - .5 * f.native.medianEccentricity) / std::max(1.0, f.native.medianFwhm * f.native.medianFwhm)
                     : f.native.validFraction;
-                if (score > best) { best = score; reference = i; }
+                const double rank = o.stack.alignDistortion && o.referenceIndex < 0
+                    ? detail::distortionReferenceScore(score, i, inputs.size()) : score;
+                if (rank > best) { best = rank; reference = i; }
             };
             detail::orderedAnalysisFrames(inputs.size(), [&](std::size_t i) {
                 checkLight(i); emit("measure", measureEnd * i / inputs.size(), i + 1); return true;
@@ -681,6 +692,12 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                         : registration.estimateSimilarity(referenceImage, source, o.stack.registration);
                     else measured.registration = prepared ? registration.estimateTranslation(*prepared, source)
                         : registration.estimateTranslation(referenceImage, source, o.stack.registration);
+                    const auto& validation = measured.registration.distortionValidation;
+                    if ((validation.patches >= 32 && validation.patchAgreement < .58F) ||
+                        (validation.edgePatches >= 20 && validation.edgePatchAgreement < .52F)) {
+                        measured.registration.ok = false;
+                        measured.registration.message = "Star patches disagree across the registered field";
+                    }
                     if (!measured.registration.ok || measured.registration.usedFallback || measured.registration.matches < o.stack.registration.minimumMatches) {
                         return measured;
                     }
@@ -907,12 +924,28 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         stackOptions.alignTranslation = stackOptions.alignSimilarity = stackOptions.alignAffine = stackOptions.alignDistortion = false;
         stackOptions.registration.refineSimilarityCentroids = false;
         stackOptions.alignmentReference.clear(); stackOptions.frameWeights.clear();
+        const bool useDistortionWeights = o.stack.alignDistortion && o.stack.frameWeights.empty() &&
+            o.stack.method != StackMethod::Maximum && o.stack.method != StackMethod::Minimum &&
+            std::count_if(result.frames.begin(), result.frames.end(), [](const auto& f) {
+                return f.assessment.selected && f.registration.distortionValidation.patches > 0;
+            }) >= static_cast<std::ptrdiff_t>((result.selectedCount + 1) / 2);
         for (std::size_t i = 0; i < inputs.size(); ++i) if (result.frames[i].assessment.selected) {
+            auto& frame = result.frames[i];
             ensure(o.cfaDrizzle || streamSelected || !aligned[i].empty(), "SelectionInvalid", "A selected frame has no valid registration output");
             selected.push_back(o.cfaDrizzle || streamSelected ? result.frames[i].input : aligned[i]); selectedIndices.push_back(i);
             if (!o.stack.frameWeights.empty()) {
                 ensure(o.stack.frameWeights.size() == inputs.size(), "ArgumentInvalid", "One weight is required per input");
-                stackOptions.frameWeights.push_back(o.stack.frameWeights[i]);
+                frame.integrationWeight = o.stack.frameWeights[i];
+                stackOptions.frameWeights.push_back(frame.integrationWeight);
+            } else if (useDistortionWeights) {
+                const auto& validation = frame.registration.distortionValidation;
+                const float blur = std::max(0.0F, std::max(validation.p90, validation.edgeP90) - .65F);
+                if (!frame.reference && validation.patches) {
+                    const float agreement = validation.edgePatches >= 20
+                        ? std::min(validation.patchAgreement, validation.edgePatchAgreement) : validation.patchAgreement;
+                    frame.integrationWeight = std::clamp(agreement * agreement / (1.F + 2.F * blur * blur), .2F, 1.F);
+                }
+                stackOptions.frameWeights.push_back(frame.integrationWeight);
             }
         }
         ensure(selected.size() >= 3, "SelectionNeedsReview", "At least three usable lights are required");

@@ -121,6 +121,22 @@ struct DeepSkyReviewFrameDetail: View {
             metric(chinese ? "星点检测" : "Star detections", DeepSkyReview.starCountText(frame), id: "stars", codes: ["few-stars"],
                    additionalHelp: DeepSkyReview.starCountHelp(frame, chinese: chinese))
             metric(chinese ? "匹配星对" : "Matched pairs", frame.reference ? "—" : "\(frame.matches)", id: "matches", codes: ["RegistrationRejected"])
+            if let validation = frame.distortionValidation, validation.edgePatches >= 20 {
+                metric(chinese ? "边缘配准通过率" : "Edge alignment agreement",
+                       String(format: "%.0f", validation.edgePatchAgreement * 100),
+                       unit: "%", id: "edge-alignment", codes: ["RegistrationRejected"],
+                       additionalHelp: chinese ? "边缘抽查中，重合的星点图块所占比例。" : "Share of sampled edge star patches that agree after registration.")
+            }
+            if let validation = frame.distortionValidation, validation.edgeStars > 0 {
+                metric(chinese ? "边缘星位误差 P90" : "Edge star error P90",
+                       String(format: "%.2f", validation.edgeP90), unit: "px", id: "edge-residual",
+                       codes: ["RegistrationRejected"],
+                       additionalHelp: chinese ? "使用未参与拟合的边缘星点测量。" : "Measured on edge stars reserved from the fit.")
+            }
+            if frame.selected, let weight = frame.integrationWeight, weight < 0.995 {
+                metric(chinese ? "入栈权重" : "Stack weight", String(format: "%.2f", weight),
+                       unit: "×", id: "integration-weight", codes: [])
+            }
         }
         .accessibilityIdentifier("review.detail.metrics")
     }

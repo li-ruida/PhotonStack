@@ -1,5 +1,6 @@
 #include "Registration/TransformFit.hpp"
 #include "Registration/ReferenceCatalogCache.hpp"
+#include "Registration/WideFieldFit.hpp"
 #include "photonstack/StageProfile.hpp"
 #include "photonstack/ParallelRanges.hpp"
 #include "photonstack/Registration.hpp"
@@ -1088,6 +1089,39 @@ RegistrationResult matchDistortion(const ImageBuffer& reference, const ImageBuff
     if (!catalogs.status.ok) return catalogs.status;
     const RegistrationCatalogs coarse(catalogs, options.starDetection.maxStars);
     const auto globalResult = matchSimilarity(coarse, options);
+    auto seed = globalResult;
+    if (!seed.ok && options.minimumMatches > 12 && std::min(catalogs.referenceStars.size(), catalogs.movingStars.size()) >= 400) {
+        RegistrationOptions seedOptions = options;
+        seedOptions.minimumMatches = 12;
+        seed = matchSimilarity(coarse, seedOptions);
+    }
+    if (seed.ok && reference.width == moving.width && reference.height == moving.height) {
+        const auto verifiedFit = [&](const DistortionTransform& initial) -> std::optional<WideFieldFit> {
+            auto wide = fitWideField(catalogs.referenceStars, catalogs.movingStars, reference.width, reference.height, initial);
+            if (wide.matches < options.minimumMatches || wide.validation.p90 > 2.5F || wide.validation.edgeP90 > 2.8F)
+                return std::nullopt;
+            validateDistortionPatches(reference, moving, catalogs.referenceStars, wide.transform, wide.validation);
+            if (wide.validation.patchAgreement < .72F || wide.validation.edgePatchAgreement < .65F) return std::nullopt;
+            return wide;
+        };
+        auto wide = verifiedFit(DistortionTransform{.global = seed.transform});
+        if (!wide && std::min(catalogs.referenceStars.size(), catalogs.movingStars.size()) >= 600) {
+            if (auto initial = bootstrapWideField(reference, moving, seed.transform)) wide = verifiedFit(*initial);
+        }
+        if (wide) {
+            transform = std::move(wide->transform);
+            seed.matches = wide->matches;
+            seed.detectedReferenceStars = catalogs.referenceStars.size();
+            seed.detectedMovingStars = catalogs.movingStars.size();
+            seed.inlierRatio = std::min(1.F, static_cast<float>(seed.matches) /
+                std::min(seed.detectedReferenceStars, seed.detectedMovingStars));
+            seed.usedFallback = false;
+            seed.distortionValidation = wide->validation;
+            seed.message = transform.controlPoints.empty() ? "Wide-field cubic distortion validated on reserved stars"
+                                                          : "Wide-field cubic and local distortion validated on reserved stars";
+            return seed;
+        }
+    }
     if (!globalResult.ok) {
         return globalResult;
     }
@@ -1235,6 +1269,9 @@ RegistrationResult matchDistortion(const ImageBuffer& reference, const ImageBuff
         result.message = transform.usePolynomial
                              ? "Distortion used projective and polynomial baselines with local residual control points"
                              : "Distortion used projective baseline with local residual control points";
+    }
+    if (!result.usedFallback) {
+        validateDistortionPatches(reference, moving, catalogs.referenceStars, transform, result.distortionValidation);
     }
     return result;
 }

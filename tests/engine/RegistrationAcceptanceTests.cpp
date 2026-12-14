@@ -104,6 +104,38 @@ void testPreparedReference() {
             "dense preparation masked an invalid coarse star limit");
 }
 
+void testWideFieldWarp() {
+    ImageBuffer reference;
+    reference.width = 1560;
+    reference.height = 1080;
+    reference.channels = 1;
+    reference.pixels.resize(reference.sampleCount());
+    auto moving = reference;
+    std::mt19937 random(913);
+    std::uniform_real_distribution<float> jitter(-4, 4), brightness(.4F, 1);
+    const auto addStar = [](ImageBuffer& image, float x, float y, float peak) {
+        for (int iy = int(y) - 4; iy <= int(y) + 4; ++iy) for (int ix = int(x) - 4; ix <= int(x) + 4; ++ix) {
+            const float dx = ix - x, dy = iy - y;
+            image.pixels[std::size_t(iy) * image.width + ix] += peak * std::exp(-(dx * dx + dy * dy) / 3.F);
+        }
+    };
+    for (int y = 39; y < 1040; y += 26) for (int x = 39; x < 1510; x += 26) {
+        const float rx = x + jitter(random), ry = y + jitter(random);
+        const float u = (rx - 780) / 780, v = (ry - 540) / 540;
+        const float peak = brightness(random);
+        addStar(reference, rx, ry, peak);
+        addStar(moving, rx - 8 + 11 * u * u + 2 * v * v * v, ry + 4 - 6 * u * v + 4 * u * u * u, peak);
+    }
+    RegistrationOptions options;
+    options.minimumMatches = 30;
+    DistortionTransform fitted;
+    const auto result = Registration().estimateDistortion(reference, moving, fitted, options);
+    require(result.ok && fitted.usePolynomial && result.distortionValidation.stars > 100,
+            "distorted field did not produce a validated fit");
+    require(result.distortionValidation.edgeP90 < .8F && result.distortionValidation.edgePatchAgreement > .95F,
+            "distortion fit failed to align held-out edge stars");
+}
+
 void testTiedOffsetModes() {
     ImageBuffer moving;
     moving.width = 220; moving.height = 140; moving.channels = 1;
@@ -148,6 +180,7 @@ void testTiedOffsetModes() {
 }
 int main() {
     testPreparedReference();
+    testWideFieldWarp();
     testTiedOffsetModes();
     RegistrationOptions options;
     options.minimumMatches = 30; options.matchTolerance = 1;

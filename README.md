@@ -33,13 +33,16 @@ The command-line tools use the same C++20 engine.
 
 ## Workflow examples
 
-These four images use 1,294 of 1,460 exposures. The screenshots show the
-finished TIFFs in the English workspace. Each comparison shows one actual
-exposure from the stack on the left and the finished stack on the right.
-Both views show the same region at the same scale. For M31, the Helix
-and the Veil, the single exposure uses the same star color gains as the
-stack. PhotonStack develops each view separately, so the automatic
-stretch can differ.
+These four images use 1,294 of 1,460 exposures. View the workspace in
+[English](https://astro.ruida.li/?lang=en&step=workspace#process) or
+[中文](https://astro.ruida.li/?lang=zh&step=workspace#process).
+
+Each comparison shows one exposure used in the stack on the left and
+the finished stack on the right. Drag the divider to move the two
+matching 2× close-ups. The single frames are aligned to the stack and
+developed separately. M31, the Helix and the Veil use the same star
+color gains as their stacks. The M31 and Helix single frames have
+individual brightness curves to reveal faint structure.
 
 | Field | Frames stacked / captured | 16-bit sRGB TIFF | Compare |
 | --- | ---: | ---: | --- |

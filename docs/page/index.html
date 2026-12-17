@@ -1,20 +1,26 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#ffffff">
-  <meta name="description" content="PhotonStack 是开源的 macOS 深空摄影叠加工作台。查看仙女座星系、螺旋星云、面纱星云与歙县银河的英文工作台截图，拖动滑杆对比单张曝光与多张堆栈成片。">
-  <title>PhotonStack · 深空摄影工作台</title>
+  <meta name="description" content="PhotonStack is an open-source astrophotography workspace for macOS. Compare a single exposure with a finished stack of Andromeda, the Helix Nebula, the Veil Nebula or the Milky Way." data-zh="PhotonStack 是开源的 macOS 深空摄影叠加工作台。查看仙女座星系、螺旋星云、面纱星云与歙县银河的工作台截图，拖动滑杆对比单张曝光与多张堆栈成片。">
+  <title data-zh="PhotonStack · 深空摄影工作台">PhotonStack · Astrophotography for macOS</title>
+  <link rel="alternate" hreflang="en" href="?lang=en">
+  <link rel="alternate" hreflang="zh-CN" href="?lang=zh">
   <link rel="icon" href="assets/app-icon.png" type="image/png">
-  <link rel="stylesheet" href="style.css?v=6">
-  <script src="gallery.js?v=6" defer></script>
+  <link rel="stylesheet" href="style.css?v=7">
+  <script src="gallery.js?v=7" defer></script>
 </head>
 <body>
-  <a class="skip" href="#main">跳至正文</a>
+  <a class="skip" href="#main" data-zh="跳至正文">Skip to content</a>
   <header>
-    <nav aria-label="主导航">
-      <a href="https://github.com/li-ruida/PhotonStack/blob/master/docs/README.md">文档</a>
+    <nav class="languages" aria-label="Language" data-zh-label="语言">
+      <a lang="en" hreflang="en" data-lang="en" href="?lang=en" aria-current="true">English</a>
+      <a lang="zh-CN" hreflang="zh-CN" data-lang="zh" href="?lang=zh">中文</a>
+    </nav>
+    <nav aria-label="Main navigation" data-zh-label="主导航">
+      <a href="https://github.com/li-ruida/PhotonStack/blob/master/docs/README.md" data-zh="文档">Docs</a>
       <a href="https://github.com/li-ruida/PhotonStack">GitHub <span aria-hidden="true">↗</span></a>
     </nav>
   </header>
@@ -22,83 +28,97 @@
     <section class="hero" aria-labelledby="title">
       <div class="intro">
         <h1 id="title" lang="en">PhotonStack</h1>
-        <p>macOS 深空摄影叠加工作台</p>
-        <a class="cta" href="https://github.com/li-ruida/PhotonStack/releases/latest" lang="en" aria-label="Download PhotonStack for macOS">
+        <p data-zh="macOS 深空摄影叠加工作台">Astrophotography for macOS</p>
+        <a class="cta" href="https://github.com/li-ruida/PhotonStack/releases/latest" aria-label="Download PhotonStack for macOS" data-zh-label="下载 Mac 版 PhotonStack">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
             <path d="M17.05 12.54c.03 3.63 3.18 4.84 3.21 4.85-.03.09-.5 1.72-1.66 3.4-1 1.45-2.04 2.89-3.68 2.92-1.62.04-2.14-.94-4-.94-1.85 0-2.43.91-3.96.98-1.58.06-2.79-1.57-3.79-3.02-2.06-2.97-3.63-8.4-1.52-12.07a5.92 5.92 0 0 1 5.02-3.05c1.57-.03 3.05 1.04 4.01 1.04.96 0 2.76-1.28 4.65-1.09.79.03 3 .32 4.42 2.39-.12.07-2.64 1.54-2.61 4.59zM14.99 3.61C15.82 2.61 16.38 1.22 16.22 0c-1.19.05-2.62.79-3.47 1.78-.76.87-1.42 2.27-1.24 3.61 1.32.1 2.66-.67 3.48-1.78z"/>
           </svg>
-          Download
+          <span data-zh="下载">Download</span>
         </a>
       </div>
       <figure class="plate">
-        <a class="full-link" href="assets/sky/m31/full.jpg" aria-label="查看完整成片">
-          <img width="1440" height="720" src="assets/sky/m31/after.webp" alt="M31 仙女座星系的暖色核心和旋臂间的尘带" fetchpriority="high">
+        <a class="full-link" href="assets/sky/m31/full.jpg" aria-label="View the full image" data-zh-label="查看完整成片">
+          <img width="1440" height="720" src="assets/sky/m31/after.webp" alt="The core and dust lanes of the Andromeda Galaxy" fetchpriority="high">
         </a>
         <figcaption>
-          <span id="plate-title">M31 · 仙女座星系</span>
-          <a class="compare-link" href="#process">单张与 654 张堆栈对比</a>
+          <span id="plate-title">M31 · Andromeda Galaxy</span>
+          <a class="compare-link" href="#process">Compare 1 vs 654 frames</a>
         </figcaption>
       </figure>
     </section>
     <section id="process" aria-labelledby="process-title">
       <div class="process-head">
-        <h2 id="process-title">实拍示例</h2>
-        <nav class="steps" aria-label="选择查看方式">
-          <a data-step="workspace" href="assets/sky/m31/workspace.webp" aria-current="true">英文工作台</a>
-          <a data-step="finish" href="assets/sky/m31/single.webp">堆栈对比</a>
-          <a data-step="export" href="assets/sky/m31/full.jpg">完整成片</a>
+        <h2 id="process-title" data-zh="实拍示例">Examples</h2>
+        <nav class="steps" aria-label="Choose a view" data-zh-label="选择查看方式">
+          <a data-step="workspace" href="assets/sky/m31/workspace.webp" aria-current="true" data-zh="工作台">Workspace</a>
+          <a data-step="finish" href="assets/sky/m31/single.webp?v=7" data-zh="堆栈对比">Compare</a>
+          <a data-step="export" href="assets/sky/m31/full.jpg" data-zh="完整成片">Full image</a>
         </nav>
       </div>
-      <nav class="examples" aria-label="选择拍摄目标">
+      <nav class="examples" aria-label="Choose a target" data-zh-label="选择拍摄目标">
         <a data-workflow="m31" href="assets/sky/m31/workspace.webp" aria-current="true">
           <img src="assets/sky/m31/after.webp" alt="" width="1440" height="720">
-          <span>仙女座星系<small>M31</small></span>
+          <span><span data-zh="仙女座星系">Andromeda</span><small>M31</small></span>
         </a>
         <a data-workflow="helix" href="assets/sky/helix/workspace.webp">
           <img src="assets/sky/helix/after.webp" alt="" width="900" height="450">
-          <span>螺旋星云<small>NGC 7293</small></span>
+          <span><span data-zh="螺旋星云">Helix Nebula</span><small>NGC 7293</small></span>
         </a>
         <a data-workflow="mosaic" href="assets/sky/mosaic/workspace.webp">
           <img src="assets/sky/mosaic/after.webp?v=5" alt="" width="1200" height="600">
-          <span>面纱星云<small>双幅拼接</small></span>
+          <span><span data-zh="面纱星云">Veil Nebula</span><small data-zh="双幅拼接">Two panels</small></span>
         </a>
         <a data-workflow="milkyway" href="assets/sky/milkyway/workspace.webp">
           <img src="assets/sky/milkyway/after.webp" alt="" width="1440" height="720">
-          <span>歙县银河<small>广角星野</small></span>
+          <span><span data-zh="歙县银河">Milky Way</span><small data-zh="广角星野">Shexian</small></span>
         </a>
       </nav>
       <figure class="workspace">
         <figcaption aria-live="polite" aria-atomic="true">
-          <span id="caption">从 711 张 FITS 中选出 654 帧叠加，在曲线面板查看星系核心与尘带。</span>
-          <a id="original" href="assets/sky/m31/workspace.webp">放大截图 ↗</a>
+          <span id="caption">654 of 711 FITS frames stacked. The core and dust lanes are shown at 100% with the Curves panel open.</span>
+          <a id="original" href="assets/sky/m31/workspace.webp">Enlarge ↗</a>
         </figcaption>
         <a id="viewer" href="assets/sky/m31/workspace.webp">
-          <img src="assets/sky/m31/workspace.webp" width="3232" height="2000" alt="PhotonStack 英文工作台中的 M31 仙女座星系与直方图" loading="lazy">
+          <img src="assets/sky/m31/workspace.webp" width="3232" height="2000" alt="Andromeda and its histogram in the PhotonStack workspace" loading="lazy">
         </a>
+        <p id="app-language" data-zh="在软件中切换语言可前往 PhotonStack → 设置 → 通用 → 界面语言。">To change the app language, go to PhotonStack → Settings → General → Interface language.</p>
         <div id="comparison" hidden>
-          <div class="controls" role="group" aria-label="切换堆栈对比方式">
-            <button type="button" value="100"><span>单张未堆栈</span><small></small></button>
-            <button type="button" value="50"><span>左右对照</span></button>
+          <div class="controls" role="group" aria-label="Comparison mode" data-zh-label="切换堆栈对比方式">
+            <button type="button" value="100"><span data-zh="单张未堆栈">Single frame</span><small></small></button>
+            <button type="button" value="50"><span data-zh="左右对照">Split view</span></button>
             <button type="button" value="0"><span></span><small></small></button>
           </div>
           <div class="compare-image">
             <img class="after" width="1440" height="720" alt="">
             <img class="before" width="1440" height="720" alt="">
             <span class="divider" aria-hidden="true"></span>
-            <input type="range" min="0" max="100" step="any" value="50" aria-label="单张与堆栈成片的分界线" aria-describedby="compare-help">
+            <input type="range" min="0" max="100" step="any" value="50" aria-label="Divider between single frame and stack" data-zh-label="单张与堆栈成片的分界线" aria-describedby="compare-help">
             <div class="compare-status" hidden>
               <span role="status"></span>
-              <button type="button" hidden>重新加载</button>
+              <button type="button" hidden data-zh="重新加载">Retry</button>
             </div>
           </div>
-          <p id="compare-help">拖动分界线或按左右方向键对比，也可点选上方两侧单独查看。<br>单张取自实际入栈的参考帧。两侧按相同位置和比例裁切，分别自动显影，亮度可能不同。</p>
+          <p id="compare-help">
+            <span data-zh="拖动分界线或按左右方向键。下方两图会同步放大同一区域。">Drag the divider or use the arrow keys to move both close-ups across the same patch of sky.</span>
+          </p>
+          <div class="details" hidden>
+            <figure>
+              <figcaption><span data-zh="单张">Single frame</span><span>2×</span></figcaption>
+              <div class="detail-image" role="img"></div>
+            </figure>
+            <figure>
+              <figcaption><span id="stack-label"></span><span>2×</span></figcaption>
+              <div class="detail-image" role="img"></div>
+            </figure>
+          </div>
+          <p id="frame-source"></p>
         </div>
       </figure>
     </section>
   </main>
-  <footer aria-label="项目资源">
-    <a href="https://github.com/li-ruida/PhotonStack/blob/master/docs/build.md">构建指南</a>
-    <a href="https://github.com/li-ruida/PhotonStack/blob/master/docs/cli.md">命令行文档</a>
+  <footer aria-label="Project resources" data-zh-label="项目资源">
+    <a href="https://github.com/li-ruida/PhotonStack/blob/master/docs/build.md" data-zh="构建指南">Build guide</a>
+    <a href="https://github.com/li-ruida/PhotonStack/blob/master/docs/cli.md" data-zh="命令行文档">CLI guide</a>
     <a href="https://github.com/li-ruida/PhotonStack/blob/master/LICENSE">Apache 2.0</a>
   </footer>
 </body>

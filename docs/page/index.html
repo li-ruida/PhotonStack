@@ -9,8 +9,8 @@
   <link rel="alternate" hreflang="en" href="?lang=en">
   <link rel="alternate" hreflang="zh-CN" href="?lang=zh">
   <link rel="icon" href="assets/app-icon.png" type="image/png">
-  <link rel="stylesheet" href="style.css?v=7">
-  <script src="gallery.js?v=7" defer></script>
+  <link rel="stylesheet" href="style.css?v=8">
+  <script src="gallery.js?v=8" defer></script>
 </head>
 <body>
   <a class="skip" href="#main" data-zh="跳至正文">Skip to content</a>
@@ -37,12 +37,12 @@
         </a>
       </div>
       <figure class="plate">
-        <a class="full-link" href="assets/sky/m31/full.jpg" aria-label="View the full image" data-zh-label="查看完整成片">
-          <img width="1440" height="720" src="assets/sky/m31/after.webp" alt="The core and dust lanes of the Andromeda Galaxy" fetchpriority="high">
+        <a class="full-link" href="assets/sky/mosaic/full.jpg" aria-label="Enlarge the full Veil Nebula mosaic" data-zh-label="放大面纱星云完整拼接成片">
+          <img width="2200" height="2171" src="assets/sky/mosaic/full.jpg" alt="" fetchpriority="high">
         </a>
         <figcaption>
-          <span id="plate-title">M31 · Andromeda Galaxy</span>
-          <a class="compare-link" href="#process">Compare 1 vs 654 frames</a>
+          <span data-zh="面纱星云 · 234 张双幅拼接">Veil Nebula · 234 frames across two panels</span>
+          <a class="compare-link" href="?workflow=mosaic&amp;step=finish#process" data-zh="东面纱堆栈对比">Compare the Eastern Veil</a>
         </figcaption>
       </figure>
     </section>
@@ -51,7 +51,7 @@
         <h2 id="process-title" data-zh="实拍示例">Examples</h2>
         <nav class="steps" aria-label="Choose a view" data-zh-label="选择查看方式">
           <a data-step="workspace" href="assets/sky/m31/workspace.webp" aria-current="true" data-zh="工作台">Workspace</a>
-          <a data-step="finish" href="assets/sky/m31/single.webp?v=7" data-zh="堆栈对比">Compare</a>
+          <a data-step="finish" href="assets/sky/m31/single.webp?v=8" data-zh="堆栈对比">Compare</a>
           <a data-step="export" href="assets/sky/m31/full.jpg" data-zh="完整成片">Full image</a>
         </nav>
       </div>
@@ -84,7 +84,7 @@
         <p id="app-language" data-zh="在软件中切换语言可前往 PhotonStack → 设置 → 通用 → 界面语言。">To change the app language, go to PhotonStack → Settings → General → Interface language.</p>
         <div id="comparison" hidden>
           <div class="controls" role="group" aria-label="Comparison mode" data-zh-label="切换堆栈对比方式">
-            <button type="button" value="100"><span data-zh="单张未堆栈">Single frame</span><small></small></button>
+            <button type="button" value="100"><span data-zh="单张原片">Single exposure</span><small></small></button>
             <button type="button" value="50"><span data-zh="左右对照">Split view</span></button>
             <button type="button" value="0"><span></span><small></small></button>
           </div>
@@ -103,7 +103,7 @@
           </p>
           <div class="details" hidden>
             <figure>
-              <figcaption><span data-zh="单张">Single frame</span><span>2×</span></figcaption>
+              <figcaption><span data-zh="单张原片">Single exposure</span><span>2×</span></figcaption>
               <div class="detail-image" role="img"></div>
             </figure>
             <figure>

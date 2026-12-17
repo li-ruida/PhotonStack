@@ -1,7 +1,7 @@
 const fields = {
   m31: {
     selected: 654, captured: 711, seconds: 60, size: '1923 × 2404',
-    singleFrame: 274, detailY: '73%',
+    singleFrame: 274, detailY: '85%',
     en: {
       title: 'M31 · Andromeda Galaxy',
       workspace: 'The core and dust lanes are shown at 100% with the Curves panel open.',
@@ -29,7 +29,7 @@ const fields = {
   },
   mosaic: {
     selected: 133, captured: 144, seconds: 60, size: '3703 × 3655',
-    singleFrame: 101, detailY: '59%',
+    singleFrame: 101, detailY: '71%',
     west: { selected: 101, captured: 112 },
     en: {
       title: 'Veil Nebula · Two-panel mosaic',
@@ -115,7 +115,6 @@ for (const link of languageLinks) {
 
 const examples = [...document.querySelectorAll('[data-workflow]')];
 const steps = [...document.querySelectorAll('[data-step]')];
-const plate = document.querySelector('.plate img');
 const compareLink = document.querySelector('.compare-link');
 const viewer = document.querySelector('#viewer');
 const original = document.querySelector('#original');
@@ -280,26 +279,33 @@ function updateLink(link, selected, url) {
   else link.removeAttribute('aria-current');
 }
 
-function renderComparison(field, path, workflow) {
-  const { seconds, selected, west, singleFrame, captured } = field;
+function renderComparison(field, path, example) {
+  const { workflow } = example.dataset;
+  const { seconds, selected, west, singleFrame, captured, format = 'FITS' } = field;
   const { title, detail } = field[language];
   const target = west ? text('Eastern Veil', '东面纱星云') : title;
-  const panels = west ? text(
-    ` The Western Veil adds ${west.selected} frames for a total of ${selected + west.selected}.`,
-    `西面纱另用 ${west.selected} 张，完整拼接共 ${selected + west.selected} 张。`
-  ) : '';
-  caption.textContent = title + text(' — ', '。') + detail + panels;
+  const camera = format === 'NEF';
+  const source = camera ? text(
+    'The single exposure uses the camera’s own JPEG preview embedded in the NEF.',
+    '单张取自 NEF 内嵌的相机 JPEG 预览，保留机内色彩。'
+  ) : text(
+    'The single FITS exposure uses the full 16-bit range, without stretching or color correction.',
+    '单张 FITS 按 16 位原始范围显示，未做拉伸或调色。'
+  );
+  caption.textContent = target + text(' — ', '。') + source;
+  original.href = path + (camera ? 'source.jpg' : 'source.webp');
+  original.textContent = text('View uncropped frame ↗', '查看单张全幅 ↗');
   const total = exposureTime(seconds * selected);
-  controls[0].querySelector('small').textContent = text(`${seconds} s exposure`, `曝光 ${seconds} 秒`);
+  controls[0].querySelector('small').textContent = format + text(` · ${seconds} s`, ` · ${seconds} 秒`);
   const stackLabel = text(`${selected}-frame stack`, `${selected} 张堆栈`);
   controls[2].querySelector('span').textContent = stackLabel;
   controls[2].querySelector('small').textContent = text(`${total} total`, `累计 ${total}`);
   details.style.setProperty('--detail-y', field.detailY);
   document.querySelector('#stack-label').textContent = stackLabel;
   document.querySelector('#frame-source').textContent = text(
-    `The single exposure is frame ${singleFrame} of ${captured} in the ${west ? 'Eastern Veil ' : ''}sequence. Both views are aligned and developed separately, so brightness can differ.`,
-    `单张选自${west ? '东面纱' : '本组'} ${captured} 张原片中的第 ${singleFrame} 张，实际参与了堆栈。两图按星点对齐，分别显影，亮度可能不同。`
-  );
+    `Frame ${singleFrame} of ${captured} was used in this stack. The preview is aligned and cropped to match the finished image. `,
+    `单张为${west ? '东面纱' : '本组'} ${captured} 张原片中的第 ${singleFrame} 张，实际参与了堆栈。预览按星点对齐后裁切至相同视场。`
+  ) + detail;
   before.alt = text(`${target}, one ${seconds}-second exposure`, `${target}，单张曝光 ${seconds} 秒，未堆栈`);
   after.alt = text(`${target}, ${selected} frames stacked, ${total} total`, `${target}，${selected} 张堆栈，累计曝光 ${total}`);
   closeUps[0].setAttribute('aria-label', before.alt + text(', 2× detail', '，2 倍局部'));
@@ -313,7 +319,7 @@ function renderComparison(field, path, workflow) {
   }
   activePair = workflow;
   splitAt(50);
-  loadPair(path + 'single.webp?v=7', plate.src, ++loadId);
+  loadPair(path + 'single.webp?v=8', example.querySelector('img').src, ++loadId);
 }
 
 function renderImage(field, path, workspace) {
@@ -354,7 +360,6 @@ function render() {
   const step = (steps.find(a => a.dataset.step === params.get('step')) || steps[0]).dataset.step;
   const field = fields[workflow];
   const path = 'assets/sky/' + workflow + '/';
-  const { title } = field[language];
 
   for (const link of examples) {
     const target = link.dataset.workflow;
@@ -365,20 +370,14 @@ function render() {
     updateLink(link, target === step, linkTo(workflow, target));
   }
 
-  plate.src = example.querySelector('img').src;
-  plate.alt = text(`Detail of ${title}`, `${title}成片局部`);
-  document.querySelector('#plate-title').textContent = title;
-  document.querySelector('.full-link').href = path + 'full.jpg';
-  compareLink.href = linkTo(workflow, 'finish');
-  compareLink.textContent = text(`Compare 1 vs ${field.selected} frames`, `单张与 ${field.selected} 张堆栈对比`);
+  compareLink.href = linkTo('mosaic', 'finish');
 
   const compare = step === 'finish';
   viewer.hidden = compare;
   comparison.hidden = !compare;
-  original.hidden = compare;
   document.querySelector('#app-language').hidden = step !== 'workspace';
   if (compare) {
-    renderComparison(field, path, workflow);
+    renderComparison(field, path, example);
   } else {
     activePair = null;
     loadId++;

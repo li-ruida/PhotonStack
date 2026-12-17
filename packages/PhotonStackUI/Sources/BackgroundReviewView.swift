@@ -219,7 +219,7 @@ struct BackgroundReviewView: View {
         let panel = NSSavePanel(); panel.allowedContentTypes = [.json]; panel.nameFieldStringValue = "background-recipe.json"
         guard panel.runModal() == .OK, let file = panel.url else { return }
         do {
-            try model.validateExportDestination(file, additionalSource: session.source, includesSidecar: false)
+            try model.validateExportDestination(file, additionalSource: session.source)
             try session.saveRecipe(to: file); session.error = nil
         }
         catch { session.error = error.localizedDescription }

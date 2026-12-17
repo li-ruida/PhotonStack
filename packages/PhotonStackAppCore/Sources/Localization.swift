@@ -701,7 +701,6 @@ public enum LocalizedTextKey: String, CaseIterable, Codable, Sendable {
     case fitsValueMode
     case fitsValueModeHelp
     case jpegQuality
-    case exportSidecarFailed
     case noImage
     case assetSection
     case removeAssetAction
@@ -1111,7 +1110,6 @@ private enum LocalizedTextCatalog {
         .fitsValueMode: "FITS input values",
         .fitsValueModeHelp: "Scientific values are preserved only in FITS. PNG, JPEG, HEIF, and TIFF exports normalize or quantize the data.",
         .jpegQuality: "JPEG quality",
-        .exportSidecarFailed: "The image was exported, but its PhotonStack sidecar could not be saved.",
         .noImage: "No Image",
         .assetSection: "Asset",
         .removeAssetAction: "Remove Asset",
@@ -1520,7 +1518,6 @@ private enum LocalizedTextCatalog {
         .fitsValueMode: "FITS 输入数值",
         .fitsValueModeHelp: "保留原始浮点数值请导出 FITS；其他格式用于显示，会转换亮度范围或位深。",
         .jpegQuality: "JPEG 质量",
-        .exportSidecarFailed: "图像已导出，但无法保存 PhotonStack 辅助信息文件。",
         .noImage: "无图像",
         .assetSection: "素材",
         .removeAssetAction: "移除素材",

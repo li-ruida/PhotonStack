@@ -2523,7 +2523,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
 
     public func exportCustomCurvePresets(to url: URL) {
         do {
-            try validateExportDestination(url, includesSidecar: false)
+            try validateExportDestination(url)
             let library = CustomCurvePresetLibrary(presets: customCurvePresets)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

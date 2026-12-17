@@ -108,8 +108,11 @@ final class QAAutomation {
                     try await waitForDriver(output.appendingPathComponent(name + ".ready"))
                 }
                 await model.exportCurrentImage(to: destination)
-                guard model.errorMessage == nil, files.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
-                    throw failure(model.errorMessage ?? "Missing image or sidecar")
+                guard model.errorMessage == nil, FileManager.default.fileExists(atPath: destination.path) else {
+                    throw failure(model.errorMessage ?? "Missing exported image")
+                }
+                guard !FileManager.default.fileExists(atPath: sidecar.path) else {
+                    throw failure("Image export created an unexpected JSON file")
                 }
                 report["fixture"] = input.path
                 report["export"] = destination.path

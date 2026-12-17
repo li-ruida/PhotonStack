@@ -11,13 +11,9 @@ enum WorkspaceExportProtection {
         }
     }
 
-    static func validate(_ destination: URL, sources: [URL]) throws {
-        try validate([destination], sources: sources)
-    }
-
-    static func validateInBackground(_ destinations: [URL], sources: [URL], managedPreviewDirectory: URL? = nil) async throws {
+    static func validateInBackground(_ destination: URL, sources: [URL], managedPreviewDirectory: URL? = nil) async throws {
         let validation = Task.detached(priority: .userInitiated) {
-            try validate(destinations, sources: sources, managedPreviewDirectory: managedPreviewDirectory)
+            try validate(destination, sources: sources, managedPreviewDirectory: managedPreviewDirectory)
         }
         try await withTaskCancellationHandler {
             try await validation.value
@@ -25,14 +21,11 @@ enum WorkspaceExportProtection {
         } onCancel: { validation.cancel() }
     }
 
-    static func validate(_ destinations: [URL], sources: [URL], managedPreviewDirectory: URL? = nil) throws {
+    static func validate(_ destination: URL, sources: [URL], managedPreviewDirectory: URL? = nil) throws {
         try Task.checkCancellation()
-        let targets = destinations.map { destination in
-            let logical = destination.standardizedFileURL
-            let resolved = logical.resolvingSymlinksInPath()
-            return (logical: logical.path, resolved: resolved.path, identity: fileIdentity(resolved))
-        }
-        let needsIdentity = targets.contains { $0.identity != nil }
+        let target = destination.standardizedFileURL
+        let resolvedTarget = target.resolvingSymlinksInPath()
+        let targetIdentity = fileIdentity(resolvedTarget)
         let previewDirectory = managedPreviewDirectory?.standardizedFileURL
         let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "tif", "tiff", "heic", "heif", "hif"]
         var pending = sources
@@ -46,12 +39,9 @@ enum WorkspaceExportProtection {
                let recipe = SpectralCalibrationDisplayPreview.recipe(for: resolved) {
                 pending += SpectralCalibrationDisplayPreview.dependencies(for: recipe)
             }
-            let identity = needsIdentity ? fileIdentity(resolved) : nil
-            for target in targets {
-                if target.resolved == resolved.path || target.logical == logical.path ||
-                    (target.identity != nil && target.identity == identity) {
-                    throw Failure.protectedSource(source.path)
-                }
+            if resolvedTarget.path == resolved.path || target.path == logical.path ||
+                (targetIdentity != nil && targetIdentity == fileIdentity(resolved)) {
+                throw Failure.protectedSource(source.path)
             }
             // Match cache protection even when a source alias outside the
             // preview directory points to an app-managed image inside it.

@@ -129,9 +129,9 @@ available master-digest checks; they do not acquire a stronger reuse guarantee.
 
 Export destination validation protects project originals and processing
 dependencies before replay and before conversion. Canonical paths, symlink targets
-and filesystem identities cover path aliases and hard links. The image and its
-provenance sidecar are both checked; ordinary unreferenced export files retain
-their existing replacement behavior.
+and filesystem identities cover path aliases and hard links. Photo export writes only the
+chosen image. Existing metadata files beside it are left untouched, including
+when the user replaces a previous export.
 
 `WorkspaceStorageScanner` supplies both the read-only storage snapshot and cleanup
 candidates. It retains unknown files and protects originals, graph/report/master

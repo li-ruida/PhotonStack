@@ -101,21 +101,18 @@ func spectralFinishingKeepsCalibrationAcrossReviewExportAndReplay(mode: FITSPrev
     await model.exportCurrentImage(to: display)
     try #require(model.errorMessage == nil, "\(model.errorMessage ?? "")")
     #expect(try Data(contentsOf: display) == reference)
-    func sidecar(_ url: URL) throws -> [String: Any] {
-        let data = try Data(contentsOf: url.appendingPathExtension("photonstack.json"))
-        return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-    }
-    let metadata = try sidecar(display)
-    #expect(metadata["fitsPreviewMode"] as? String == mode.rawValue)
-    #expect((metadata["fitsPreview"] as? [String: Any])?["renderVersion"] as? Int == (mode == .spectralStructure ? 4 : 2))
+    let metadata = try exportedImageCLIReport(model, at: display)
+    #expect(metadata["appliedMode"] as? String == mode.rawValue)
+    #expect(metadata["renderVersion"] as? Int == (mode == .spectralStructure ? 4 : 2))
     #expect((metadata["spcc"] as? [String: Any])?["profileSHA"] as? String == evidence.profileSHA)
     let science = dir.appendingPathComponent("science.fits")
     for _ in 0..<2 {
         await model.exportCurrentImage(to: science)
         try #require(model.errorMessage == nil, "\(model.errorMessage ?? "")")
         #expect(try Data(contentsOf: science) == originalData)
-        let record = try sidecar(science)
-        #expect(record["fitsPreviewMode"] == nil)
+        let record = try exportedImageCLIReport(model, at: science)
+        #expect(record["command"] as? String == "spcc-export")
+        #expect(record["appliedMode"] == nil)
         #expect((record["spcc"] as? [String: Any])?["catalogSHA"] as? String == evidence.catalogSHA)
     }
     for file in [saved.appendingPathComponent("before.tiff"), saved.appendingPathComponent("after.tiff"),

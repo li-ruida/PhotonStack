@@ -24,6 +24,77 @@ struct FITSExportChoice {
 }
 
 extension PhotonStackWorkspaceModel {
+    /// Use the image being exported, even if a different frame is selected in
+    /// the sidebar or the canvas is showing a temporary full-size render.
+    func exportBaseName(for format: WorkspaceExportFormat) -> String {
+        let layer = canvasMode == .layerComposite ? visiblePreviewLayers.last : nil
+        let input = layer?.inputURL ?? currentInputURL
+        func single(_ url: URL) -> String {
+            let stem = url.deletingPathExtension().lastPathComponent
+            return AssetKind.detect(from: url).rawValue == format.rawValue ? stem + "-export" : stem
+        }
+        if let input {
+            if selectedAsset?.originalURL == input || selectedAsset?.mosaicFolder?.frames.contains(input) == true {
+                return single(input)
+            }
+            if let item = batchQueue.last(where: { $0.outputURL == input }) {
+                return single(item.inputURL)
+            }
+        }
+
+        let plan = canvasMode == .layerComposite
+            ? editGraphReplayPlan(targetURL: input, finalOperationIsEligible: isFullResolutionExportOperation)
+            : fullResolutionExportReplayPlan()
+        let source = plan?.input ?? input
+        let product = plan?.operations.last { $0.isEnabled && ($0.kind == .stack || $0.kind == .mosaic) }
+            ?? project.editGraph.operations.last {
+                guard let source, $0.isEnabled, $0.kind == .stack || $0.kind == .mosaic else { return false }
+                return $0.parameters["output"] == source.path || $0.parameters["previewOutput"] == source.path
+            }
+        if product?.kind == .mosaic || isShowingMosaicPreview {
+            let first = product?.parameters["panelIDs"]?.split(separator: ",").first
+            let panel = first.flatMap { UUID(uuidString: String($0)) }.flatMap { asset(withID: $0) } ?? mosaicAssets.first
+            if let panel {
+                let stem = panel.mosaicFolder?.directory.lastPathComponent ?? panel.originalURL.deletingPathExtension().lastPathComponent
+                return stem + "-mosaic"
+            }
+        }
+        if let reference = stackExportReference(product: product, source: source, input: input) {
+            return reference.deletingPathExtension().lastPathComponent + "-stack"
+        }
+        if let source, project.assets.contains(where: { $0.originalURL == source }) { return single(source) }
+        if let id = layer?.parameters["assetID"].flatMap(UUID.init(uuidString:)), let asset = asset(withID: id) {
+            return single(asset.originalURL)
+        }
+        return selectedAsset.map { single($0.originalURL) } ?? "photonstack-export"
+    }
+
+    private func stackExportReference(product: EditOperation?, source: URL?, input: URL?) -> URL? {
+        // A later analysis can replace the report while an earlier result is still on screen.
+        if let report = project.deepSkySettings?.lastReport, report.success, !report.analysisOnly {
+            let paths = [report.developed, report.backgroundMaster, report.master]
+            let matches = paths.contains { path in
+                !path.isEmpty && (path == source?.path || path == input?.path || path == product?.parameters["output"])
+            }
+            if matches, let frame = report.frames.first(where: \.reference)
+                ?? report.frames.first(where: { $0.index == report.referenceIndex }), !frame.input.isEmpty {
+                return URL(fileURLWithPath: frame.input)
+            }
+        }
+        guard let product, product.kind == .stack else { return nil }
+        if let artifact = product.parameters["sourceArtifactID"].flatMap(UUID.init(uuidString:)),
+           let sequence = project.artifacts.first(where: { $0.id == artifact }),
+           let id = sequence.parameters["referenceID"].flatMap(UUID.init(uuidString:)) {
+            return asset(withID: id)?.originalURL
+        }
+        // The standard alignment workflow registers against the middle light.
+        if let ids = product.parameters["calibrationLightIDs"]?.split(separator: ","), !ids.isEmpty {
+            let index = product.parameters["alignment"] == "none" ? 0 : ids.count / 2
+            if let id = UUID(uuidString: String(ids[index])), let light = asset(withID: id) { return light.originalURL }
+        }
+        return lightAssets.first?.originalURL
+    }
+
     public func exportCurrentImage(to output: URL) async {
         let choice = pendingFITSExportChoice
         pendingFITSExportChoice = nil
@@ -158,23 +229,6 @@ extension PhotonStackWorkspaceModel {
                 }
             }
             try Task.checkCancellation()
-            do {
-                try await self.validateExportDestinationInBackground(output, additionalSource: plan?.source ?? input)
-                try await self.writeExportSidecar(
-                    input: plan?.source ?? input,
-                    output: output,
-                    options: taskExportOptions,
-                    replacingImage: replacingImage,
-                    displayMode: mode, renderReport: renderReport,
-                    conversion: renderReport == nil ? result : nil,
-                    requestedOptions: taskRequestedExportOptions,
-                    rawOptions: taskRawOptions
-                )
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                self.errorMessage = "\(self.localized(.exportSidecarFailed)) \(self.processingErrorMessage(error))"
-            }
             return result
         }
     }
@@ -187,10 +241,9 @@ extension PhotonStackWorkspaceModel {
             && !FileManager.default.fileExists(atPath: output.path)
     }
 
-    func validateExportDestination(_ output: URL, additionalSource: URL? = nil, includesSidecar: Bool = true) throws {
+    func validateExportDestination(_ output: URL, additionalSource: URL? = nil) throws {
         let sources = try exportDestinationSources(additionalSource: additionalSource)
-        let destinations = includesSidecar ? [output, exportSidecarURL(for: output)] : [output]
-        try WorkspaceExportProtection.validate(destinations, sources: sources, managedPreviewDirectory: previewDirectory)
+        try WorkspaceExportProtection.validate(output, sources: sources, managedPreviewDirectory: previewDirectory)
     }
 
     private func validateExportDestinationInBackground(_ output: URL, additionalSource: URL? = nil) async throws {
@@ -198,7 +251,7 @@ extension PhotonStackWorkspaceModel {
         // Recreate the snapshot at each write boundary to retain source guards.
         let sources = try exportDestinationSources(additionalSource: additionalSource)
         try await WorkspaceExportProtection.validateInBackground(
-            [output, exportSidecarURL(for: output)], sources: sources, managedPreviewDirectory: previewDirectory)
+            output, sources: sources, managedPreviewDirectory: previewDirectory)
     }
 
     private func exportDestinationSources(additionalSource: URL?) throws -> [URL] {
@@ -235,115 +288,13 @@ extension PhotonStackWorkspaceModel {
 
     public func exportProductManifest(to output: URL) async {
         await runLocalJob(title: "Export Product Manifest", kind: .export) {
-            try self.validateExportDestination(output, includesSidecar: false)
+            try self.validateExportDestination(output)
             let markdown = self.productManifestMarkdown()
             let directory = output.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try markdown.write(to: output, atomically: true, encoding: .utf8)
             return "Exported product manifest: \(output.path)"
         }
-    }
-
-    private func writeExportSidecar(
-        input: URL,
-        output: URL,
-        options: ExportOptions,
-        replacingImage: Bool,
-        displayMode: FITSPreviewMode, renderReport: ProcessingCommandResult?,
-        conversion: ProcessingCommandResult?,
-        requestedOptions: ExportOptions,
-        rawOptions: RawProcessingOptions
-    ) async throws {
-        let operationDictionaries = project.editGraph.operations.map { operation -> [String: Any] in
-            [
-                "id": operation.id.uuidString,
-                "kind": operation.kind.rawValue,
-                "parameters": operation.parameters,
-                "isEnabled": operation.isEnabled,
-            ]
-        }
-        let fitsOutput = AssetKind.detect(from: output) == .fits
-        let report = renderReport.flatMap {
-            try? JSONSerialization.jsonObject(with: Data($0.standardOutput.utf8)) as? [String: Any]
-        }
-        let transfer = conversion.flatMap {
-            try? JSONSerialization.jsonObject(with: Data($0.standardOutput.utf8)) as? [String: Any]
-        }
-        let original = transfer?["fitsTransfer"] as? String == "original"
-        let storedSRGB = fitsOutput && transfer?["colorSpace"] as? String == "srgb"
-        // A neutral request masks nonfinite samples at scientific decode,
-        // before the renderer chooses between a saved, neutral or auto transfer.
-        let masksInvalid = displayMode.usesLinearReview && report?["command"] as? String == "review-preview"
-        var object: [String: Any] = [
-            "type": "photonstack-export",
-            "source": input.path,
-            "output": output.path,
-            "exportedAt": ISO8601DateFormatter().string(from: Date()),
-            "projectID": project.id.uuidString,
-            "projectName": project.name,
-            "exportOptions": [
-                "bitDepth": original ? "original" : (fitsOutput ? "float32" : options.bitDepth.rawValue),
-                "requestedBitDepth": requestedOptions.bitDepth.rawValue,
-                "colorSpace": original ? "original" : (fitsOutput ? (storedSRGB ? ExportColorSpace.srgb : .linearSRGB) : options.colorSpace).rawValue,
-                "requestedColorSpace": requestedOptions.colorSpace.rawValue,
-                "fitsValueMode": options.fitsValueMode.rawValue,
-                "requestedFitsValueMode": requestedOptions.fitsValueMode.rawValue,
-                "nonFiniteHandling": masksInvalid ? "mask" : Self.exportNonFiniteHandling(options: options, output: output),
-                "dynamicRangeHandling": original ? "byte-identical" : Self.exportDynamicRangeHandling(options: options, output: output),
-                "jpegQuality": options.jpegQuality,
-                "alphaHandling": Self.exportAlphaHandling(for: output),
-            ],
-            "rawOptions": [
-                "whiteBalanceMode": rawOptions.whiteBalanceMode.rawValue,
-                "exposureBias": rawOptions.exposureBias,
-                "blackLevelMode": rawOptions.blackLevelMode.rawValue,
-                "demosaicQuality": rawOptions.demosaicQuality.rawValue,
-                "linearOutput": rawOptions.linearOutput,
-            ],
-            "operations": operationDictionaries,
-        ]
-        if let transfer, transfer["fitsTransfer"] != nil {
-            let fields = ["fitsTransfer", "sourceSHA", "wcs", "unit", "planes", "primaryOnly", "range", "clippingApproved"]
-            object["fitsConversion"] = transfer.filter { fields.contains($0.key) }
-        }
-        if let calibration = report?["spcc"] as? [String: Any] {
-            object["spcc"] = calibration
-        }
-        if let report, report["command"] as? String != "spcc-export" {
-            // Persist reproducible measurements only, never the temporary
-            // preview's path, process timings or unrelated command output.
-            let fields = ["command", "renderVersion", "stretched", "skyModel", "skyCells", "colorConfidence",
-                          "stellarReferences", "stellarCorrections", "stellarGains", "redShift", "blueShift"]
-            object["requestedFitsPreviewMode"] = displayMode.rawValue
-            object["fitsPreviewMode"] = FITSReviewAppearance(report: report, requested: displayMode).identifier
-            object["fitsPreview"] = report.filter { fields.contains($0.key) }
-        }
-        let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
-        let sidecar = exportSidecarURL(for: output)
-        let writer = Task.detached(priority: .userInitiated) {
-            try Task.checkCancellation()
-            if replacingImage {
-                try data.write(to: sidecar, options: .atomic)
-            } else {
-                // A new image does not authorize overwriting an unrelated
-                // sidecar. Atomically publish a complete JSON or leave it alone.
-                let stage = sidecar.deletingLastPathComponent().appendingPathComponent(".\(UUID()).json")
-                try data.write(to: stage, options: .withoutOverwriting)
-                defer { try? FileManager.default.removeItem(at: stage) }
-                try Task.checkCancellation()
-                guard renamex_np(stage.path, sidecar.path, UInt32(RENAME_EXCL)) == 0 else {
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
-            }
-        }
-        try await withTaskCancellationHandler {
-            try await writer.value
-            try Task.checkCancellation()
-        } onCancel: { writer.cancel() }
-    }
-
-    private func exportSidecarURL(for output: URL) -> URL {
-        output.deletingLastPathComponent().appendingPathComponent("\(output.lastPathComponent).photonstack.json")
     }
 
     private static func effectiveExportOptions(_ options: ExportOptions, for output: URL, values: FITSValueMode?) -> ExportOptions {
@@ -365,40 +316,6 @@ extension PhotonStackWorkspaceModel {
             fitsValueMode: values ?? options.fitsValueMode,
             jpegQuality: options.jpegQuality
         )
-    }
-
-    private static func exportAlphaHandling(for output: URL) -> String {
-        switch output.pathExtension.lowercased() {
-        case "jpg", "jpeg":
-            return "flatten-black"
-        default:
-            return "preserve"
-        }
-    }
-
-    private static func exportNonFiniteHandling(options: ExportOptions, output: URL) -> String {
-        if options.fitsValueMode == .display {
-            return "display-zero"
-        }
-        switch output.pathExtension.lowercased() {
-        case "fits", "fit", "fts":
-            return "preserve"
-        default:
-            return "mask"
-        }
-    }
-
-    private static func exportDynamicRangeHandling(options: ExportOptions, output: URL) -> String {
-        switch output.pathExtension.lowercased() {
-        case "fits", "fit", "fts":
-            return options.fitsValueMode == .scientific
-                ? "float32-preserved"
-                : "display-normalized-float32"
-        default:
-            return options.fitsValueMode == .scientific
-                ? "integer-clamped-quantized"
-                : "display-normalized-quantized"
-        }
     }
 
     func defaultProductManifestURL() -> URL {

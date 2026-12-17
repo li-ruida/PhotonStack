@@ -123,7 +123,7 @@ func exportPreservesManagedReceiptReachedThroughSourceAlias(targetImage: Bool) a
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("ExportCancel-\(UUID().uuidString)")
     let sources = (0..<10_000).map { root.appendingPathComponent("source-\($0).fits") }
     let task = Task {
-        try await WorkspaceExportProtection.validateInBackground([root.appendingPathComponent("output.tiff")], sources: sources)
+        try await WorkspaceExportProtection.validateInBackground(root.appendingPathComponent("output.tiff"), sources: sources)
     }
     task.cancel()
     do {
@@ -148,9 +148,8 @@ func exportPreservesManagedReceiptReachedThroughSourceAlias(targetImage: Bool) a
     let protected = PhotonStackWorkspaceModel(project: project, language: .simplifiedChinese, autosaveEnabled: false, processingService: service,
         previewDirectory: root.appendingPathComponent("previews"))
     await protected.exportCurrentImage(to: output)
-    #expect(protected.errorMessage?.hasPrefix("不能覆盖项目原片") == true
-            && protected.errorMessage?.contains(sidecar.lastPathComponent) == true)
-    #expect(!FileManager.default.fileExists(atPath: output.path))
+    #expect(protected.errorMessage == nil)
+    #expect(try Data(contentsOf: output) == exportProtectionPNG)
     #expect(try String(contentsOf: sidecar, encoding: .utf8) == "original metadata")
     var ordinaryProject = PhotonStackProject(name: "Ordinary overwrite")
     ordinaryProject.addAssets(from: [selected])
@@ -159,6 +158,7 @@ func exportPreservesManagedReceiptReachedThroughSourceAlias(targetImage: Bool) a
     try Data("previous export".utf8).write(to: output)
     await ordinary.exportCurrentImage(to: output)
     #expect(ordinary.errorMessage == nil)
+    #expect(try String(contentsOf: sidecar, encoding: .utf8) == "original metadata")
     #expect(try Data(contentsOf: output) == exportProtectionPNG)
     #expect(try Data(contentsOf: selected) == exportProtectionPNG)
 }

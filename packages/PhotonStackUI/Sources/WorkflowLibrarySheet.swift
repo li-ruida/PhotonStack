@@ -367,7 +367,7 @@ struct WorkflowLibrarySheet: View {
 
 extension PhotonStackWorkspaceModel {
     func exportReusableWorkflow(_ workflow: ReusableWorkflow, to url: URL, repository: WorkflowRepository) async throws {
-        try validateExportDestination(url, includesSidecar: false)
+        try validateExportDestination(url)
         try await repository.exportWorkflow(workflow, to: url)
     }
 }

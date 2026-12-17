@@ -219,7 +219,7 @@ extension PhotonStackWorkspaceModel {
     public func exportDeepSkyRecipe(to url: URL) {
         guard !isProcessing else { return }
         do {
-            try validateExportDestination(url, includesSidecar: false)
+            try validateExportDestination(url)
             try deepSkyRecipeText().write(to: url, atomically: true, encoding: .utf8)
         }
         catch { errorMessage = processingErrorMessage(error) }

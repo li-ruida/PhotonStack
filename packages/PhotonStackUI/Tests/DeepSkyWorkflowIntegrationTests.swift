@@ -768,6 +768,9 @@ func deepSkyDefaultsToUnadjustedPreviewAndReusesMasterForDevelopment() async thr
     let first = try #require(model.deepSkySettings.lastReport)
     #expect(first.developed.hasSuffix("/stack-preview.tiff"))
     #expect(model.previewURL?.path == first.developed)
+    let reference = try #require(first.frames.first(where: { $0.index == first.referenceIndex }))
+    let referenceStem = URL(fileURLWithPath: reference.input).deletingPathExtension().lastPathComponent
+    #expect(model.exportBaseName(for: .tiff) == referenceStem + "-stack")
     let masterURL = URL(fileURLWithPath: first.backgroundMaster)
     #expect(model.visibleScientificMaster == masterURL)
     let unchanged = try Data(contentsOf: masterURL)
@@ -782,11 +785,10 @@ func deepSkyDefaultsToUnadjustedPreviewAndReusesMasterForDevelopment() async thr
         return try #require(image.dataProvider?.data) as Data
     }
     #expect(try pixels(exported) == pixels(display))
-    let metadata = try Data(contentsOf: root.appendingPathComponent("visible.tiff.photonstack.json"))
-    let sidecar = try #require(JSONSerialization.jsonObject(with: metadata) as? [String: Any])
-    #expect(sidecar["source"] as? String == masterURL.path)
-    #expect(sidecar["fitsPreviewMode"] as? String == "neutral")
-    #expect((sidecar["fitsPreview"] as? [String: Any])?["renderVersion"] as? Int == 2)
+    let exportReport = try exportedImageCLIReport(model, at: exported)
+    #expect(model.fitsExportPlan(outputIsFITS: false)?.source == masterURL)
+    #expect(exportReport["appliedMode"] as? String == "neutral")
+    #expect(exportReport["renderVersion"] as? Int == 2)
     // Reopening a cropped master via Finder and exporting the active
     // view must use the same transfer as the just-completed stack.
     let reopened = PhotonStackWorkspaceModel(autosaveEnabled: false,

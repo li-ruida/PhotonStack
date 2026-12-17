@@ -26,8 +26,21 @@ import Testing
     #expect(!copy.matches(plan(input, master: true, mode: .spectral, outputFITS: true), output: fits, requested: options))
 }
 
+/// Check the image on disk and read the engine's in-memory report. The workspace
+/// appends its timing summary after the CLI's (possibly multiline) JSON object.
+@MainActor
+func exportedImageCLIReport(_ model: PhotonStackWorkspaceModel, at output: URL) throws -> [String: Any] {
+    #expect(model.latestJob?.outputURL == output)
+    #expect(FileManager.default.fileExists(atPath: output.path))
+    #expect(!FileManager.default.fileExists(atPath: output.appendingPathExtension("photonstack.json").path))
+    let message = model.commandOutput
+    let end = try #require(message.lastIndex(of: "}"))
+    let data = Data(message.prefix(through: end).utf8)
+    return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+}
+
 @Test(.enabled(if: ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"] != nil)) @MainActor
-func fitsExportThroughWorkspaceProtectsSourceAndRecordsActualTransfer() async throws {
+func fitsExportThroughWorkspaceProtectsSourceAndUsesExpectedTransfer() async throws {
     let service = CLIProcessingService(executableURL: URL(fileURLWithPath:
         try #require(ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"])))
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("FITS saves \(UUID())")
@@ -50,10 +63,6 @@ func fitsExportThroughWorkspaceProtectsSourceAndRecordsActualTransfer() async th
     let model = PhotonStackWorkspaceModel(project: project, language: .english, autosaveEnabled: false,
         exportOptions: options, processingService: service, previewDirectory: directory.appendingPathComponent("work"))
     model.showSelectedOriginal()
-    func record(_ url: URL) throws -> [String: Any] {
-        let data = try Data(contentsOf: url.appendingPathExtension("photonstack.json"))
-        return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-    }
     let duplicate = directory.appendingPathComponent("copy.fits")
     for _ in 0..<2 {
         model.pendingFITSExportChoice = FITSExportChoice(source: input, format: .fits, options: options,
@@ -62,14 +71,14 @@ func fitsExportThroughWorkspaceProtectsSourceAndRecordsActualTransfer() async th
         try #require(model.errorMessage == nil, "\(model.errorMessage ?? "")")
         #expect(try Data(contentsOf: duplicate) == original)
         #expect(model.pendingFITSExportChoice == nil)
-        let saved = try record(duplicate)
-        #expect((saved["exportOptions"] as? [String: Any])?["bitDepth"] as? String == "original")
-        #expect((saved["fitsConversion"] as? [String: Any])?["fitsTransfer"] as? String == "original")
+        let saved = try exportedImageCLIReport(model, at: duplicate)
+        #expect(saved["fitsTransfer"] as? String == "original")
     }
     let changed = directory.appendingPathComponent("science.fits")
     await model.exportCurrentImage(to: changed)
     try #require(model.errorMessage == nil, "\(model.errorMessage ?? "")")
-    let science = try #require(try record(changed)["fitsConversion"] as? [String: Any])
+    let science = try exportedImageCLIReport(model, at: changed)
+    #expect(science["fitsTransfer"] as? String == "same-grid")
     #expect(science["wcs"] as? String == "TAN")
     #expect(science["unit"] as? String == "ADU")
     #expect(science["primaryOnly"] as? Bool == true)
@@ -81,16 +90,16 @@ func fitsExportThroughWorkspaceProtectsSourceAndRecordsActualTransfer() async th
                                                     copyOriginal: false, approvedSHA: report.sourceSHA)
     await model.exportCurrentImage(to: direct)
     try #require(model.errorMessage == nil, "\(model.errorMessage ?? "")")
-    let saved = try record(direct)
-    let conversion = try #require(saved["fitsConversion"] as? [String: Any])
+    let conversion = try exportedImageCLIReport(model, at: direct)
+    #expect(conversion["fitsTransfer"] as? String == "direct")
     #expect(conversion["sourceSHA"] as? String == report.sourceSHA)
     #expect(conversion["clippingApproved"] as? Bool == true)
     #expect((conversion["range"] as? [String: Any])?["nearWhite"] as? Int == 3)
-    #expect(saved["fitsPreview"] == nil)
     #expect(model.pendingFITSExportChoice == nil)
     let blocked = directory.appendingPathComponent("blocked.tiff")
     await model.exportCurrentImage(to: blocked)
     #expect(model.errorMessage != nil)
     #expect(!FileManager.default.fileExists(atPath: blocked.path))
+    #expect(!FileManager.default.fileExists(atPath: blocked.appendingPathExtension("photonstack.json").path))
     #expect(try Data(contentsOf: input) == original)
 }

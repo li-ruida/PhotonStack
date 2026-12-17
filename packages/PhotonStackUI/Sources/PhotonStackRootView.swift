@@ -157,12 +157,8 @@ public struct PhotonStackRootView: View {
         } detail: {
             VStack(spacing: 0) {
                 if let error = model.errorMessage, !error.isEmpty {
-                    let output = model.incompleteExportURL
-                    StatusBanner(kind: output == nil ? .error : .warning,
-                                 message: output.map { $0.lastPathComponent + " · " + model.localized(.exportSidecarFailed) }
-                                    ?? model.localizedMessage(error),
-                                 chinese: model.language == .simplifiedChinese,
-                                 details: output == nil ? nil : error, revealURL: output)
+                    StatusBanner(kind: .error, message: model.localizedMessage(error),
+                                 chinese: model.language == .simplifiedChinese)
                         .accessibilityIdentifier("journey.error")
                         .padding(8)
                 }
@@ -271,7 +267,7 @@ public struct PhotonStackRootView: View {
             if let job = jobs.last(where: { $0.title == "Export Image" && $0.status == .succeeded }),
                let prior = previous.first(where: { $0.id == job.id }), prior.status != .succeeded,
                let output = job.outputURL {
-                exportToast = model.incompleteExportURL == nil ? WorkspaceExportToast(id: job.id, url: output) : nil
+                exportToast = WorkspaceExportToast(id: job.id, url: output)
             }
         }
         .onChange(of: inspectorVisible) { _, visible in
@@ -703,7 +699,8 @@ public struct PhotonStackRootView: View {
         pendingExportFormat = nil
         #if os(macOS)
         guard model.canExportCurrentImage,
-              let output = NativeFilePanels.exportImageURL(message: model.localized(.exportImageMessage), format: format)
+              let output = NativeFilePanels.exportImageURL(message: model.localized(.exportImageMessage),
+                                                          format: format, baseName: model.exportBaseName(for: format))
         else {
             model.endExportChoice()
             model.pendingFITSExportChoice = nil

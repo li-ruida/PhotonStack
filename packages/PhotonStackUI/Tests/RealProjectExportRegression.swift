@@ -130,9 +130,7 @@ func savedRealProjectExportsDenoisedFullResolutionWithoutRestacking() async thro
         .split(separator: "\n").map { try #require(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
     let argumentLists = commands.compactMap { $0["argv"] as? [String] }
     let noRestacking = argumentLists.allSatisfy { !$0.contains("deep-sky") } && commands.allSatisfy { ($0["allowed"] as? Bool) == true }
-    let sidecarURL = output.appendingPathExtension("photonstack.json")
-    let sidecar = (try? Data(contentsOf: sidecarURL)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-    let sidecarOperations = sidecar?["operations"] as? [[String: Any]] ?? []
+    let sidecarExists = FileManager.default.fileExists(atPath: output.appendingPathExtension("photonstack.json").path)
     let outputProperties = (try? realExportImageProperties(output)) ?? [:]
     let outputHash = try? realExportDigest(output)
     let settingsSaves = await settings.saves
@@ -145,7 +143,7 @@ func savedRealProjectExportsDenoisedFullResolutionWithoutRestacking() async thro
         "error": model.errorMessage ?? "", "commands": commands, "noDeepSkyCommand": noRestacking,
         "sourceKeysBeforeSHA256": before, "sourceKeysAfterSHA256": after, "sourceKeysUnchanged": before == after,
         "outputSHA256": outputHash ?? "", "engineSHA256": try realExportDigest(cli),
-        "sidecarExists": sidecar != nil, "settingsSaveCount": settingsSaves,
+        "sidecarExists": sidecarExists, "settingsSaveCount": settingsSaves,
         "editGraphUnchanged": model.project.editGraph == project.editGraph,
         "previewUnchanged": model.previewURL == preview, "currentInputUnchanged": model.currentInputURL == preview]
     try JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted, .sortedKeys])
@@ -157,8 +155,9 @@ func savedRealProjectExportsDenoisedFullResolutionWithoutRestacking() async thro
     #expect(argumentLists.contains { $0.first == "convert" })
     #expect(outputProperties["width"] == expected["width"] && outputProperties["height"] == expected["height"])
     #expect(outputProperties["depth"] == 16)
-    #expect(sidecar?["projectID"] as? String == project.id.uuidString)
-    #expect(sidecarOperations.contains { $0["id"] as? String == denoise.id.uuidString && $0["kind"] as? String == "denoise" })
+    #expect(!sidecarExists)
+    #expect(model.project.id == project.id)
+    #expect(model.project.editGraph.operations.contains(denoise))
     #expect(before == after)
     #expect(settingsSaves == 0)
     #expect(model.project.editGraph == project.editGraph && model.previewURL == preview && model.currentInputURL == preview)

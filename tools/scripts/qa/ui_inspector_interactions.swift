@@ -755,7 +755,7 @@ let summary: [String: Any] = [
         ["case": "legacy persisted page raw values", "status": "unit-tested-separately",
          "reason": "WorkspaceInspectorNavigationTests decodes every legacy raw value and verifies canonical reachability; the UI driver does not inject scene state."],
         ["case": "native save acceptance / encoded file output", "status": "not-automated",
-         "reason": "This inspector suite does not write exports. NativeFilePanels contract tests and existing export/sidecar transaction tests provide separate evidence."]
+         "reason": "This inspector suite does not write exports. NativeFilePanels contract tests and image export tests provide separate evidence."]
     ], "sourceFixture": "isolated synthetic QA display image; not scientific quality evidence"
 ]
 do {

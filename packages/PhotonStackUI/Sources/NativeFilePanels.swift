@@ -127,13 +127,11 @@ enum NativeFilePanels {
         return destination
     }
 
-    static func makeExportImagePanel(message: String, format: WorkspaceExportFormat? = nil) -> NSSavePanel {
+    static func makeExportImagePanel(message: String, format: WorkspaceExportFormat? = nil,
+                                     baseName: String = "photonstack-export") -> NSSavePanel {
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
-        panel.nameFieldStringValue = "photonstack-export.tiff"
-        panel.allowedContentTypes = [.tiff, .png, .jpeg]
         if let format {
-            panel.nameFieldStringValue = "photonstack-export.\(format.filenameExtension)"
             switch format {
             case .tiff: panel.allowedContentTypes = [.tiff]
             case .png: panel.allowedContentTypes = [.png]
@@ -141,13 +139,16 @@ enum NativeFilePanels {
             case .fits: panel.allowedContentTypes = [UTType(filenameExtension: "fits") ?? .data]
             }
             panel.allowsOtherFileTypes = false
+        } else {
+            panel.allowedContentTypes = [.tiff, .png, .jpeg]
         }
+        panel.nameFieldStringValue = baseName + "." + (format ?? .tiff).filenameExtension
         panel.message = message
         return panel
     }
 
-    static func exportImageURL(message: String, format: WorkspaceExportFormat? = nil) -> URL? {
-        let panel = makeExportImagePanel(message: message, format: format)
+    static func exportImageURL(message: String, format: WorkspaceExportFormat, baseName: String) -> URL? {
+        let panel = makeExportImagePanel(message: message, format: format, baseName: baseName)
         return panel.runModal() == .OK ? panel.url : nil
     }
 

@@ -64,8 +64,8 @@ dependencies and products. The renderer skips stellar alignment and a second
 white balance. The structure transfer can lift the brightness of spatially
 supported colour without assigning a hue to emission. A missing sky estimate
 fails either mode explicitly. A scientific FITS export reuses the verified
-bytes through `spcc-export`. The export sidecar records the original SPCC
-gains, reference, fit counts, response quality and file hashes. A portable
+bytes through `spcc-export`. Keep the SPCC result package for the original
+measurements and provenance. Photo export writes only the image. A portable
 editing workflow carries the transfer choice alone. Each target needs its
 own validated calibration. See [SPCC](spectral-calibration.md).
 
@@ -231,7 +231,7 @@ open -n -W "$app" --args --qa-scene master --qa-master "$MASTER" \
   --qa-output "$OUT" --qa-language zh --qa-appearance dark --qa-compact-toolbar
 ```
 
-Verify `display.tiff`, its sidecar and the JSON geometry report. AppKit
+Verify `display.tiff` and the separate QA geometry report. AppKit
 cache snapshots omit Metal drawables. For a composited canvas capture,
 add `--qa-window-capture`. A window driver can use the PID and window
 number from `*.window.json` and signal completion via the matching

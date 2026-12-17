@@ -62,14 +62,14 @@ import PhotonStackProcessing
     let projectFile = root.appendingPathComponent("project.json")
     let original = try Data(contentsOf: projectFile)
     #expect(throws: WorkspaceExportProtection.Failure.self) {
-        try model.validateExportDestination(projectFile, includesSidecar: false)
+        try model.validateExportDestination(projectFile)
     }
     let alias = root.appendingPathComponent("alias.json")
     try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: projectFile)
     #expect(throws: WorkspaceExportProtection.Failure.self) {
-        try model.validateExportDestination(alias, includesSidecar: false)
+        try model.validateExportDestination(alias)
     }
-    try model.validateExportDestination(root.appendingPathComponent("background.json"), includesSidecar: false)
+    try model.validateExportDestination(root.appendingPathComponent("background.json"))
     let repository = WorkflowRepository(url: root.appendingPathComponent("workflows.json"))
     let workflow = ReusableWorkflow(name: "Portable", steps: [.init(kind: .stretch)])
     for protectedURL in [projectFile, alias] {

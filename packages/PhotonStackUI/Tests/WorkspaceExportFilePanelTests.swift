@@ -6,10 +6,12 @@ import UniformTypeIdentifiers
 @testable import PhotonStackUI
 
 /// Test the format-to-destination contract at the native panel boundary. The
-/// encoder and export provenance transaction have separate integration tests.
+/// encoder and image writes have separate integration tests.
 @Test(arguments: WorkspaceExportFormat.allCases) @MainActor
 func selectedExportFormatConstrainsTheNativeDestination(format: WorkspaceExportFormat) throws {
-    let panel = NativeFilePanels.makeExportImagePanel(message: "Choose a QA destination", format: format)
+    let panel = NativeFilePanels.makeExportImagePanel(message: "Choose a QA destination", format: format,
+        baseName: "面纱星云 01.v2")
+    #expect(panel.nameFieldStringValue == "面纱星云 01.v2." + format.filenameExtension)
     let suggestedExtension = URL(fileURLWithPath: panel.nameFieldStringValue).pathExtension
     let suggestedType = try #require(UTType(filenameExtension: suggestedExtension))
     let selectedType = try #require(panel.allowedContentTypes.onlyElement)

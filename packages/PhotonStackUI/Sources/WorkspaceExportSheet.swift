@@ -91,14 +91,6 @@ struct WorkspaceExportSheet: View {
                               : (chinese ? "任务进行中" : "A task is running"))
                     if request != nil { rangeDetails(ready: checked == request) }
                     if !original { sizeEstimate }
-                    DisclosureGroup(chinese ? "溯源文件" : "Provenance sidecar") {
-                        Text(chinese
-                             ? "图像旁会保存 <文件名>.photonstack.json，记录来源、导出设置、RAW 设置和编辑操作。图像不会覆盖受保护的原片。"
-                             : "A <filename>.photonstack.json file is saved beside the image with its source, export options, RAW settings and edit operations. Protected originals are not overwritten.")
-                            .font(.caption).foregroundStyle(PhotonStackTheme.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .accessibilityIdentifier("export.sidecar")
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -332,8 +324,8 @@ struct WorkspaceExportSheet: View {
                 Text((chinese ? "未压缩像素约 " : "Uncompressed pixels: about ")
                      + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
                     .monospacedDigit()
-                Text(chinese ? "最终文件大小取决于编码、压缩和文件头；此估算不含溯源文件。"
-                     : "Final size depends on encoding, compression and headers; this estimate excludes the sidecar.")
+                Text(chinese ? "最终文件大小取决于编码、压缩和文件头。"
+                     : "Final size depends on encoding, compression and headers.")
                     .font(.caption).foregroundStyle(PhotonStackTheme.textSecondary)
             } else {
                 Text(chinese ? "全分辨率重建与编码完成后确定" : "Available after full-resolution reconstruction and encoding")

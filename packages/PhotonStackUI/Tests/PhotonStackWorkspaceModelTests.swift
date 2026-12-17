@@ -2992,6 +2992,7 @@ func mosaicFoldersStaySeparateThroughImportPreviewBuildAndReopen(language: AppLa
     await model.runMosaic()
     #expect(model.mosaicJourneyProducts(for: model.mosaicAssets).result)
     #expect(model.isWorkingOnLatestMosaic)
+    #expect(model.exportBaseName(for: .tiff) == "East-mosaic")
     let westPanel = try #require(model.mosaicAssets.last)
     let frame = try #require(westPanel.mosaicFolder?.frames.last)
     let eastPanel = try #require(model.mosaicAssets.first)
@@ -3000,6 +3001,7 @@ func mosaicFoldersStaySeparateThroughImportPreviewBuildAndReopen(language: AppLa
     #expect(model.isWorkingOnLatestMosaic)
     #expect(model.previewMosaicFrame(frame, in: westPanel.id))
     #expect(model.currentInputURL == frame)
+    #expect(model.exportBaseName(for: .png) == frame.deletingPathExtension().lastPathComponent)
     #expect(model.selectedAssetID == westPanel.id)
     #expect(model.visibleMosaicReport == nil)
     #expect(model.project.assets == assets)
@@ -7188,6 +7190,7 @@ func mosaicFoldersStaySeparateThroughImportPreviewBuildAndReopen(language: AppLa
         previewDirectory: directory.appendingPathComponent("previews", isDirectory: true)
     )
     model.previewArtifact(previewArtifact)
+    #expect(model.exportBaseName(for: .tiff) == "input")
 
     let output = directory.appendingPathComponent("final.tiff")
     model.startExportCurrentImage(to: output)
@@ -7205,32 +7208,20 @@ func mosaicFoldersStaySeparateThroughImportPreviewBuildAndReopen(language: AppLa
     #expect(snapshot.convertOptions.last == effectiveLaunchOptions)
     #expect(snapshot.convertRawOptions.last == parameters.rawProcessingOptions)
 
-    let sidecarURL = directory.appendingPathComponent("final.tiff.photonstack.json")
-    let sidecar = try #require(
-        try JSONSerialization.jsonObject(with: Data(contentsOf: sidecarURL)) as? [String: Any]
-    )
-    let sidecarExport = try #require(sidecar["exportOptions"] as? [String: Any])
-    #expect(sidecarExport["bitDepth"] as? String == effectiveLaunchOptions.bitDepth.rawValue)
-    #expect(sidecarExport["requestedBitDepth"] as? String == launchOptions.bitDepth.rawValue)
-    #expect(sidecarExport["colorSpace"] as? String == launchOptions.colorSpace.rawValue)
-    #expect(sidecarExport["fitsValueMode"] as? String == launchOptions.fitsValueMode.rawValue)
-    #expect(sidecarExport["nonFiniteHandling"] as? String == "display-zero")
-    #expect(sidecarExport["dynamicRangeHandling"] as? String == "display-normalized-quantized")
-    #expect(sidecarExport["jpegQuality"] as? Double == launchOptions.jpegQuality)
-    let sidecarRaw = try #require(sidecar["rawOptions"] as? [String: Any])
-    #expect(sidecarRaw["whiteBalanceMode"] as? String == parameters.rawProcessingOptions.whiteBalanceMode.rawValue)
-    #expect(sidecarRaw["exposureBias"] as? Double == parameters.rawProcessingOptions.exposureBias)
+    #expect(snapshot.convertOutputs.last == output)
+    #expect(model.latestJob?.status == .succeeded)
+    #expect(!FileManager.default.fileExists(atPath: output.appendingPathExtension("photonstack.json").path))
 }
 
-@Test @MainActor func scientificFITSExportRecordsPreservedFloatDynamicRange() async throws {
+@Test @MainActor func scientificFITSExportKeepsScientificValuesWithoutSidecar() async throws {
     let service = RecordingProcessingService()
     let directory = FileManager.default.temporaryDirectory
-        .appendingPathComponent("PhotonStackScientificFITSSidecar-\(UUID().uuidString)", isDirectory: true)
+        .appendingPathComponent("PhotonStackScientificFITSExport-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: directory) }
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let input = directory.appendingPathComponent("input.png")
     try writeSolidPNG(to: input, red: 0.2, green: 0.3, blue: 0.4)
-    var project = PhotonStackProject(name: "Scientific FITS Sidecar")
+    var project = PhotonStackProject(name: "Scientific FITS Export")
     project.addAssets(from: [input])
     let model = PhotonStackWorkspaceModel(
         project: project,
@@ -7242,17 +7233,15 @@ func mosaicFoldersStaySeparateThroughImportPreviewBuildAndReopen(language: AppLa
 
     await model.exportCurrentImage(to: output)
 
-    let sidecar = try #require(
-        try JSONSerialization.jsonObject(
-            with: Data(contentsOf: directory.appendingPathComponent("final.fits.photonstack.json"))
-        ) as? [String: Any]
-    )
-    let sidecarExport = try #require(sidecar["exportOptions"] as? [String: Any])
-    #expect(sidecarExport["dynamicRangeHandling"] as? String == "float32-preserved")
-    #expect(sidecarExport["nonFiniteHandling"] as? String == "preserve")
+    let snapshot = await service.snapshot()
+    #expect(snapshot.convertOptions.last?.fitsValueMode == .scientific)
+    #expect(snapshot.convertOutputs.last == output)
+    #expect(model.errorMessage == nil)
+    #expect(FileManager.default.fileExists(atPath: output.path))
+    #expect(!FileManager.default.fileExists(atPath: output.appendingPathExtension("photonstack.json").path))
 }
 
-@Test @MainActor func jpegExportRecordsAndUsesItsActualEightBitDepth() async throws {
+@Test @MainActor func jpegExportUsesEightBitDepthWithoutChangingRequestedOptions() async throws {
     let service = RecordingProcessingService()
     let directory = FileManager.default.temporaryDirectory
         .appendingPathComponent("PhotonStackJPEGEffectiveDepth-\(UUID().uuidString)", isDirectory: true)
@@ -7281,21 +7270,15 @@ func mosaicFoldersStaySeparateThroughImportPreviewBuildAndReopen(language: AppLa
         jpegQuality: requested.jpegQuality
     ))
     #expect(model.exportOptions == requested)
-    let sidecar = try #require(
-        try JSONSerialization.jsonObject(
-            with: Data(contentsOf: directory.appendingPathComponent("final.jpg.photonstack.json"))
-        ) as? [String: Any]
-    )
-    let sidecarExport = try #require(sidecar["exportOptions"] as? [String: Any])
-    #expect(sidecarExport["bitDepth"] as? String == ExportBitDepth.eight.rawValue)
-    #expect(sidecarExport["requestedBitDepth"] as? String == ExportBitDepth.sixteen.rawValue)
-    #expect(sidecarExport["alphaHandling"] as? String == "flatten-black")
+    #expect(snapshot.convertOutputs.last == output)
+    #expect(FileManager.default.fileExists(atPath: output.path))
+    #expect(!FileManager.default.fileExists(atPath: output.appendingPathExtension("photonstack.json").path))
 }
 
-@Test @MainActor func exportSucceedsWithWarningWhenSidecarCannotBeSavedAndRecoversOnRetry() async throws {
+@Test @MainActor func exportLeavesUnrelatedMetadataFilesAndDirectoriesAlone() async throws {
     let service = RecordingProcessingService()
     let directory = FileManager.default.temporaryDirectory
-        .appendingPathComponent("PhotonStackExportSidecarFailure-\(UUID().uuidString)", isDirectory: true)
+        .appendingPathComponent("PhotonStackPhotoExport-\(UUID().uuidString)", isDirectory: true)
     defer {
         try? FileManager.default.removeItem(at: directory)
     }
@@ -7304,7 +7287,7 @@ func mosaicFoldersStaySeparateThroughImportPreviewBuildAndReopen(language: AppLa
     let input = directory.appendingPathComponent("input.tiff")
     let sourceData = Data("exported image".utf8)
     try sourceData.write(to: input)
-    var project = PhotonStackProject(name: "Export Sidecar Failure Test")
+    var project = PhotonStackProject(name: "Photo Export Test")
     project.addAssets(from: [input])
     let model = PhotonStackWorkspaceModel(project: project, processingService: service)
     let output = directory.appendingPathComponent("final.tiff")
@@ -7315,7 +7298,7 @@ func mosaicFoldersStaySeparateThroughImportPreviewBuildAndReopen(language: AppLa
 
     #expect(try Data(contentsOf: output) == sourceData)
     #expect(model.latestJob?.status == .succeeded)
-    #expect(model.errorMessage?.hasPrefix(model.localized(.exportSidecarFailed)) == true)
+    #expect(model.errorMessage == nil)
     var isDirectory = ObjCBool(false)
     #expect(FileManager.default.fileExists(atPath: sidecar.path, isDirectory: &isDirectory))
     #expect(isDirectory.boolValue)
@@ -7328,12 +7311,12 @@ func mosaicFoldersStaySeparateThroughImportPreviewBuildAndReopen(language: AppLa
     await model.exportCurrentImage(to: separate)
     #expect(try Data(contentsOf: metadata) == independent)
     #expect(try Data(contentsOf: separate) == sourceData)
-    #expect(model.errorMessage?.hasPrefix(model.localized(.exportSidecarFailed)) == true)
+    #expect(model.errorMessage == nil)
     await model.exportCurrentImage(to: output)
 
     #expect(model.latestJob?.status == .succeeded)
     #expect(model.errorMessage == nil)
-    #expect(try JSONSerialization.jsonObject(with: Data(contentsOf: sidecar)) is [String: Any])
+    #expect(!FileManager.default.fileExists(atPath: sidecar.path))
 }
 
 @Test func maskBrushDecodingNormalizesPersistedValues() throws {
@@ -11174,6 +11157,7 @@ func settingsLoadMergesUserChangesMadeWhileStorageIsWaiting(initialLanguage: App
 
     #expect(model.selectedAsset?.originalURL == firstInput)
     #expect(model.previewURL == model.batchQueue.last?.outputURL)
+    #expect(model.exportBaseName(for: .jpeg) == secondInput.deletingPathExtension().lastPathComponent)
     #expect(model.project.editGraph.operations.map { $0.parameters["input"] } == [firstInput.path, secondInput.path])
 
     var updatedParameters = model.parameters

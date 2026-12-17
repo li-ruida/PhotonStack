@@ -10,12 +10,6 @@ extension PhotonStackWorkspaceModel {
               isShowingSelectedOriginal, isAssetMissing(asset) else { return nil }
         return asset
     }
-
-    var incompleteExportURL: URL? {
-        guard let job = latestJob, job.title == "Export Image", job.status == .succeeded,
-              errorMessage?.hasPrefix(localized(.exportSidecarFailed)) == true else { return nil }
-        return job.outputURL
-    }
 }
 
 struct WorkspaceLoadFailure: View {

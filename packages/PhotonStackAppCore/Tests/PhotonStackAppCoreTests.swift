@@ -1096,7 +1096,6 @@ import Testing
     #expect(AppLanguage.simplifiedChinese.text(.inspectorWorkspaceGroup) == "操作区")
     #expect(AppLanguage.simplifiedChinese.text(.inspectorAdjustmentsGroup) == "图像调整")
     #expect(AppLanguage.simplifiedChinese.text(.exportSettingsSection) == "导出设置")
-    #expect(AppLanguage.simplifiedChinese.text(.exportSidecarFailed).contains("图像已导出"))
     #expect(AppLanguage.simplifiedChinese.exportColorSpaceName(.linearSRGB) == "线性 sRGB")
     #expect(AppLanguage.simplifiedChinese.rawWhiteBalanceModeName(.camera) == "相机")
     #expect(AppLanguage.simplifiedChinese.rawDemosaicQualityName(.high) == "完整质量")

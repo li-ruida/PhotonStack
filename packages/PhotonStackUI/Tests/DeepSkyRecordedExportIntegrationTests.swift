@@ -85,11 +85,11 @@ func deepSkyRecordedExportUsesHistoricalEngineWithoutRestacking(change: String) 
         let source = try #require(CGImageSourceCreateWithURL(export as CFURL, nil))
         let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
         #expect(image.width == 32 && image.height == 24)
-        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("export.tiff.photonstack.json").path))
     } else {
         #expect(commands == ["deep-sky"])
         #expect(model.errorMessage != nil)
         #expect(!FileManager.default.fileExists(atPath: export.path))
     }
+    #expect(!FileManager.default.fileExists(atPath: export.appendingPathExtension("photonstack.json").path))
     #expect(model.project.editGraph == project.editGraph)
 }

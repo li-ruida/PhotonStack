@@ -69,6 +69,34 @@ private func writeReviewMaster(_ url: URL, invalidTopRows: Int = 0, saved: Bool 
     try data.write(to: url)
 }
 
+@Test(.enabled(if: ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"] != nil),
+      arguments: WorkspaceExportFormat.allCases) @MainActor
+func photoExportWritesOnlyTheSuggestedImage(format: WorkspaceExportFormat) async throws {
+    let cli = try #require(ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"])
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let folder = root.appendingPathComponent("photos")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = root.appendingPathComponent("面纱星云 01.v2.FITS")
+    try writeReviewMaster(source)
+    let original = try Data(contentsOf: source)
+    var project = PhotonStackProject()
+    project.addAssets(from: [source])
+    let model = PhotonStackWorkspaceModel(project: project, autosaveEnabled: false,
+        processingService: CLIProcessingService(executableURL: URL(fileURLWithPath: cli)),
+        previewDirectory: root.appendingPathComponent("work"))
+    let panel = NativeFilePanels.makeExportImagePanel(message: "Export", format: format,
+        baseName: model.exportBaseName(for: format))
+    let output = folder.appendingPathComponent(panel.nameFieldStringValue)
+    await model.exportCurrentImage(to: output)
+    try #require(model.errorMessage == nil, "\(model.errorMessage ?? "")")
+    let stem = format == .fits ? "面纱星云 01.v2-export" : "面纱星云 01.v2"
+    let files = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+    #expect(files == [stem + "." + format.filenameExtension])
+    #expect(try !Data(contentsOf: output).isEmpty)
+    #expect(try Data(contentsOf: source) == original)
+}
+
 @Test(arguments: ["fits", "tiff"]) @MainActor
 func fitsReviewStandaloneImageLabelDistinguishesSingleFrameAndMosaic(_ ext: String) throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -149,10 +177,9 @@ func fitsReviewStructureVersionSurvivesCopyExportAndSavedDisplay(saved: Bool) as
     let export = root.appendingPathComponent("export.tiff")
     await model.exportCurrentImage(to: export)
     try #require(model.errorMessage == nil)
-    let metadata = try Data(contentsOf: export.appendingPathExtension("photonstack.json"))
-    let record = try #require(JSONSerialization.jsonObject(with: metadata) as? [String: Any])
-    #expect((record["fitsPreview"] as? [String: Any])?["renderVersion"] as? Int == version)
-    #expect(record["fitsPreviewMode"] as? String == mode)
+    let record = try exportedImageCLIReport(model, at: export)
+    #expect(record["renderVersion"] as? Int == version)
+    #expect(record["appliedMode"] as? String == mode)
     let expected = try Data(contentsOf: frame.url)
     #expect(try Data(contentsOf: export) == expected)
     await model.createFITSReviewCopy()
@@ -180,7 +207,7 @@ func fitsReviewMasterHoldRetainsViewportAndDoesNotChangeExportOrEditHistory() as
     defer { try? FileManager.default.removeItem(at: root) }
     let master = root.appendingPathComponent("mosaic.fits")
     let proxy = root.appendingPathComponent("mosaic-developed.tiff")
-    try writeReviewMaster(master)
+    try writeReviewMaster(master, invalidTopRows: 12)
     let original = try Data(contentsOf: master)
     try Data([0]).write(to: proxy) // A proxy cannot stand in for the scientific master.
     var project = PhotonStackProject(name: "Mosaic", template: .mosaic)
@@ -269,14 +296,11 @@ func fitsReviewMasterHoldRetainsViewportAndDoesNotChangeExportOrEditHistory() as
     let output = root.appendingPathComponent("mosaic-photo.tiff")
     await model.exportCurrentImage(to: output)
     try #require(model.errorMessage == nil, "\(model.errorMessage ?? "")")
-    let sidecar = try Data(contentsOf: output.appendingPathExtension("photonstack.json"))
-    let report = try #require(JSONSerialization.jsonObject(with: sidecar) as? [String: Any])
-    #expect(report["source"] as? String == master.path)
-    #expect(report["fitsPreviewMode"] as? String == "neutral")
-    let options = try #require(report["exportOptions"] as? [String: Any])
-    #expect(options["fitsValueMode"] as? String == "display")
-    #expect(options["nonFiniteHandling"] as? String == "mask")
-    #expect(options["requestedFitsValueMode"] as? String == "scientific")
+    let report = try exportedImageCLIReport(model, at: output)
+    #expect(report["command"] as? String == "review-preview")
+    #expect(report["appliedMode"] as? String == "neutral")
+    #expect(report["hasIncompleteCoverage"] as? Bool == true)
+    #expect(plan.effectiveValues == .display)
     #expect(model.exportOptions.fitsValueMode == .scientific)
     #expect(try Data(contentsOf: master) == original)
 }

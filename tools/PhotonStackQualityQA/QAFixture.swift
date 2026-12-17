@@ -71,10 +71,6 @@ enum QAFixture {
             colorSpaceName: .deviceRGB, bytesPerRow: width * 4, bitsPerPixel: 32), let pixels = bitmap.bitmapData else {
             throw NSError(domain: "PhotonStackQA", code: 1)
         }
-        let stars = (0..<170).map { index in
-            (x: Double((index * 137 + 43) % width), y: Double((index * 251 + 71) % height),
-             radius: 0.7 + Double(index % 6) * 0.26, strength: 110.0 + Double(index % 7) * 22)
-        }
         for y in 0..<height {
             for x in 0..<width {
                 let dx = (Double(x) - 510) / 260, dy = (Double(y) - 310) / 140
@@ -86,11 +82,17 @@ enum QAFixture {
                 pixels[offset + 3] = 255
             }
         }
-        for star in stars {
-            for y in max(0, Int(star.y) - 12)...min(height - 1, Int(star.y) + 12) {
-                for x in max(0, Int(star.x) - 12)...min(width - 1, Int(star.x) + 12) {
-                    let sx = Double(x) - star.x, sy = Double(y) - star.y
-                    let light = star.strength * exp(-(sx * sx + sy * sy) / (2 * star.radius * star.radius))
+        for index in 0..<170 {
+            let centerX = (index * 137 + 43) % width
+            let centerY = (index * 251 + 71) % height
+            let radius = 0.7 + Double(index % 6) * 0.26
+            let strength = 110.0 + Double(index % 7) * 22
+            let twiceVariance = 2 * radius * radius
+            for y in max(0, centerY - 12)...min(height - 1, centerY + 12) {
+                for x in max(0, centerX - 12)...min(width - 1, centerX + 12) {
+                    let sx = Double(x - centerX), sy = Double(y - centerY)
+                    let distanceSquared = sx * sx + sy * sy
+                    let light = strength * exp(-distanceSquared / twiceVariance)
                     let offset = (y * width + x) * 4
                     for channel in 0..<3 {
                         pixels[offset + channel] = UInt8(min(255, Double(pixels[offset + channel]) + light * (1 - Double(channel) * 0.05)))

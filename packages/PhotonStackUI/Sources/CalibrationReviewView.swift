@@ -19,8 +19,7 @@ struct CalibrationReviewView: View {
                     let g = report.groups[i]
                     VStack(alignment: .leading, spacing: 3) {
                         Text((g.text["object"] ?? t("未命名目标", "Unknown target")) + " · " + (g.text["filter"] ?? "?"))
-                        Text("\(g.members.count) " + t("张 · ", "frames · ") + (g.text["utcDate"] ?? "?") + " · " +
-                            (g.numeric["exposure"].map { $0.formatted() + " s" } ?? t("曝光未知", "Unknown exposure")))
+                        Text(CalibrationPresentation.reviewGroupSummary(g, chinese: chinese))
                             .font(.caption).foregroundStyle(.secondary)
                     }.tag(i)
                 }.listStyle(.bordered).frame(minHeight: 130, maxHeight: 200).accessibilityIdentifier("calibration.groups")

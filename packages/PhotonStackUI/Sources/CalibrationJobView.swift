@@ -131,8 +131,7 @@ struct CalibrationJobView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Picker(t("素材组", "Group"), selection: $group) {
                         ForEach(draft.review.groups.indices, id: \.self) { i in
-                            let g = draft.review.groups[i]
-                            Text("\(i + 1) · " + (g.text["object"] ?? "?") + " · " + (g.text["filter"] ?? "?") + " · \(g.members.count)").tag(i)
+                            Text(CalibrationPresentation.jobGroupTitle(draft.review.groups[i], index: i)).tag(i)
                         }
                     }.accessibilityIdentifier("calibration.job-group")
                     if draft.review.groups.indices.contains(group) {

@@ -79,7 +79,7 @@ struct CalibrationStackProjectView: View {
                             ) {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text("\(t("组", "Group")) \(group.id + 1) · " + (group.acquisition.text["object"] ?? "?") + " · " + (group.acquisition.text["filter"] ?? "?"))
-                                    Text("\(group.frames.count) " + t("帧", "frames") + " · " + String((group.acquisition.text["observedAt"] ?? "?").prefix(10)) + " UTC · " + (group.acquisition.numeric["exposure"].map { $0.formatted() + " s" } ?? "?") + (group.complete ? "" : t(" · 尚未完成", " · Incomplete")))
+                                    Text(CalibrationPresentation.stackGroupSummary(group, chinese: chinese))
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                             }.disabled(!group.complete || model.busy).accessibilityIdentifier("calibration.stack-group.\(group.id)")

@@ -1,6 +1,28 @@
 import Foundation
 
 enum CalibrationPresentation {
+    static func jobGroupTitle(_ group: CalibrationPlanReport.Group, index: Int) -> String {
+        let object = group.text["object"] ?? "?"
+        let filter = group.text["filter"] ?? "?"
+        return "\(index + 1) · \(object) · \(filter) · \(group.members.count)"
+    }
+
+    static func reviewGroupSummary(_ group: CalibrationPlanReport.Group, chinese: Bool) -> String {
+        let unit = chinese ? "张" : "frames"
+        let date = group.text["utcDate"] ?? "?"
+        let unknown = chinese ? "曝光未知" : "Unknown exposure"
+        let exposure = group.numeric["exposure"].map { $0.formatted() + " s" } ?? unknown
+        return "\(group.members.count) \(unit) · \(date) · \(exposure)"
+    }
+
+    static func stackGroupSummary(_ group: CalibrationStackPlan.Group, chinese: Bool) -> String {
+        let unit = chinese ? "帧" : "frames"
+        let date = (group.acquisition.text["observedAt"] ?? "?").prefix(10)
+        let exposure = group.acquisition.numeric["exposure"].map { $0.formatted() + " s" } ?? "?"
+        let status = group.complete ? "" : (chinese ? " · 尚未完成" : " · Incomplete")
+        return "\(group.frames.count) \(unit) · \(date) UTC · \(exposure)\(status)"
+    }
+
     static func role(_ value: String, chinese: Bool) -> String {
         chinese ? ["bias":"偏置", "dark":"暗场", "dark-flat":"暗平场", "flat":"平场"][value] ?? value : value.capitalized
     }

@@ -4,6 +4,14 @@ import Testing
 import ImageIO
 @testable import PhotonStackUI
 
+@Test func nativePreviewByteLimitClampsOneSixtyFourthOfPhysicalMemory() {
+    let gib: UInt64 = 1 << 30
+    let mib = 1 << 20
+    #expect(NativePreviewImageLoader.cacheByteLimit(physicalMemory: 8 * gib) == 256 * mib)
+    #expect(NativePreviewImageLoader.cacheByteLimit(physicalMemory: 24 * gib) == 384 * mib)
+    #expect(NativePreviewImageLoader.cacheByteLimit(physicalMemory: 64 * gib) == 512 * mib)
+}
+
 @Test func nativePreviewActualSizeMapsSourcePixelsToScreenPixels() {
     // A 320px-wide crop must occupy 320 physical pixels at 1:1 on either display.
     for scale in [1.0, 2.0] {

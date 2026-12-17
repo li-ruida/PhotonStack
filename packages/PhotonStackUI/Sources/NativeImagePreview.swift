@@ -186,10 +186,16 @@ actor NativePreviewImageLoader {
 
     private var entries: [Key: Entry] = [:]
     private var order: [Key] = []
+    private let byteLimit = NativePreviewImageLoader.cacheByteLimit(physicalMemory: ProcessInfo.processInfo.physicalMemory)
+
     // Keep one native 61 MP RGBA8 preview on smaller machines, and two on
-    // larger machines. Entry count and byte cost still bound retained memory.
-    private let byteLimit = Int(min(512 * 1024 * 1024,
-                                   max(256 * 1024 * 1024, ProcessInfo.processInfo.physicalMemory / 64)))
+    // larger machines. Clamp in UInt64 before converting to a byte count.
+    static func cacheByteLimit(physicalMemory: UInt64) -> Int {
+        let minimum: UInt64 = 256 * 1024 * 1024
+        let maximum: UInt64 = 512 * 1024 * 1024
+        let budget = physicalMemory / 64
+        return Int(min(maximum, max(minimum, budget)))
+    }
 
     func load(_ url: URL) throws -> CGImage? {
         try loadFrame(url, resolution: .native)?.pixels

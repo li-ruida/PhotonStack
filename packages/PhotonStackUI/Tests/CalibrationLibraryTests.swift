@@ -3,6 +3,30 @@ import Testing
 import PhotonStackProcessing
 @testable import PhotonStackUI
 
+@Test func calibrationGroupLabelsPreserveUnitsDatesAndFallbacks() {
+    var group = CalibrationPlanReport.Group(
+        members: [0, 1], text: ["object": "M31", "filter": "Ha", "utcDate": "2026-10-15"],
+        numeric: ["exposure": 60], issues: [], candidates: [], roles: [:]
+    )
+    #expect(CalibrationPresentation.jobGroupTitle(group, index: 1) == "2 · M31 · Ha · 2")
+    #expect(CalibrationPresentation.reviewGroupSummary(group, chinese: false) == "2 frames · 2026-10-15 · 60 s")
+    group.text = [:]
+    group.numeric = [:]
+    #expect(CalibrationPresentation.jobGroupTitle(group, index: 0) == "1 · ? · ? · 2")
+    #expect(CalibrationPresentation.reviewGroupSummary(group, chinese: true) == "2 张 · ? · 曝光未知")
+
+    let acquisition = CalibrationAcquisition(
+        path: "/light.fit", sha: String(repeating: "a", count: 64), bytes: 1024,
+        width: 12, height: 10, channels: 1, bitpix: 16,
+        text: ["observedAt": "2026-10-15T22:00:00"], numeric: ["exposure": 30], sourceKeys: [:], issues: []
+    )
+    var stack = CalibrationStackPlan.Group(id: 0, frames: [0, 1, 2], acquisition: acquisition, complete: true)
+    #expect(CalibrationPresentation.stackGroupSummary(stack, chinese: true) == "3 帧 · 2026-10-15 UTC · 30 s")
+    stack.complete = false
+    stack.acquisition.numeric = [:]
+    #expect(CalibrationPresentation.stackGroupSummary(stack, chinese: false) == "3 frames · 2026-10-15 UTC · ? · Incomplete")
+}
+
 private func calibrationFixture(_ url: URL, type: String = "Light", object: String = "Veil", date: String = "2026-10-15T22:00:00",
                                 filter: String = "Ha", exposure: Double = 60, temperature: Double = -10) throws {
     let cards: [(String,String)] = [

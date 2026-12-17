@@ -148,7 +148,7 @@ struct AssetSidebar: View {
                 Spacer(minLength: 20)
             } else {
                 searchField
-                List(selection: Binding(get: { selection }, set: select)) {
+                List(selection: Binding<SidebarSelection?>(get: { selection }, set: { row in select(row) })) {
                     ForEach(groups) { group in
                         Section {
                             if search.isActive || !collapsedRoles.contains(group.role) {

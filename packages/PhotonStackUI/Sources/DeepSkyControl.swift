@@ -72,7 +72,7 @@ struct DeepSkyRecipeSheet: View {
         ToolSheetShell(id: "deep-sky", title: chinese ? "深空筛片与堆栈" : "Deep Sky Assessment & Stack",
                        size: .review, chinese: chinese, onClose: { presented = false }) {
             HStack(spacing: 12) {
-                Picker(chinese ? "工作区" : "Workspace", selection: Binding(get: { tab }, set: selectTab)) {
+                Picker(chinese ? "工作区" : "Workspace", selection: Binding(get: { tab }, set: { selectTab($0) })) {
                     Text(chinese ? "审片" : "Review").tag(1)
                     Text(chinese ? "参数" : "Settings").tag(0)
                 }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 280)

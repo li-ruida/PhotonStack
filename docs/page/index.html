@@ -4,11 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#ffffff">
-  <meta name="description" content="PhotonStack 是开源的 macOS 深空摄影叠加工作台。通过 M31 一键成片与面纱星云拼接两个实拍示例，了解从 FITS 原片到成片的流程。">
+  <meta name="description" content="PhotonStack 是开源的 macOS 深空摄影叠加工作台。查看仙女座星系、螺旋星云、面纱星云拼接与歙县银河的英文工作台截图，对照同一区域的星点和暗部细节。">
   <title>PhotonStack · 深空摄影工作台</title>
   <link rel="icon" href="assets/app-icon.png" type="image/png">
-  <link rel="stylesheet" href="style.css?v=3">
-  <script src="gallery.js?v=3" defer></script>
+  <link rel="stylesheet" href="style.css?v=4">
+  <script src="gallery.js?v=4" defer></script>
 </head>
 <body>
   <a class="skip" href="#main">跳至正文</a>
@@ -30,82 +30,68 @@
           Download
         </a>
       </div>
-      <figure class="plate" data-example="m31">
-        <a href="assets/finishing/m31/full.jpg" aria-label="查看仙女座星系完整彩色成片">
-          <img width="1120" height="574" src="assets/finishing/m31/color.webp" alt="后期成片局部，M31 的暖色核心与旋臂中的暗尘带。" fetchpriority="high">
+      <figure class="plate">
+        <a class="full-link" href="assets/sky/m31/full.jpg" aria-label="查看完整成片">
+          <img width="1440" height="720" src="assets/sky/m31/after.webp" alt="M31 仙女座星系的暖色核心和旋臂间的尘带" fetchpriority="high">
         </a>
-        <figcaption><span>M31 · 仙女座星系</span><span>182 帧叠加</span><a class="finish-link" href="?workflow=m31&amp;step=finish#process">对比后期前后</a></figcaption>
-      </figure>
-      <figure class="plate" data-example="mosaic">
-        <a href="assets/finishing/mosaic/full.jpg" aria-label="查看面纱星云的彩色拼接成片">
-          <img width="1120" height="574" src="assets/finishing/mosaic/color.webp" alt="面纱星云成片局部，红色和青色的细丝横穿星场。" loading="lazy">
-        </a>
-        <figcaption><span>面纱星云 · 双天区拼接</span><span>2 个天区 · 202 帧</span><a class="finish-link" href="?workflow=mosaic&amp;step=finish#process">对比后期前后</a></figcaption>
+        <figcaption>
+          <span id="plate-title">M31 · 仙女座星系</span>
+          <a class="compare-link" href="#process">对照局部细节</a>
+        </figcaption>
       </figure>
     </section>
     <section id="process" aria-labelledby="process-title">
       <div class="process-head">
-        <div>
-          <div class="example-heading">
-            <h2 id="process-title">处理过程</h2>
-            <fieldset class="examples" aria-label="选择示例工作流">
-              <label><input type="radio" name="workflow" value="m31" checked><span>一键成片</span></label>
-              <label><input type="radio" name="workflow" value="mosaic" id="example-mosaic"><span>天区拼接</span></label>
-            </fieldset>
-          </div>
-          <p data-example="m31">从 200 张 FITS 亮场，到一张仙女座星系成片。</p>
-          <p data-example="mosaic">东面纱星云（NGC 6992、NGC 6995）与西面纱星云（NGC 6960）分别堆栈，再用共同星点拼接。</p>
-        </div>
-        <ol class="steps" data-example="m31" aria-label="选择处理步骤">
-          <li><a href="assets/01-import-200.webp" aria-current="step" data-caption="导入 200 张 FITS 亮场，逐张预览原片。">导入</a></li>
-          <li><a href="assets/02-analysis-review.webp" data-caption="按星点形状筛选，逐帧复核自动排除的 18 张原片。">筛选</a></li>
-          <li><a href="assets/03-stacked-result.webp" data-caption="对齐余下的 182 帧，以 Winsorized 模式抑制异常值。">叠加</a></li>
-          <li><a href="assets/finishing/m31/comparison.jpg" data-step="finish" data-caption="拖动分界线对比，或用左右方向键微调位置。">后期</a></li>
-          <li><a href="assets/finishing/m31/full.jpg" data-step="export" data-caption="1928 × 3638 像素的 16 位 TIFF 成片。点击查看完整构图的彩色预览。">导出</a></li>
-        </ol>
-        <ol class="steps" data-example="mosaic" aria-label="选择拼接步骤">
-          <li><a href="assets/mosaic/01-panels.webp" aria-current="step" data-caption="按天区导入原片。东面纱星云 90 帧，西面纱星云 112 帧。">导入</a></li>
-          <li><a href="assets/mosaic/02-align.webp" data-caption="分别堆栈两组原片，在配准预览中检查重叠区域的共同星点。">配准</a></li>
-          <li><a href="assets/mosaic/03-stitch.webp" data-caption="复用两张母片，以 223 个星点匹配完成对齐，再羽化融合重叠区域。">拼接</a></li>
-          <li><a href="assets/finishing/mosaic/comparison.jpg" data-step="finish" data-caption="拖动分界线对比，或用左右方向键微调位置。">后期</a></li>
-          <li><a href="assets/finishing/mosaic/full.jpg" data-step="export" data-caption="3913 × 3905 像素的 16 位 TIFF 成片。点击查看面纱星云拼接成片。">导出</a></li>
-        </ol>
+        <h2 id="process-title">实拍示例</h2>
+        <nav class="steps" aria-label="选择查看方式">
+          <a data-step="workspace" href="assets/sky/m31/workspace.webp" aria-current="true">英文工作台</a>
+          <a data-step="finish" href="assets/sky/m31/before.webp">局部对照</a>
+          <a data-step="export" href="assets/sky/m31/full.jpg">完整成片</a>
+        </nav>
       </div>
-      <figure class="workspace" data-example="m31">
-        <a href="assets/01-import-200.webp" aria-label="放大查看当前步骤截图">
-          <img width="1600" height="1000" src="assets/01-import-200.webp" alt="PhotonStack 导入界面，左侧列出原片，中央显示单帧预览。" loading="lazy">
+      <nav class="examples" aria-label="选择拍摄目标">
+        <a data-workflow="m31" href="assets/sky/m31/workspace.webp" aria-current="true">
+          <img src="assets/sky/m31/after.webp" alt="" width="1440" height="720">
+          <span>仙女座星系<small>M31</small></span>
         </a>
-        <figcaption aria-live="polite">导入 200 张 FITS 亮场，逐张预览原片。</figcaption>
-      </figure>
-      <figure class="workspace" data-example="mosaic">
-        <a href="assets/mosaic/01-panels.webp" aria-label="放大查看当前步骤截图">
-          <img width="1600" height="1004" src="assets/mosaic/01-panels.webp" alt="两个天区文件夹分别列出 90 帧和 112 帧，中央显示单帧预览。" loading="lazy">
+        <a data-workflow="helix" href="assets/sky/helix/workspace.webp">
+          <img src="assets/sky/helix/after.webp" alt="" width="900" height="450">
+          <span>螺旋星云<small>NGC 7293</small></span>
         </a>
-        <figcaption aria-live="polite">按天区导入原片。东面纱星云 90 帧，西面纱星云 112 帧。</figcaption>
+        <a data-workflow="mosaic" href="assets/sky/mosaic/workspace.webp">
+          <img src="assets/sky/mosaic/after.webp" alt="" width="1440" height="720">
+          <span>面纱星云<small>双幅拼接</small></span>
+        </a>
+        <a data-workflow="milkyway" href="assets/sky/milkyway/workspace.webp">
+          <img src="assets/sky/milkyway/after.webp" alt="" width="1440" height="720">
+          <span>歙县银河<small>广角星野</small></span>
+        </a>
+      </nav>
+      <figure class="workspace">
+        <figcaption aria-live="polite" aria-atomic="true">
+          <span id="caption">从 711 张 FITS 中选出 654 帧叠加，在曲线面板查看星系核心与尘带。</span>
+          <a id="original" href="assets/sky/m31/workspace.webp">放大截图 ↗</a>
+        </figcaption>
+        <a id="viewer" href="assets/sky/m31/workspace.webp">
+          <img src="assets/sky/m31/workspace.webp" width="3232" height="2000" alt="PhotonStack 英文工作台中的 M31 仙女座星系与直方图" loading="lazy">
+        </a>
+        <div id="comparison" hidden>
+          <div class="compare-image">
+            <img class="after" width="1440" height="720" alt="">
+            <img class="before" width="1440" height="720" alt="">
+            <span class="divider" aria-hidden="true"></span>
+            <input type="range" min="0" max="100" value="50" aria-label="左右两版的分界线" aria-describedby="compare-help">
+          </div>
+          <div class="controls" role="group" aria-label="切换对照方式">
+            <button type="button" value="100"></button>
+            <button type="button" value="50">左右对照</button>
+            <button type="button" value="0"></button>
+          </div>
+          <p id="compare-help">拖动分界线或按左右方向键调整。点选两侧的版本名可单独查看。</p>
+        </div>
       </figure>
     </section>
   </main>
-  <template id="finish-comparison">
-    <div class="finish-comparison">
-      <div class="compare-image">
-        <img class="after" width="1120" height="574" alt="">
-        <img class="before" width="1120" height="574" alt="">
-        <span class="before-label">调整前</span><span class="after-label">调整后</span>
-        <span class="divider" aria-hidden="true"></span>
-        <input class="split" type="range" min="0" max="100" value="50" aria-label="前后对照分界线">
-      </div>
-      <div class="finish-stages" role="group" aria-label="选择对比的后期步骤">
-        <button type="button" data-stage="total" aria-pressed="true">整体效果</button>
-        <button type="button" data-stage="curves" aria-pressed="false">曲线</button>
-        <button type="button" data-stage="contrast" aria-pressed="false">局部对比</button>
-        <button type="button" data-stage="color" aria-pressed="false">色彩</button>
-      </div>
-      <div class="recipe-detail">
-        <img class="curve-plot" width="280" height="258" alt="RGB 曲线图，横轴为输入，纵轴为输出，灰色对角线为原值。" hidden>
-        <p class="recipe" aria-live="polite"></p>
-      </div>
-    </div>
-  </template>
   <footer aria-label="项目资源">
     <a href="https://github.com/li-ruida/PhotonStack/blob/master/docs/build.md">构建指南</a>
     <a href="https://github.com/li-ruida/PhotonStack/blob/master/docs/cli.md">命令行文档</a>

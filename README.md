@@ -1,15 +1,14 @@
 # PhotonStack
 
-PhotonStack is a macOS-first astrophotography workspace for taking a capture
-sequence from source frames to a reviewable, reproducible final image. It pairs
-a native desktop workflow with a shared C++20 processing engine and a CLI for
-automation.
+PhotonStack is a native macOS workspace for astrophotography. Inspect
+exposures, stack the best frames, build mosaics and finish images in the app.
+The command-line tools use the same C++20 engine.
 
-[![Finished M31 core and dust lanes](docs/page/assets/finishing/m31/color.webp)](https://astro.ruida.li/?workflow=m31&step=finish#process)
+[![The Andromeda Galaxy in PhotonStack’s macOS workspace](docs/page/assets/sky/m31/workspace.webp)](https://astro.ruida.li/?workflow=m31&step=workspace#process)
 
-Compare the same patch of sky before and after finishing:
-[M31 dust lanes](https://astro.ruida.li/?workflow=m31&step=finish#process) ·
-[Veil Nebula mosaic](https://astro.ruida.li/?workflow=mosaic&step=finish#process).
+**M31 · Andromeda Galaxy** — 654 of 711 exposures.
+[Compare the dust lanes](https://astro.ruida.li/?workflow=m31&step=finish#process) ·
+[View the full image](docs/page/assets/sky/m31/full.jpg)
 
 ## What it does
 
@@ -18,7 +17,7 @@ Compare the same patch of sky before and after finishing:
 - Measures star shape, noise, registration quality, and local anomalies before
   stacking.
 - Explains every automatic frame exclusion with the filename, metric, group
-  median, and threshold; users can keep, exclude, or restore automatic choices.
+  median, and threshold. You can override a decision or restore automatic selection.
 - Supports calibration, registration, normalization, Winsorized and other
   stacking modes, drizzle, star detection, masks, and star reduction.
 - Builds sky mosaics from overlapping pointings. Import one folder per panel or
@@ -34,129 +33,76 @@ Compare the same patch of sky before and after finishing:
 
 ## Workflow examples
 
-| Workflow | Capture | Output |
-| --- | --- | --- |
-| [Stack & finish](#real-m31-workflow-200-source-frames) | 200 exposures of M31 | 182 selected frames, 1928 × 3638 TIFF |
-| [Veil Nebula mosaic](#veil-nebula-mosaic) | Eastern Veil (90 exposures) and Western Veil (112 exposures) | 3913 × 3905 TIFF |
+These four images use 1,294 of 1,460 exposures. The screenshots show the
+finished TIFFs in the English workspace. Each comparison lines up two
+renderings of the same region at the same scale.
 
-[Explore both workflows on the project site](https://astro.ruida.li/#process).
+| Field | Frames stacked / captured | 16-bit sRGB TIFF | Compare |
+| --- | ---: | ---: | --- |
+| [Andromeda Galaxy](#andromeda-galaxy-m31) | 654 / 711 | 1923 × 2404 | [Dust lanes](https://astro.ruida.li/?workflow=m31&step=finish#process) |
+| [Helix Nebula](#helix-nebula-ngc-7293) | 329 / 359 | 900 × 900 | [Ring detail](https://astro.ruida.li/?workflow=helix&step=finish#process) |
+| [Veil Nebula mosaic](#veil-nebula-mosaic) | 133 / 144 and 101 / 112 | 3703 × 3655 | [Filaments](https://astro.ruida.li/?workflow=mosaic&step=finish#process) |
+| [Milky Way over Shexian](#milky-way-over-shexian) | 77 / 134 | 4783 × 3604 | [Star field](https://astro.ruida.li/?workflow=milkyway&step=finish#process) |
 
-## Real M31 workflow: 200 source frames
+<a id="real-m31-workflow-200-source-frames"></a>
 
-The walkthrough below was completed in the release app with 200 evenly sampled
-M31 FITS light frames. No calibration frames were added for this demonstration.
-PhotonStack analyzed all 200 files, automatically excluded 18 frames with
-elongated stars, stacked the remaining 182, and produced a 1928 × 3638 image.
-The finishing pass below starts from the developed TIFF from that run.
+### Andromeda Galaxy (M31)
 
-### 1. Import and inspect
+The opening screenshot shows M31 at 100% with the **Curves** panel open.
+To follow the same workflow, import the FITS light frames in **Stack & finish**
+and run the analysis.
+Review the measurements for excluded frames before registering and stacking
+the selection. All four examples used Winsorized stacking.
 
-The workspace makes the material count and next action visible immediately.
-The preview is a non-destructive stretch of one source frame, not a processed
-replacement for the original.
+For M31, the Helix and the Veil, run **Calibrate star colors (SPCC)** on
+the plate-solved linear master with the appropriate response profile and
+star catalog. Create a new display copy with **SPCC · Emphasize structure**.
+Compare it with **SPCC · Preserve star colors**. On M31, follow the dust
+lanes out from the bright core and check the outlines of the foreground
+stars as you switch views.
 
-![Importing 200 M31 FITS frames](docs/images/m31-workflow/01-import-200.jpg)
+### Helix Nebula (NGC 7293)
 
-### 2. Analyze and review exclusions
+[![A square crop of the Helix Nebula open in PhotonStack](docs/page/assets/sky/helix/workspace.webp)](https://astro.ruida.li/?workflow=helix&step=workspace#process)
 
-Screening is designed to be auditable. In this run, the excluded-frame list
-shows the exact cause (`星点拉长`, elongated stars), each frame's eccentricity,
-the group median, and the recipe threshold. Exclusion affects only the current
-stack and never deletes source files.
+The **Basic** panel is open with the 900 × 900 crop fitted to the window.
+Switch to **1:1** to compare the fine texture inside the ring with the
+grain in the darker sky. Check the bright stars outside the ring for loss
+of color near white.
 
-![Explainable frame screening](docs/images/m31-workflow/02-analysis-review.jpg)
-
-### 3. Register and stack
-
-The selected 182 frames were registered and combined with Winsorized rejection.
-After completion, PhotonStack retains the 200-frame source list and the 18-frame
-exclusion record so the result can be reviewed or reprocessed.
-
-![M31 after registration and stacking](docs/images/m31-workflow/03-stacked-result.jpg)
-
-### 4. Bring out the dust lanes
-
-Both views show the same pixels at the same scale. Look just to the right of
-the warm core: the dark dust lanes stand out more clearly against the outer
-disk. The interactive view isolates each adjustment by comparing its input
-with its output. [Compare the M31 adjustments](https://astro.ruida.li/?workflow=m31&step=finish#process).
-
-![Matched M31 crops before and after finishing](docs/page/assets/finishing/m31/comparison.jpg)
-
-| PhotonStack adjustment | Settings used |
-| --- | --- |
-| Prepare the developed stack | Keep the original luminance-preserving green correction (strength 0.35, green allowance 0.02), then denoise with amount 0.18, chroma 0.55, radius 1 px |
-| RGB curve (input → output, normalized) | 0 → 0, 0.015 → 0.019, 0.05 → 0.095, 0.14 → 0.26, 0.35 → 0.52, 0.70 → 0.81, 1 → 1 |
-| Local contrast | Amount 0.22, radius 18 px |
-| Color saturation | Amount +0.70 |
-
-### 5. Export the finished M31
-
-PhotonStack wrote the finished image as a 1928 × 3638, 16-bit sRGB TIFF.
-The JPEG below shows the full composition at web resolution.
-
-![Finished M31, including the core, outer disk and companion galaxies](docs/page/assets/finishing/m31/full.jpg)
-
-> This is a real end-to-end product walkthrough, not a calibrated scientific
-> benchmark. Capture conditions, calibration frames, recipe choices, hardware,
-> and output resolution all affect quality and processing time.
+[Compare the ring](https://astro.ruida.li/?workflow=helix&step=finish#process) ·
+[View the full image](docs/page/assets/sky/helix/full.jpg)
 
 <a id="two-panel-sky-mosaic"></a>
 
-## Veil Nebula mosaic
+### Veil Nebula mosaic
 
-Two overlapping pointings capture the Eastern Veil (NGC 6992 and NGC 6995)
-and the Western Veil (NGC 6960). This walkthrough follows 202 FITS exposures
-from folder import through registration, blending and export.
-[Open the interactive mosaic walkthrough](https://astro.ruida.li/?workflow=mosaic#process).
+[![The two-panel Veil Nebula mosaic open in PhotonStack](docs/page/assets/sky/mosaic/workspace.webp)](https://astro.ruida.li/?workflow=mosaic&step=workspace#process)
 
-### 1. Import the pointings
+In **Sky mosaic**, import one light-frame folder per pointing or start
+with the two stacked masters. Inspect the alignment stars in the overlap,
+then blend the panels with exposure matching and feathering. Calibrate
+the stitched master and follow the red and teal filaments across the field.
 
-Choose **Sky mosaic** and select the parent directory or the individual panel
-folders. The sidebar groups the 90 Eastern Veil exposures and the 112 Western
-Veil exposures into separate panels. If each pointing already has a stacked
-master, import the two masters directly.
+[Compare the filaments](https://astro.ruida.li/?workflow=mosaic&step=finish#process) ·
+[View the full mosaic](docs/page/assets/sky/mosaic/full.jpg)
 
-![Eastern and Western Veil pointings listed with their exposure counts](docs/page/assets/mosaic/01-panels.webp)
+### Milky Way over Shexian
 
-### 2. Preview the star alignment
+[![The wide-field Milky Way over Shexian open in PhotonStack](docs/page/assets/sky/milkyway/workspace.webp)](https://astro.ruida.li/?workflow=milkyway&step=workspace#process)
 
-PhotonStack stacks the exposures within each panel, then registers the two
-masters using stars in their overlap. Toggle the star markers to inspect where
-the panels meet before building the full-resolution image.
+Choose **Wide-field Milky Way** and enable **Develop after stacking**.
+This example uses the direct output of that step. Compare it with the
+earlier, brighter rendering and look at the separation between faint stars
+and the surrounding sky. To bring out the dark lanes, try
+**Milky Way dust · Local contrast** on the TIFF.
 
-![Alignment preview of the two overlapping sky panels](docs/page/assets/mosaic/02-align.webp)
+[Compare the star field](https://astro.ruida.li/?workflow=milkyway&step=finish#process) ·
+[View the full image](docs/page/assets/sky/milkyway/full.jpg)
 
-### 3. Build the mosaic
-
-The full-resolution build reused both panel masters. The quality report
-recorded 223 star matches and zero fallback panels. Exposure matching and
-feather blending combined the fields across the overlap.
-
-![Full mosaic and its registration report](docs/page/assets/mosaic/03-stitch.webp)
-
-### 4. Separate the filaments from the star field
-
-The left crop comes from the developed mosaic before finishing. Raising the
-lower midtones reveals the faint arc. Local contrast brings out the dark
-gaps between strands, and saturation separates their red and teal edges.
-The settings act on the entire stitched frame. [Compare the mosaic adjustments](https://astro.ruida.li/?workflow=mosaic&step=finish#process).
-
-![Matched crops of the same nebula filaments before and after finishing](docs/page/assets/finishing/mosaic/comparison.jpg)
-
-| PhotonStack adjustment | Settings used |
-| --- | --- |
-| Prepare the developed mosaic | Denoise with amount 0.18, chroma 0.55, radius 1 px |
-| RGB curve (input → output, normalized) | 0 → 0, 0.015 → 0.015, 0.05 → 0.089, 0.12 → 0.26, 0.30 → 0.48, 0.65 → 0.78, 1 → 1 |
-| Local contrast | Amount 0.20, radius 18 px |
-| Color saturation | Amount +0.90 |
-
-### 5. Export the finished mosaic
-
-PhotonStack wrote a 3913 × 3905, 16-bit sRGB TIFF. This web-size JPEG shows
-the full field from both pointings.
-
-![Finished Veil Nebula mosaic with red and teal filaments](docs/page/assets/finishing/mosaic/full.jpg)
+The linked JPEGs show the full compositions at web resolution. The
+[display and color guide](docs/review-color-pipeline.md) explains how
+PhotonStack keeps display adjustments separate from linear image data.
 
 ## Architecture
 
@@ -170,8 +116,8 @@ See the [architecture, migration and verification notes](docs/architecture-v2.md
 
 ## Documentation
 
-Start with [`docs/README.md`](docs/README.md) for the documentation map, build
-instructions, command references, and design notes.
+Follow the [macOS build instructions](docs/build.md) or browse the
+[documentation index](docs/README.md) for command references and design notes.
 
 ## License
 

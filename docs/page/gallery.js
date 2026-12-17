@@ -1,111 +1,140 @@
-const recipes = {
+const fields = {
   m31: {
-    total: '左侧为堆栈显影，右侧为最终成片。观察核心右侧的暗尘带，以及附近星点的颜色。',
-    curves: '曲线前已中和色偏并轻度降噪。RGB 曲线将输入 0.05 提至 0.095，0.14 提至 0.26，提亮外盘，同时保留核心的亮度层次。',
-    contrast: '局部对比强度 0.22，半径 18 像素。比较暗尘带与相邻明亮星盘的交界。',
-    color: '饱和度增量 +0.70。比较星系核心的暖色与周围偏蓝的星点。'
+    title: 'M31 · 仙女座星系',
+    frames: '从 711 张 FITS 中选出 654 帧叠加',
+    size: '1923 × 2404',
+    workspace: '以 100% 显示星系核心与尘带，右侧为曲线和直方图。',
+    detail: '比较暖色核心外的尘带边缘和前景星点。'
+  },
+  helix: {
+    title: 'NGC 7293 · 螺旋星云',
+    frames: '从 359 张 FITS 中选出 329 帧叠加',
+    size: '900 × 900',
+    workspace: '画面适应窗口大小，右侧为基础调整面板。',
+    detail: '比较红色亮环内的细纹和周围暗空的颗粒。'
   },
   mosaic: {
-    total: '左侧为拼接显影，右侧为最终成片。比较星云弧线中红色细丝和青色边缘。',
-    curves: '曲线前已轻度降噪。RGB 曲线将输入 0.05 提至 0.089，0.12 提至 0.26，让较暗的星云从背景中显现。',
-    contrast: '局部对比强度 0.20，半径 18 像素。沿着明亮弧线观察相邻细丝之间的暗隙。',
-    color: '饱和度增量 +0.90，使细丝中的红色与青色更易分辨。'
+    title: '面纱星云 · 双幅拼接',
+    frames: '两组分别选取 133 / 144 帧和 101 / 112 帧，独立叠加后拼接',
+    size: '3703 × 3655',
+    workspace: '在细节面板检查星云弧线与密集星场。',
+    detail: '沿弧线观察红色与青色细丝之间的暗隙。右图还调整了拼接区域的背景。'
+  },
+  milkyway: {
+    title: '歙县银河 · 广角星野',
+    frames: '从 134 张 NEF 中选出 77 帧叠加',
+    size: '4783 × 3604',
+    workspace: '在高级面板查看显影工具，放大检查银心与暗带。',
+    detail: '比较银心附近的暗带和密集星点。右图使用堆栈后直接显影的结果。',
+    versions: ['提亮版', '直接显影']
   }
 };
 
-const stages = {
-  total: ['original', 'color'],
-  curves: ['prepared', 'curves'],
-  contrast: ['curves', 'contrast'],
-  color: ['contrast', 'color']
-};
+const examples = [...document.querySelectorAll('[data-workflow]')];
+const steps = [...document.querySelectorAll('[data-step]')];
+const plate = document.querySelector('.plate img');
+const compareLink = document.querySelector('.compare-link');
+const viewer = document.querySelector('#viewer');
+const original = document.querySelector('#original');
+const comparison = document.querySelector('#comparison');
+const slider = comparison.querySelector('input');
+const controls = comparison.querySelectorAll('button');
 
-function createComparison(example) {
-  const comparison = document.querySelector('#finish-comparison').content.firstElementChild.cloneNode(true);
-  const before = comparison.querySelector('.before');
-  const after = comparison.querySelector('.after');
-  const recipe = comparison.querySelector('.recipe');
-  const curvePlot = comparison.querySelector('.curve-plot');
-  const buttons = comparison.querySelectorAll('[data-stage]');
-  const range = comparison.querySelector('.split');
-  function selectStage(stage) {
-    const [left, right] = stages[stage];
-    before.src = `assets/finishing/${example}/${left}.webp`;
-    after.src = `assets/finishing/${example}/${right}.webp`;
-    curvePlot.hidden = stage !== 'curves';
-    if (!curvePlot.hidden) curvePlot.src = `assets/finishing/${example}/curve.png`;
-    recipe.textContent = recipes[example][stage];
-    for (const button of buttons) button.setAttribute('aria-pressed', String(button.dataset.stage === stage));
-  }
-  for (const button of buttons) button.addEventListener('click', () => selectStage(button.dataset.stage));
-  function positionDivider() {
-    comparison.style.setProperty('--split', range.value + '%');
-    range.setAttribute('aria-valuetext', `调整前 ${range.value}%，调整后 ${100 - range.value}%`);
-  }
-  range.addEventListener('input', positionDivider);
-  positionDivider();
-  selectStage('total');
-  return comparison;
-}
-
-const workflows = document.querySelectorAll('input[name="workflow"]');
-const finishSteps = new Map();
-for (const gallery of document.querySelectorAll('.steps')) {
-  const example = gallery.dataset.example;
-  const figure = document.querySelector(`.workspace[data-example="${example}"]`);
-  const previewLink = figure.querySelector('a');
-  const preview = figure.querySelector('img');
-  const caption = figure.querySelector('figcaption');
-  const steps = gallery.querySelectorAll('a');
-  let comparison;
-  function select(step) {
-    const finish = step.dataset.step === 'finish';
-    if (finish && !comparison) {
-      comparison = createComparison(example);
-      figure.insertBefore(comparison, caption);
-    }
-    if (comparison) comparison.hidden = !finish;
-    previewLink.hidden = finish;
-    figure.classList.toggle('full-image', step.dataset.step === 'export');
-    if (!finish) {
-      preview.src = previewLink.href = step.href;
-      preview.alt = step.dataset.caption;
-      previewLink.setAttribute('aria-label', step.dataset.step === 'export' ? '查看完整彩色成片' : '放大查看当前步骤截图');
-    }
-    caption.textContent = step.dataset.caption;
-    for (const link of steps) link.removeAttribute('aria-current');
-    step.setAttribute('aria-current', 'step');
-  }
-  finishSteps.set(example, () => select(gallery.querySelector('[data-step="finish"]')));
-  for (const step of steps) {
-    step.addEventListener('click', event => {
-      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      event.preventDefault();
-      select(step);
-      const url = new URL(location.href);
-      if (step.dataset.step === 'finish') url.searchParams.set('step', 'finish');
-      else url.searchParams.delete('step');
-      history.replaceState(null, '', url);
-    });
+function splitAt(percent) {
+  slider.value = percent;
+  comparison.style.setProperty('--split', percent + '%');
+  slider.setAttribute('aria-valuetext',
+    controls[0].textContent + ' ' + percent + '%，' + controls[2].textContent + ' ' + (100 - percent) + '%');
+  for (const button of controls) {
+    const active = button.value === '50' ? percent > 0 && percent < 100 : button.value === slider.value;
+    button.setAttribute('aria-pressed', String(active));
   }
 }
 
-function selectFromURL() {
-  const params = new URL(location.href).searchParams;
-  const example = params.get('workflow') === 'mosaic' ? 'mosaic' : 'm31';
-  for (const radio of workflows) radio.checked = radio.value === example;
-  if (params.get('step') === 'finish') finishSteps.get(example)();
+slider.addEventListener('input', () => splitAt(slider.valueAsNumber));
+for (const button of controls) {
+  button.addEventListener('click', () => splitAt(Number(button.value)));
 }
-selectFromURL();
-window.addEventListener('popstate', selectFromURL);
-for (const radio of workflows) {
-  radio.addEventListener('change', () => {
-    const url = new URL(location.href);
-    if (radio.value === 'm31') url.searchParams.delete('workflow');
-    else url.searchParams.set('workflow', radio.value);
-    const step = document.querySelector(`.steps[data-example="${radio.value}"] [aria-current]`);
-    if (step.dataset.step === 'finish') url.searchParams.set('step', 'finish');
-    else url.searchParams.delete('step');
-    history.pushState(null, '', url);
+
+function linkTo(workflow, step) {
+  const url = new URL(location.href);
+  url.searchParams.set('workflow', workflow);
+  url.searchParams.set('step', step);
+  url.hash = 'process';
+  return url;
+}
+
+function updateLink(link, selected, url) {
+  link.href = url;
+  if (selected) link.setAttribute('aria-current', 'true');
+  else link.removeAttribute('aria-current');
+}
+
+function render() {
+  const params = new URLSearchParams(location.search);
+  const workflow = examples.some(a => a.dataset.workflow === params.get('workflow')) ? params.get('workflow') : 'm31';
+  const step = steps.some(a => a.dataset.step === params.get('step')) ? params.get('step') : 'workspace';
+  const field = fields[workflow];
+  const path = 'assets/sky/' + workflow + '/';
+  const full = path + 'full.jpg';
+
+  for (const link of examples) {
+    const target = link.dataset.workflow;
+    updateLink(link, target === workflow, linkTo(target, step));
+  }
+  for (const link of steps) {
+    const target = link.dataset.step;
+    updateLink(link, target === step, linkTo(workflow, target));
+  }
+
+  plate.src = path + 'after.webp';
+  plate.alt = field.title + '成片局部';
+  document.querySelector('#plate-title').textContent = field.title;
+  document.querySelector('.full-link').href = full;
+  compareLink.href = linkTo(workflow, 'finish');
+
+  const compare = step === 'finish';
+  const workspace = step === 'workspace';
+  viewer.hidden = compare;
+  comparison.hidden = !compare;
+  original.hidden = compare;
+  const caption = document.querySelector('#caption');
+  if (compare) {
+    caption.textContent = field.title + '。' + field.detail;
+    const [left, right] = field.versions || ['SPCC · 保留星色', 'SPCC · 突出主体'];
+    controls[0].textContent = left;
+    controls[2].textContent = right;
+    const before = comparison.querySelector('.before');
+    const after = comparison.querySelector('.after');
+    before.src = path + 'before.webp';
+    after.src = plate.src;
+    before.alt = field.title + '，' + left;
+    after.alt = field.title + '，' + right;
+    splitAt(50);
+  } else {
+    const src = workspace ? path + 'workspace.webp' : full;
+    const img = viewer.querySelector('img');
+    viewer.classList.toggle('full-image', !workspace);
+    viewer.href = src;
+    original.href = src;
+    img.src = src;
+    img.alt = field.title + (workspace ? '在 PhotonStack 英文工作台中的截图' : '完整构图');
+    original.textContent = workspace ? '放大截图 ↗' : '放大成片 ↗';
+    caption.textContent = field.frames + '。' + (workspace
+      ? field.workspace
+      : '16 位 TIFF 成片为 ' + field.size + ' 像素，此处为 JPEG 预览。');
+  }
+}
+
+for (const link of [...examples, ...steps, compareLink]) {
+  link.addEventListener('click', event => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    if (location.href !== link.href) history.pushState(null, '', link.href);
+    render();
+    if (link === compareLink) document.querySelector('#process').scrollIntoView();
   });
 }
+
+window.addEventListener('popstate', render);
+render();

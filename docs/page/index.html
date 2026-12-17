@@ -7,8 +7,8 @@
   <meta name="description" content="PhotonStack 是开源的 macOS 深空摄影叠加工作台。查看仙女座星系、螺旋星云、面纱星云与歙县银河的英文工作台截图，拖动滑杆对比单张曝光与多张堆栈成片。">
   <title>PhotonStack · 深空摄影工作台</title>
   <link rel="icon" href="assets/app-icon.png" type="image/png">
-  <link rel="stylesheet" href="style.css?v=5">
-  <script src="gallery.js?v=5" defer></script>
+  <link rel="stylesheet" href="style.css?v=6">
+  <script src="gallery.js?v=6" defer></script>
 </head>
 <body>
   <a class="skip" href="#main">跳至正文</a>
@@ -85,7 +85,11 @@
             <img class="after" width="1440" height="720" alt="">
             <img class="before" width="1440" height="720" alt="">
             <span class="divider" aria-hidden="true"></span>
-            <input type="range" min="0" max="100" value="50" aria-label="单张与堆栈成片的分界线" aria-describedby="compare-help">
+            <input type="range" min="0" max="100" step="any" value="50" aria-label="单张与堆栈成片的分界线" aria-describedby="compare-help">
+            <div class="compare-status" hidden>
+              <span role="status"></span>
+              <button type="button" hidden>重新加载</button>
+            </div>
           </div>
           <p id="compare-help">拖动分界线或按左右方向键对比，也可点选上方两侧单独查看。<br>单张取自实际入栈的参考帧。两侧按相同位置和比例裁切，分别自动显影，亮度可能不同。</p>
         </div>

@@ -37,8 +37,16 @@ const compareLink = document.querySelector('.compare-link');
 const viewer = document.querySelector('#viewer');
 const original = document.querySelector('#original');
 const comparison = document.querySelector('#comparison');
-const slider = comparison.querySelector('input');
-const controls = comparison.querySelectorAll('button');
+const surface = comparison.querySelector('.compare-image');
+const before = surface.querySelector('.before');
+const after = surface.querySelector('.after');
+const slider = surface.querySelector('input');
+const divider = surface.querySelector('.divider');
+const controls = comparison.querySelectorAll('.controls button');
+const loadStatus = surface.querySelector('.compare-status');
+const retry = loadStatus.querySelector('button');
+let drag = null;
+let loadId = 0;
 
 function exposureTime(seconds) {
   const hours = Math.floor(seconds / 3600);
@@ -56,20 +64,95 @@ function frameSummary(field) {
 }
 
 function splitAt(percent) {
-  slider.value = percent;
-  comparison.style.setProperty('--split', percent + '%');
-  slider.setAttribute('aria-valuetext',
-    `单张占 ${percent}%，堆栈成片占 ${100 - percent}%`);
+  percent = Math.round(Math.min(100, Math.max(0, percent)) * 100) / 100;
+  slider.valueAsNumber = percent;
+  surface.style.setProperty('--split', percent + '%');
+  divider.hidden = percent === 0 || percent === 100;
+  const single = Math.round(percent);
+  slider.setAttribute('aria-valuetext', `单张占 ${single}%，堆栈成片占 ${100 - single}%`);
   for (const button of controls) {
     const active = button.value === '50' ? percent > 0 && percent < 100 : button.value === slider.value;
     button.setAttribute('aria-pressed', String(active));
   }
 }
 
+// The native range handles keyboard and assistive input. Its thumb travel
+// is shorter than the photo, so point directly into the image for dragging.
+function moveSplit(event) {
+  const { left, width } = surface.getBoundingClientRect();
+  const x = event.clientX - left;
+  if (width) splitAt(x <= 0 ? 0 : x >= width ? 100 : (x - drag.offset) / width * 100);
+}
+
+surface.addEventListener('pointerdown', event => {
+  if (slider.disabled || drag || !event.isPrimary || event.button !== 0) return;
+  const bounds = divider.getBoundingClientRect();
+  drag = {
+    id: event.pointerId, x: event.clientX, y: event.clientY,
+    offset: event.target === divider ? event.clientX - bounds.left - bounds.width / 2 : 0,
+    pending: event.pointerType === 'touch'
+  };
+  surface.setPointerCapture(event.pointerId);
+  if (!drag.pending) {
+    event.preventDefault();
+    slider.focus({ preventScroll: true });
+    moveSplit(event);
+  }
+});
+
+surface.addEventListener('pointermove', event => {
+  if (event.pointerId !== drag?.id) return;
+  // Wait for a horizontal gesture before changing the split during a scroll.
+  if (drag.pending) {
+    const dx = Math.abs(event.clientX - drag.x);
+    if (dx < 4 || dx <= Math.abs(event.clientY - drag.y)) return;
+    drag.pending = false;
+  }
+  moveSplit(event);
+});
+
+surface.addEventListener('pointerup', event => {
+  if (event.pointerId !== drag?.id) return;
+  if (!drag.pending || Math.abs(event.clientY - drag.y) < 4) moveSplit(event);
+  drag = null;
+});
+
+for (const type of ['pointercancel', 'lostpointercapture']) {
+  surface.addEventListener(type, event => {
+    if (event.pointerId === drag?.id) drag = null;
+  });
+}
+
 slider.addEventListener('input', () => splitAt(slider.valueAsNumber));
 for (const button of controls) {
   button.addEventListener('click', () => splitAt(Number(button.value)));
 }
+
+async function loadPair(single, stack, id) {
+  const message = loadStatus.querySelector('span');
+  loadStatus.hidden = false;
+  retry.hidden = true;
+  message.textContent = '正在加载对比图…';
+  slider.disabled = true;
+  for (const button of controls) button.disabled = true;
+  before.src = single;
+  after.src = stack;
+  try {
+    // Cover both layers until this specific pair is ready, even on a cache hit.
+    await Promise.all([before.decode(), after.decode()]);
+  } catch {
+    if (id !== loadId) return;
+    message.textContent = '对比图加载失败';
+    retry.hidden = false;
+    return;
+  }
+  if (id !== loadId) return;
+  loadStatus.hidden = true;
+  slider.disabled = false;
+  for (const button of controls) button.disabled = false;
+}
+
+retry.addEventListener('click', render);
 
 function linkTo(workflow, step) {
   const url = new URL(location.href);
@@ -86,6 +169,8 @@ function updateLink(link, selected, url) {
 }
 
 function render() {
+  loadId++;
+  drag = null;
   const params = new URLSearchParams(location.search);
   const example = examples.find(a => a.dataset.workflow === params.get('workflow')) || examples[0];
   const workflow = example.dataset.workflow;
@@ -124,14 +209,11 @@ function render() {
     controls[0].querySelector('small').textContent = `曝光 ${seconds} 秒`;
     controls[2].querySelector('span').textContent = `${selected} 张堆栈`;
     controls[2].querySelector('small').textContent = `累计 ${total}`;
-    const before = comparison.querySelector('.before');
-    const after = comparison.querySelector('.after');
-    before.src = path + 'single.webp';
-    after.src = plate.src;
     const target = west ? '东面纱星云' : field.title;
     before.alt = `${target}，单张曝光 ${seconds} 秒，未堆栈`;
     after.alt = `${target}，${selected} 张堆栈，累计曝光 ${total}`;
     splitAt(50);
+    loadPair(path + 'single.webp', plate.src, loadId);
   } else {
     const src = workspace ? path + 'workspace.webp' : full;
     const img = viewer.querySelector('img');

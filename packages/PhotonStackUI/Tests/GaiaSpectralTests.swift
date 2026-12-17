@@ -141,6 +141,20 @@ private actor GaiaRetryFixture {
     #expect(!GaiaResponseCache.retryable(GaiaDataError.invalid("bad spectra")))
 }
 
+// Place synthetic sources at the query center so the matching XP fixture
+// can use the same sky coordinates. IDs and magnitudes stay in query order.
+private func gaiaFixtureTable(field: GaiaSpectralField, count: Int) -> Data {
+    let ra = String(field.ra)
+    let dec = String(field.dec)
+    var rows: [[String]] = []
+    for index in 1...count {
+        let id = String(1000 + index)
+        let magnitude = 9.0 + Double(index) / 100.0
+        rows.append([id, ra, dec, "1", "-2", "2016", String(magnitude)])
+    }
+    return gaiaXML(rows)
+}
+
 private actor GaiaParallelFixture {
     let table: Data, field: GaiaSpectralField
     var active = 0, peak = 0, order: [String] = []
@@ -148,7 +162,7 @@ private actor GaiaParallelFixture {
     var progress: [GaiaSpectralDownload.Progress] = []
     init(field: GaiaSpectralField) {
         self.field = field
-        table = gaiaXML((1...121).map { [String(1000+$0), String(field.ra), String(field.dec), "1", "-2", "2016", String(9+Double($0)/100)] })
+        table = gaiaFixtureTable(field: field, count: 121)
     }
     func fetch(_ url: URL, observe: GaiaResponseCache.Observe) async throws -> Data {
         if url.path.contains("tap-server") { await observe(.bytes(table.count)); return table }
@@ -204,10 +218,7 @@ func gaiaDownloadReopenCacheCancellationAndSourceGuards() async throws {
     let source = root.appendingPathComponent("source.fits")
     try fm.copyItem(at: URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_SPCC_SOURCE"])), to: source)
     let field = try await GaiaSpectralField.read(source, service: service)
-    // Fixture sources are at the actual query center; spectrum fixture must use
-    // matching raw positions. No generated flux is claimed to be real Gaia data.
-    let rows = (1...21).map { [String(1000+$0), String(field.ra), String(field.dec), "1", "-2", "2016", String(9.0+Double($0)/100)] }
-    let server = GaiaFixtureServer(table: gaiaXML(rows))
+    let server = GaiaFixtureServer(table: gaiaFixtureTable(field: field, count: 21))
     let cacheRoot = root.appendingPathComponent("cache")
     let cache = GaiaResponseCache(root: cacheRoot) { url, _ in
         let data = try await server.fetch(url)

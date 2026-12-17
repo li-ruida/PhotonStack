@@ -34,8 +34,12 @@ The command-line tools use the same C++20 engine.
 ## Workflow examples
 
 These four images use 1,294 of 1,460 exposures. The screenshots show the
-finished TIFFs in the English workspace. Each comparison lines up two
-renderings of the same region at the same scale.
+finished TIFFs in the English workspace. Each comparison shows one actual
+exposure from the stack on the left and the finished stack on the right.
+Both views show the same region at the same scale. For M31, the Helix
+and the Veil, the single exposure uses the same star color gains as the
+stack. PhotonStack develops each view separately, so the automatic
+stretch can differ.
 
 | Field | Frames stacked / captured | 16-bit sRGB TIFF | Compare |
 | --- | ---: | ---: | --- |
@@ -57,9 +61,9 @@ the selection. All four examples used Winsorized stacking.
 For M31, the Helix and the Veil, run **Calibrate star colors (SPCC)** on
 the plate-solved linear master with the appropriate response profile and
 star catalog. Create a new display copy with **SPCC · Emphasize structure**.
-Compare it with **SPCC · Preserve star colors**. On M31, follow the dust
-lanes out from the bright core and check the outlines of the foreground
-stars as you switch views.
+Compare a single 60-second exposure with the 654-frame stack. Follow the
+dust lanes out from the bright core and check the outlines of the
+foreground stars as you switch views.
 
 ### Helix Nebula (NGC 7293)
 
@@ -83,6 +87,9 @@ In **Sky mosaic**, import one light-frame folder per pointing or start
 with the two stacked masters. Inspect the alignment stars in the overlap,
 then blend the panels with exposure matching and feathering. Calibrate
 the stitched master and follow the red and teal filaments across the field.
+The comparison stays within the Eastern Veil, outside the overlap. It
+shows one 60-second frame against the 133-frame stack. The Western Veil
+adds 101 frames to the full mosaic.
 
 [Compare the filaments](https://astro.ruida.li/?workflow=mosaic&step=finish#process) ·
 [View the full mosaic](docs/page/assets/sky/mosaic/full.jpg)
@@ -92,9 +99,9 @@ the stitched master and follow the red and teal filaments across the field.
 [![The wide-field Milky Way over Shexian open in PhotonStack](docs/page/assets/sky/milkyway/workspace.webp)](https://astro.ruida.li/?workflow=milkyway&step=workspace#process)
 
 Choose **Wide-field Milky Way** and enable **Develop after stacking**.
-This example uses the direct output of that step. Compare it with the
-earlier, brighter rendering and look at the separation between faint stars
-and the surrounding sky. To bring out the dark lanes, try
+Compare one 25-second exposure with the result of stacking 77 frames.
+Look at the separation between faint stars and the surrounding sky.
+To bring out the dark lanes, try
 **Milky Way dust · Local contrast** on the TIFF.
 
 [Compare the star field](https://astro.ruida.li/?workflow=milkyway&step=finish#process) ·

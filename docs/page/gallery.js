@@ -1,32 +1,32 @@
 const fields = {
   m31: {
     title: 'M31 · 仙女座星系',
-    frames: '从 711 张 FITS 中选出 654 帧叠加',
+    selected: 654, captured: 711, seconds: 60,
     size: '1923 × 2404',
     workspace: '以 100% 显示星系核心与尘带，右侧为曲线和直方图。',
     detail: '比较暖色核心外的尘带边缘和前景星点。'
   },
   helix: {
     title: 'NGC 7293 · 螺旋星云',
-    frames: '从 359 张 FITS 中选出 329 帧叠加',
+    selected: 329, captured: 359, seconds: 30,
     size: '900 × 900',
     workspace: '画面适应窗口大小，右侧为基础调整面板。',
     detail: '比较红色亮环内的细纹和周围暗空的颗粒。'
   },
   mosaic: {
     title: '面纱星云 · 双幅拼接',
-    frames: '两组分别选取 133 / 144 帧和 101 / 112 帧，独立叠加后拼接',
+    selected: 133, captured: 144, seconds: 60,
+    west: { selected: 101, captured: 112 },
     size: '3703 × 3655',
     workspace: '在细节面板检查星云弧线与密集星场。',
-    detail: '沿弧线观察红色与青色细丝之间的暗隙。右图还调整了拼接区域的背景。'
+    detail: '对比区域位于东面纱，避开了两幅的重叠区。'
   },
   milkyway: {
     title: '歙县银河 · 广角星野',
-    frames: '从 134 张 NEF 中选出 77 帧叠加',
+    selected: 77, captured: 134, seconds: 25, format: 'NEF',
     size: '4783 × 3604',
     workspace: '在高级面板查看显影工具，放大检查银心与暗带。',
-    detail: '比较银心附近的暗带和密集星点。右图使用堆栈后直接显影的结果。',
-    versions: ['提亮版', '直接显影']
+    detail: '比较银心附近的暗带和密集星点。'
   }
 };
 
@@ -40,11 +40,26 @@ const comparison = document.querySelector('#comparison');
 const slider = comparison.querySelector('input');
 const controls = comparison.querySelectorAll('button');
 
+function exposureTime(seconds) {
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const rest = seconds % 60;
+  return [hours && hours + ' 小时', minutes && minutes + ' 分', rest && rest + ' 秒'].filter(Boolean).join(' ');
+}
+
+function frameSummary(field) {
+  const { selected, captured, west } = field;
+  if (west) {
+    return `东面纱选取 ${selected} / ${captured} 张，西面纱选取 ${west.selected} / ${west.captured} 张，共 ${selected + west.selected} 张拼接`;
+  }
+  return `从 ${captured} 张 ${field.format || 'FITS'} 中选出 ${selected} 张堆栈`;
+}
+
 function splitAt(percent) {
   slider.value = percent;
   comparison.style.setProperty('--split', percent + '%');
   slider.setAttribute('aria-valuetext',
-    controls[0].textContent + ' ' + percent + '%，' + controls[2].textContent + ' ' + (100 - percent) + '%');
+    `单张占 ${percent}%，堆栈成片占 ${100 - percent}%`);
   for (const button of controls) {
     const active = button.value === '50' ? percent > 0 && percent < 100 : button.value === slider.value;
     button.setAttribute('aria-pressed', String(active));
@@ -72,8 +87,9 @@ function updateLink(link, selected, url) {
 
 function render() {
   const params = new URLSearchParams(location.search);
-  const workflow = examples.some(a => a.dataset.workflow === params.get('workflow')) ? params.get('workflow') : 'm31';
-  const step = steps.some(a => a.dataset.step === params.get('step')) ? params.get('step') : 'workspace';
+  const example = examples.find(a => a.dataset.workflow === params.get('workflow')) || examples[0];
+  const workflow = example.dataset.workflow;
+  const step = (steps.find(a => a.dataset.step === params.get('step')) || steps[0]).dataset.step;
   const field = fields[workflow];
   const path = 'assets/sky/' + workflow + '/';
   const full = path + 'full.jpg';
@@ -87,11 +103,12 @@ function render() {
     updateLink(link, target === step, linkTo(workflow, target));
   }
 
-  plate.src = path + 'after.webp';
+  plate.src = example.querySelector('img').src;
   plate.alt = field.title + '成片局部';
   document.querySelector('#plate-title').textContent = field.title;
   document.querySelector('.full-link').href = full;
   compareLink.href = linkTo(workflow, 'finish');
+  compareLink.textContent = `单张与 ${field.selected} 张堆栈对比`;
 
   const compare = step === 'finish';
   const workspace = step === 'workspace';
@@ -100,16 +117,20 @@ function render() {
   original.hidden = compare;
   const caption = document.querySelector('#caption');
   if (compare) {
-    caption.textContent = field.title + '。' + field.detail;
-    const [left, right] = field.versions || ['SPCC · 保留星色', 'SPCC · 突出主体'];
-    controls[0].textContent = left;
-    controls[2].textContent = right;
+    const { seconds, selected, west } = field;
+    const panels = west ? `西面纱另用 ${west.selected} 张，完整拼接共 ${selected + west.selected} 张。` : '';
+    caption.textContent = field.title + '。' + field.detail + panels;
+    const total = exposureTime(seconds * selected);
+    controls[0].querySelector('small').textContent = `曝光 ${seconds} 秒`;
+    controls[2].querySelector('span').textContent = `${selected} 张堆栈`;
+    controls[2].querySelector('small').textContent = `累计 ${total}`;
     const before = comparison.querySelector('.before');
     const after = comparison.querySelector('.after');
-    before.src = path + 'before.webp';
+    before.src = path + 'single.webp';
     after.src = plate.src;
-    before.alt = field.title + '，' + left;
-    after.alt = field.title + '，' + right;
+    const target = west ? '东面纱星云' : field.title;
+    before.alt = `${target}，单张曝光 ${seconds} 秒，未堆栈`;
+    after.alt = `${target}，${selected} 张堆栈，累计曝光 ${total}`;
     splitAt(50);
   } else {
     const src = workspace ? path + 'workspace.webp' : full;
@@ -120,7 +141,7 @@ function render() {
     img.src = src;
     img.alt = field.title + (workspace ? '在 PhotonStack 英文工作台中的截图' : '完整构图');
     original.textContent = workspace ? '放大截图 ↗' : '放大成片 ↗';
-    caption.textContent = field.frames + '。' + (workspace
+    caption.textContent = frameSummary(field) + '。' + (workspace
       ? field.workspace
       : '16 位 TIFF 成片为 ' + field.size + ' 像素，此处为 JPEG 预览。');
   }

@@ -2952,7 +2952,8 @@ import Testing
     #expect(model.mosaicAssets.count == 4)
 }
 
-@Test @MainActor func mosaicFoldersStaySeparateThroughImportPreviewBuildAndReopen() async throws {
+@Test(arguments: AppLanguage.allCases) @MainActor
+func mosaicFoldersStaySeparateThroughImportPreviewBuildAndReopen(language: AppLanguage) async throws {
     let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     defer { try? FileManager.default.removeItem(at: base) }
     let root = base.appendingPathComponent("pointings", isDirectory: true)
@@ -2965,7 +2966,8 @@ import Testing
     }
     try Data().write(to: west.appendingPathComponent("Light_West_1.jpg"))
     let service = RecordingProcessingService()
-    let model = PhotonStackWorkspaceModel(autosaveEnabled: false, processingService: service, previewDirectory: cache)
+    let model = PhotonStackWorkspaceModel(language: language, autosaveEnabled: false,
+        processingService: service, previewDirectory: cache)
     model.chooseMosaicWorkflow(true)
     #expect(model.importAssets(from: [root, west]))
     #expect(model.mosaicAssets.map(\.displayName) == ["East", "West_sub"])
@@ -2974,7 +2976,9 @@ import Testing
     let original = west.appendingPathComponent("Light_West_2.fit")
     let originalBytes = try Data(contentsOf: original)
     await model.exportCurrentImage(to: original)
-    #expect(model.errorMessage?.contains("不能覆盖项目原片") == true)
+    let warning = language == .simplifiedChinese ? "不能覆盖项目原片" : "Choose another export location"
+    #expect(model.errorMessage?.hasPrefix(warning) == true)
+    #expect(model.errorMessage?.contains(original.lastPathComponent) == true)
     #expect(try Data(contentsOf: original) == originalBytes)
     let restored = try JSONDecoder().decode(PhotonStackProject.self, from: JSONEncoder().encode(model.project))
     #expect(restored.assets == model.project.assets)
@@ -7505,7 +7509,9 @@ import Testing
     #expect(model.errorMessage?.contains("64 字节") == true)
 }
 
-@Test @MainActor func settingsLoadMergesUserChangesMadeWhileStorageIsWaiting() async throws {
+@Test(arguments: AppLanguage.allCases) @MainActor
+func settingsLoadMergesUserChangesMadeWhileStorageIsWaiting(initialLanguage: AppLanguage) async throws {
+    let selectedLanguage: AppLanguage = initialLanguage == .english ? .simplifiedChinese : .english
     let loadedPreset = CustomCurvePreset(
         name: "Loaded Curve",
         parameters: CurvePresetParameters(parameters: ProcessingParameters())
@@ -7519,7 +7525,7 @@ import Testing
         ],
         autosaveEnabled: false,
         selectedTemplate: .mosaic,
-        language: .simplifiedChinese,
+        language: initialLanguage,
         analysisWorkerCount: 3,
         stackWorkerCount: 6,
         gpuAccelerationEnabled: false,
@@ -7535,7 +7541,7 @@ import Testing
         holdLoad: true
     )
     let model = PhotonStackWorkspaceModel(
-        language: .systemDefault,
+        language: initialLanguage,
         processingService: RecordingProcessingService(),
         settingsRepository: settingsStore
     )
@@ -7545,14 +7551,14 @@ import Testing
     }
     try await waitForSettingsLoadStart(in: settingsStore)
 
-    model.language = .english
+    model.language = selectedLanguage
     model.setExportJPEGQuality(0.73)
     model.persistUserSettings()
     await settingsStore.releaseLoad()
     await loadTask.value
     await model.waitForPendingUserSettingsPersistence()
 
-    #expect(model.language == .english)
+    #expect(model.language == selectedLanguage)
     #expect(model.autosaveEnabled == false)
     #expect(model.selectedTemplate == .mosaic)
     #expect(model.analysisWorkerCount == 3)
@@ -7565,7 +7571,7 @@ import Testing
     #expect(model.exportOptions.jpegQuality == 0.73)
 
     let persisted = await settingsStore.currentSettings()
-    #expect(persisted.language == .english)
+    #expect(persisted.language == selectedLanguage)
     #expect(persisted.autosaveEnabled == false)
     #expect(persisted.selectedTemplate == .mosaic)
     #expect(persisted.analysisWorkerCount == 3)

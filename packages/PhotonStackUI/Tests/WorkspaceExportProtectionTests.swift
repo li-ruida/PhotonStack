@@ -4,6 +4,26 @@ import PhotonStackProcessing
 import Testing
 @testable import PhotonStackUI
 
+@Test @MainActor
+func onlyNewFullPrecisionDisplayTIFFCanSkipConversion() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    func direct(_ ext: String, _ options: ExportOptions = ExportOptions(bitDepth: .sixteen)) -> Bool {
+        PhotonStackWorkspaceModel.canWriteReviewDirectly(
+            source: root.appendingPathComponent("master.fits"),
+            output: root.appendingPathComponent("output.\(ext)"), options: options)
+    }
+    #expect(direct("tiff"))
+    #expect(direct("tif"))
+    #expect(!direct("png"))
+    #expect(!direct("tiff", ExportOptions(bitDepth: .eight)))
+    #expect(!direct("tiff", ExportOptions(bitDepth: .sixteen, colorSpace: .linearSRGB)))
+    #expect(!direct("tiff", ExportOptions(bitDepth: .sixteen, fitsValueMode: .scientific)))
+    try Data("existing".utf8).write(to: root.appendingPathComponent("output.tiff"))
+    #expect(!direct("tiff"))
+}
+
 private let exportProtectionPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")!
 
 private func exportProtectionService(_ root: URL) throws -> CLIProcessingService {

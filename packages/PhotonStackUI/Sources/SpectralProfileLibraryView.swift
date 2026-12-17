@@ -95,17 +95,17 @@ struct SpectralProfileLibraryView: View {
             }
     }
     private func quality(_ value: String) -> String {
-        switch value {
-        case "measured": t("声明为实测响应", "Declared measured response")
-        case "synthetic": t("模拟响应", "Synthetic response")
-        default: t("近似响应", "Approximate response")
-        }
+        SpectralResponseDescription.quality(value, chinese: chinese)
     }
     private func details(_ s: SpectralProfileLibrary.Selection) -> some View {
         let r = s.inspection, low = r.bands.map { $0.support[0] }.min()!, high = r.bands.map { $0.support[1] }.max()!
         return VStack(alignment: .leading, spacing: 10) {
             Text(r.profile.name).font(.subheadline.bold()).textSelection(.enabled)
             Text(quality(r.profile.quality)).font(.caption).foregroundStyle(r.profile.quality == "measured" ? Color.secondary : PhotonStackTheme.warning)
+            if r.profile.mode == "filtered" {
+                Text(SpectralResponseDescription.filterNotice(chinese: chinese))
+                    .font(.caption).foregroundStyle(PhotonStackTheme.warning)
+            }
             if let model = r.profile.narrowband {
                 Text(model.title(chinese: chinese)).font(.caption.bold())
                 Text(zip(model.centers, model.widths).map { String(format: "%.2f / %.2f nm", $0.0, $0.1) }.joined(separator: " · ")).font(.caption).monospacedDigit()
@@ -120,7 +120,7 @@ struct SpectralProfileLibraryView: View {
                 }
             }.font(.caption).monospacedDigit()
             Divider()
-            Text(t("白参考：", "White reference: ") + r.profile.whiteName).font(.caption.bold())
+            Text(SpectralResponseDescription.white(r.profile.whiteName, chinese: chinese)).font(.caption.bold())
             SpectralResponsePlot(series: [r.whiteSamples], colors: [.primary], low: r.whiteSamples.first![0], high: r.whiteSamples.last![0], minimum: min(0, r.whiteSamples.map { $0[1] }.min()!)).frame(height: 95)
             Text(r.profile.provenance).font(.caption).textSelection(.enabled)
             Text(r.profile.whiteProvenance).font(.caption).textSelection(.enabled)

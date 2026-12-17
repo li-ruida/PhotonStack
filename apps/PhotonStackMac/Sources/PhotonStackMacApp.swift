@@ -23,6 +23,10 @@ struct PhotonStackMacApp: App {
                 .checkPhotonStackUpdatesOnLaunch(updateChecker, chinese: commandState.snapshot.language == .simplifiedChinese)
                 .frame(minWidth: 1120, minHeight: minimumWindowContentHeight)
                 .background(PhotonStackWindowSize(minimumContentHeight: $minimumWindowContentHeight))
+                .onOpenURL { url in
+                    guard url.isFileURL else { return }
+                    appDelegate.importExternalFiles([url])
+                }
                 .onAppear {
                     NSApp.setActivationPolicy(.regular)
                     NSApp.activate(ignoringOtherApps: true)
@@ -110,7 +114,7 @@ final class PhotonStackMacAppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
-    private func importExternalFiles(_ urls: [URL]) {
+    func importExternalFiles(_ urls: [URL]) {
         guard urls.isEmpty == false else {
             photonStackMacLogger.notice("Skipping external import because no URLs were provided")
             return
@@ -119,7 +123,7 @@ final class PhotonStackMacAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         photonStackMacLogger.notice("Queueing \(urls.count, privacy: .public) external import URL(s)")
         PhotonStackApplicationActivity.enqueueExternalFileImports(urls)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        DispatchQueue.main.async {
             photonStackMacLogger.notice("Posting import notification for \(urls.count, privacy: .public) URL(s)")
             NotificationCenter.default.post(name: .photonStackImportAssetURLs, object: urls)
         }

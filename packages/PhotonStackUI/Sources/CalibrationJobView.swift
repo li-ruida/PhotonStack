@@ -11,6 +11,7 @@ struct CalibrationJobView: View {
     @State private var group = 0
     @State private var frame: Int? = 0
     @State private var stacking = false
+    @State private var planning = false
     @State private var batchLaunch: CalibrationBatchLaunch?
     init(library: CalibrationLibrary, launch: CalibrationJobLaunch, chinese: Bool, openProject: @escaping (URL) -> Void) {
         _model = StateObject(wrappedValue: CalibrationJobSession(library: library, launch: launch)); self.chinese = chinese
@@ -65,6 +66,8 @@ struct CalibrationJobView: View {
                 if model.directory == nil {
                     HStack {
                         Spacer()
+                        Button(t("分栈预演…", "Preview stacks…")) { planning = true }
+                            .disabled(model.busy || model.draft == nil).accessibilityIdentifier("calibration.preview-stacks")
                         Button(t("开始校准…", "Start calibration…")) { start() }.toolPrimaryAction()
                             .disabled(!model.canStart).accessibilityIdentifier("calibration.job-start")
                             .help(model.busy ? t("任务进行中", "A task is running") : !model.canStart ? t("请完成全部母片分配并核对参数", "Complete all master assignments and verify settings") : t("开始校准（Return）", "Start calibration (Return)"))
@@ -79,6 +82,9 @@ struct CalibrationJobView: View {
         .interactiveDismissDisabled(model.busy)
         .sheet(item: $batchLaunch) { launch in
             CalibrationBatchView(library: model.library, launch: launch, chinese: chinese, openProject: openProject)
+        }
+        .sheet(isPresented: $planning) {
+            if let draft = model.draft { CalibrationStackPlannerView(library: model.library, zh: chinese, draft: draft) }
         }
         .sheet(isPresented: $stacking) {
             if let directory = model.directory, let report = model.report {

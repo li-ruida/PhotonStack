@@ -1,5 +1,6 @@
 #include "DeepSkyPreflight.hpp"
 #include "photonstack/ImageInspector.hpp"
+#include "photonstack/MonoStack.hpp"
 #include "photonstack/WorkerPool.hpp"
 #include <thread>
 #include "photonstack/CalibrationMetadata.hpp"
@@ -47,6 +48,7 @@ DeepSkyPreflight inspectDeepSkyPlan(const photonstack::DeepSkyRecipe& recipe, co
     result.calibrationCount = o.darks.size() + o.biases.size() + o.flats.size();
     result.destination = fs::absolute(destination).lexically_normal().string();
     result.additionalSensorStorage = o.sensorPattern;
+    result.streaming = o.streamsSelectedFrames();
     auto existing = fs::path(result.destination);
     std::error_code error;
     // Resolve the filesystem without creating a run directory. Existing,
@@ -147,17 +149,17 @@ DeepSkyPreflight inspectDeepSkyPlan(const photonstack::DeepSkyRecipe& recipe, co
         const auto fitsFrame = add(multiply((add(frame, 2879) / 2880), 2880), 5760);
         const auto calibrationGroups = std::uint64_t(!o.darks.empty()) + !o.biases.empty() + !o.flats.empty();
         const auto calibrationFrames = std::max({o.darks.size(), o.biases.size(), o.flats.size()});
-        const bool robust = o.stack.method == StackMethod::Median || o.stack.method == StackMethod::SigmaClip ||
-            o.stack.method == StackMethod::WinsorizedSigmaClip || o.stack.method == StackMethod::PercentileClip;
+        const bool robust = o.usesRegisteredCache();
         const auto calibrationCache = o.masterMethod == MasterFrameMethod::Median ? multiply(calibrationFrames, frame) : 0;
-        // Each consumed aligned FITS is released after caching. At most one
-        // additional decoded frame is on disk during conversion to f32 cache.
-        result.temporaryBytes = o.cfaDrizzle ? 0 : std::max(multiply(add(n, 1), fitsFrame), calibrationCache);
+        // A streaming reducer accumulates one decoded frame at a time.
+        // Its selected-frame pass never writes a sequence of aligned FITS.
+        const auto alignedCache = o.cfaDrizzle || result.streaming ? 0 : multiply(add(n, 1), fitsFrame);
+        result.temporaryBytes = std::max(alignedCache, calibrationCache);
         const bool noise = o.noiseModel == DeepSkyNoiseModel::IndependentLuminance;
         const auto rejectionMaps = o.stack.collectRejectionMaps ? 2ULL : 0ULL;
         std::uint64_t savedStages = 0;
         if (o.saveDenoiseStages) {
-            savedStages = (o.denoiseH != 0) + (o.multiscale.luminance > 0 || o.multiscale.chroma > 0) + (o.backgroundDenoiseStrength > 0);
+            savedStages = (o.denoiseH != 0) + (o.multiscale.luminance > 0 || o.multiscale.chroma > 0) + (o.backgroundDenoiseStrength > 0) + (o.starRestoration > 0);
         }
         // Use uncropped dimensions and uncompressed TIFF storage. Includes
         // calibration masters and explicitly requested diagnostic products.
@@ -168,6 +170,15 @@ DeepSkyPreflight inspectDeepSkyPlan(const photonstack::DeepSkyRecipe& recipe, co
                 std::uint64_t(std::ceil(result.height*o.drizzleScale))),16);
             const auto outputFits=add(multiply(add(outputFrame,2879)/2880,2880),5760);
             result.productBytes=add(multiply(3+savedStages,outputFits),add(outputFrame/2,mib));
+        }
+        if (!o.cfaDrizzle) {
+            const auto mono = calibratedMonoIdentity(recipe.inputs.front());
+            result.monoProducts = mono && std::all_of(recipe.inputs.begin() + 1, recipe.inputs.end(),
+                [&](const auto& path) { return calibratedMonoIdentity(path) == mono; });
+            if (result.monoProducts) {
+                const auto plane = add(multiply(add(frame / 4, 2879) / 2880, 2880), 28800);
+                result.productBytes = add(*result.productBytes, multiply(2, plane));
+            }
         }
         const auto combined = add(*result.temporaryBytes, *result.productBytes);
         result.plannedDiskBytes = add(add(combined, combined / 10), 64 * mib);
@@ -204,6 +215,8 @@ std::string DeepSkyPreflight::json() const {
         << ",\"inspectedCount\":" << inspectedCount << ",\"width\":" << width << ",\"height\":" << height
         << ",\"sourceBytes\":" << sourceBytes << ",\"destination\":" << quoted(destination)
         << ",\"additionalSensorStorage\":" << (additionalSensorStorage ? "true" : "false");
+    out << ",\"streaming\":" << (streaming ? "true" : "false")
+        << ",\"monoProducts\":" << (monoProducts ? "true" : "false");
     for (const auto& [name, value] : std::vector<std::pair<std::string, std::optional<std::uint64_t>>>{
         {"temporaryBytes", temporaryBytes}, {"productBytes", productBytes}, {"plannedDiskBytes", plannedDiskBytes},
         {"stackBufferBytes", stackBufferBytes}, {"assessmentSampleBytes", assessmentSampleBytes}, {"availableBytes", availableBytes}}) {

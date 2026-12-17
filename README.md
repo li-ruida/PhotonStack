@@ -30,6 +30,8 @@ Compare the same patch of sky before and after finishing:
 - Exposes the core processing pipeline through the macOS app and CLI for
   repeatable workflows.
 
+[中文指南 · 检查成片、选择导出版本与恢复项目](docs/workspace-review.zh-CN.md)
+
 ## Workflow examples
 
 | Workflow | Capture | Output |

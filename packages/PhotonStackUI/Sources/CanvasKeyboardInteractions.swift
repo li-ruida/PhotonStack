@@ -12,6 +12,7 @@ struct CanvasCommandActions {
     var zoomOut: () -> Void
     var toggleZoom: () -> Void
     var toggleComparison: () -> Void
+    var moveHistory: ((Bool) -> Bool)? = nil
     var isEnabled: Bool { canPerform() }
 }
 
@@ -205,8 +206,12 @@ final class CanvasKeyboardView: NSView {
             return nil
         }
         guard event.type == .keyDown, event.window === window,
-              let controller, controller.acceptsCommands,
-              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return event }
+              let controller, controller.acceptsCommands else { return event }
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        if (modifiers == [.command] || modifiers == [.command, .shift]),
+           event.charactersIgnoringModifiers?.lowercased() == "z",
+           controller.actions?.moveHistory?(modifiers.contains(.shift)) == true { return nil }
+        guard modifiers.isEmpty else { return event }
         switch event.keyCode {
         case 49: // A focused button owns its Space press/release.
             if window?.firstResponder is NSButton { return event }

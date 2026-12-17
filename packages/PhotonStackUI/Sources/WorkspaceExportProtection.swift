@@ -42,6 +42,10 @@ enum WorkspaceExportProtection {
             let logical = source.standardizedFileURL
             guard visited.insert(logical.path).inserted else { continue }
             let resolved = logical.resolvingSymlinksInPath()
+            if resolved.lastPathComponent == "calibrated.fits",
+               let recipe = SpectralCalibrationDisplayPreview.recipe(for: resolved) {
+                pending += SpectralCalibrationDisplayPreview.dependencies(for: recipe)
+            }
             let identity = needsIdentity ? fileIdentity(resolved) : nil
             for target in targets {
                 if target.resolved == resolved.path || target.logical == logical.path ||

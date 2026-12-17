@@ -1,4 +1,7 @@
 #include "DeepSkyAnalysisCache.hpp"
+#ifdef PHOTONSTACK_CMAKE_BUILD
+#include "photonstack/AnalysisIdentity.hpp"
+#endif
 #include "photonstack/DeepSkyRecipe.hpp"
 #include "photonstack/FileDigest.hpp"
 #include <algorithm>
@@ -121,7 +124,7 @@ void validateFrame(const DeepSkyFrameReport& f, const SequenceFrameSample& s) {
     if (s.ok) check(f.native.ok && r.ok && !r.usedFallback && f.native.width == s.width && f.native.height == s.height);
 }
 } // namespace
-std::string analysisFingerprint(const DeepSkyWorkflowOptions& o, ComputeBackend backend,
+std::string analysisFingerprint(const DeepSkyWorkflowOptions& o, ComputeBackend backend, const RawDecodeOptions& effectiveRaw,
     const std::vector<DeepSkyFrameReport>& lights, const std::vector<DeepSkyFrameReport>& calibration) {
     DeepSkyRecipe recipe; recipe.options = o;
     std::istringstream rows(recipe.serialize());
@@ -134,6 +137,10 @@ std::string analysisFingerprint(const DeepSkyWorkflowOptions& o, ComputeBackend 
             line.starts_with("calibration.") || line.starts_with("selection.sample-side ") ||
             line.starts_with("selection.measure-stars ")) key << line << '\n';
     }
+    // The recipe only carries user controls. Include the decoder settings
+    // resolved for these canonical lights, including the calibration policy.
+    key << "effective-raw " << effectiveRaw.linearOutput << ' ' << effectiveRaw.useGPU << ' '
+        << effectiveRaw.suppressSharpening << '\n';
     const auto& d = o.stack.registration.starDetection;
     key << int(backend) << ' ' << o.gpuAcceleration << ' ' << d.sigmaThreshold << ' ' << d.minPeak << ' ' << d.border << ' '
         << d.maxStars << ' ' << d.robustStatistics << ' ' << d.countAllDetections << ' '

@@ -1,3 +1,4 @@
+#include "TonePreview.hpp"
 #include "photonstack/Stretch.hpp"
 
 #include <algorithm>
@@ -48,74 +49,63 @@ double luminanceAt(const ImageBuffer& image, std::size_t pixel) {
     return image.pixels[offset];
 }
 
-struct WeightedSample {
-    double value = 0.0;
-    double weight = 0.0;
-};
+using WeightedSample = detail::WeightedValue;
 
-double weightedMedian(std::vector<WeightedSample>& values) {
-    if (values.empty()) {
-        return 0.0;
+// Split by rank so the independently sorted ranges concatenate in order.
+// Partition boundaries depend only on sample count, not on the worker budget.
+void sortCoveredSamples(std::vector<WeightedSample>& samples) {
+    const auto less = [](const auto& a, const auto& b) { return a.value < b.value; };
+    const auto count = samples.size();
+    std::size_t parts = 1;
+    while (parts < 32 && count / parts >= 524288) {
+        detail::parallelRanges(parts, 1, [&](std::size_t first, std::size_t last) {
+            for (auto i = first; i < last; ++i) {
+                auto begin = samples.begin() + count * i / parts;
+                auto middle = samples.begin() + count * (2 * i + 1) / (2 * parts);
+                auto end = samples.begin() + count * (i + 1) / parts;
+                std::nth_element(begin, middle, end, less);
+            }
+        });
+        parts *= 2;
     }
-    // O(n) exact order statistics for fully covered images. Fractional alpha
-    // still uses weighted statistics; no sampling or loss of faint pixels.
-    if (std::all_of(values.begin(), values.end(), [](const auto& sample) { return sample.weight == 1.0; })) {
-        const auto middle = values.begin() + values.size() / 2;
-        const auto less = [](const auto& left, const auto& right) { return left.value < right.value; };
-        std::nth_element(values.begin(), middle, values.end(), less);
-        if (values.size() % 2 != 0) return middle->value;
-        return (std::max_element(values.begin(), middle, less)->value + middle->value) * 0.5;
-    }
-    std::sort(values.begin(), values.end(), [](const WeightedSample& left, const WeightedSample& right) {
-        return left.value < right.value;
+    detail::parallelRanges(parts, 1, [&](std::size_t first, std::size_t last) {
+        for (auto i = first; i < last; ++i) {
+            std::sort(samples.begin() + count * i / parts, samples.begin() + count * (i + 1) / parts, less);
+        }
     });
-    double totalWeight = 0.0;
-    for (const auto& sample : values) {
-        totalWeight += sample.weight;
-    }
-    const double midpoint = totalWeight * 0.5;
-    double cumulative = 0.0;
-    for (std::size_t index = 0; index < values.size(); ++index) {
-        cumulative += values[index].weight;
-        if (cumulative < midpoint) {
-            continue;
-        }
-        const double tolerance = std::max(1.0, totalWeight) * 1.0e-12;
-        if (std::fabs(cumulative - midpoint) <= tolerance && index + 1 < values.size()) {
-            return (values[index].value + values[index + 1].value) * 0.5;
-        }
-        return values[index].value;
-    }
-    return values.back().value;
 }
 
-double weightedPercentile(std::vector<WeightedSample> values, double position) {
-    if (values.empty()) {
-        return 0.0;
-    }
-    if (std::all_of(values.begin(), values.end(), [](const auto& sample) { return sample.weight == 1.0; })) {
-        const auto rank = static_cast<std::size_t>(std::clamp(position, 0.0, 1.0) * (values.size() - 1));
-        const auto selected = values.begin() + rank;
-        std::nth_element(values.begin(), selected, values.end(),
-            [](const auto& left, const auto& right) { return left.value < right.value; });
-        return selected->value;
-    }
-    std::sort(values.begin(), values.end(), [](const WeightedSample& left, const WeightedSample& right) {
-        return left.value < right.value;
-    });
-    double totalWeight = 0.0;
-    for (const auto& sample : values) {
-        totalWeight += sample.weight;
-    }
-    const double rank = std::clamp(position, 0.0, 1.0) * std::max(0.0, totalWeight - 1.0);
-    double cumulative = 0.0;
-    for (const auto& sample : values) {
+// Both consumers supply a nonempty stream ordered by value. Preserve the
+// adjacent-sample average when cumulative coverage hits the midpoint.
+template<class Next>
+double orderedMedian(std::size_t count, double total, Next next) {
+    double cumulative = 0;
+    const double half = total * 0.5;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto sample = next();
         cumulative += sample.weight;
-        if (cumulative > rank) {
-            return sample.value;
+        if (i + 1 == count) return sample.value;
+        if (cumulative < half) continue;
+        if (cumulative - half <= std::max(1.0, total) * 1.0e-12) {
+            return (sample.value + next().value) * 0.5;
         }
+        return sample.value;
     }
-    return values.back().value;
+    return 0;
+}
+
+double weightedDeviation(const std::vector<WeightedSample>& samples, double center, double total) {
+    // Distance from the median increases in both directions. Merge those
+    // two sorted runs lazily, without copying or sorting a second image.
+    auto right = std::lower_bound(samples.begin(), samples.end(), center,
+        [](const auto& sample, double value) { return sample.value < value; });
+    auto left = right;
+    return orderedMedian(samples.size(), total, [&] {
+        const bool takeLeft = right == samples.end() ||
+            (left != samples.begin() && center - (left - 1)->value <= right->value - center);
+        const auto& sample = takeLeft ? *--left : *right++;
+        return WeightedSample{std::fabs(sample.value - center), sample.weight};
+    });
 }
 
 std::vector<WeightedSample> validLuminanceSamples(const ImageBuffer& image) {
@@ -142,14 +132,11 @@ std::vector<WeightedSample> validLuminanceSamples(const ImageBuffer& image) {
     return values;
 }
 
-struct AutoStatistics {
-    double background = 0, mad = 0, minimum = 0, maximum = 0, white = 0;
-    bool valid = false;
-};
+using detail::AutoStatistics;
 
 AutoStatistics autoStatistics(const ImageBuffer& image, float clip, bool coveredColorsValidated) {
-    // Binary masks have unit weight on every retained pixel. Avoid two
-    // full WeightedSample buffers for the common masked-border case.
+    // Binary masks have unit weight on every retained pixel. Avoid a full
+    // WeightedSample buffer for the common masked-border case.
     bool opaque = true, fractional = false;
     if (image.channels == 4) {
         for (std::size_t p = 0; p < image.pixelCount(); ++p) {
@@ -190,15 +177,21 @@ AutoStatistics autoStatistics(const ImageBuffer& image, float clip, bool covered
     }
     auto luminance = validLuminanceSamples(image);
     if (luminance.empty()) return {};
-    auto medianSamples = luminance;
+    sortCoveredSamples(luminance);
+    double total = 0;
+    for (const auto& sample : luminance) total += sample.weight;
     AutoStatistics result;
-    result.background = weightedMedian(medianSamples);
-    for (auto& sample : luminance) sample.value = std::fabs(sample.value - result.background);
-    result.mad = weightedMedian(luminance) * 1.4826;
-    const auto [low, high] = std::minmax_element(medianSamples.begin(), medianSamples.end(),
-        [](const auto& a, const auto& b) { return a.value < b.value; });
-    result.minimum = low->value; result.maximum = high->value;
-    result.white = weightedPercentile(std::move(medianSamples), clip);
+    result.minimum = luminance.front().value;
+    result.maximum = luminance.back().value;
+    auto current = luminance.begin();
+    result.background = orderedMedian(luminance.size(), total, [&] { return *current++; });
+    result.mad = weightedDeviation(luminance, result.background, total) * 1.4826;
+    const double rank = static_cast<double>(clip) * std::max(0.0, total - 1.0);
+    double cumulative = 0;
+    for (const auto& sample : luminance) {
+        cumulative += sample.weight;
+        if (cumulative > rank) { result.white = sample.value; break; }
+    }
     result.valid = true;
     return result;
 }
@@ -296,6 +289,14 @@ StretchResult stretchValidatedImage(ImageBuffer image, const StretchOptions& opt
 }
 
 } // namespace
+
+detail::AutoStatistics detail::previewStatistics(const ImageBuffer& image) {
+    return autoStatistics(image, AutoStretchOptions{}.highlightClip, false);
+}
+
+StretchOptions detail::previewStretch(const AutoStatistics& stats, float target) {
+    return autoParameters(stats, AutoStretchOptions{.targetBackground = target});
+}
 
 StretchResult Stretch::apply(const ImageBuffer& image, const StretchOptions& options) const {
     if (image.empty() || image.channels == 0 || image.pixels.size() != image.sampleCount()) {

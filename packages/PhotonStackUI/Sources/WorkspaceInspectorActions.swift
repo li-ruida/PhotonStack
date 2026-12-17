@@ -38,8 +38,11 @@ private struct InspectorFinishingActions: View {
         curves.frame != nil && curves.frame?.input == model.currentInputURL
     }
     private var canApply: Bool {
-        canModify && !model.editGraphNeedsReplay && model.canProcessCurrentInput && pendingPhoto &&
-            model.currentInputURL.map(PhotoAdjustments.supports) == true
+        model.canApplyPendingAdjustment
+    }
+    private var applyTitle: String {
+        guard let tool = model.pendingTool, tool != .photo else { return chinese ? "应用调整" : "Apply edits" }
+        return (chinese ? "应用" : "Apply ") + tool.name(chinese: chinese)
     }
     private var contextIdentity: String {
         model.project.id.uuidString + ":" + (model.selectedAssetID?.uuidString ?? "none") + ":" + (model.currentInputURL?.path ?? "none")
@@ -63,11 +66,16 @@ private struct InspectorFinishingActions: View {
                 .disabled(true)
             #endif
 
-            Button(chinese ? "应用调整" : "Apply edits") {
+            Button {
                 releaseComparison()
-                guard canApply, let input = model.currentInputURL else { return }
-                model.startPhotoAdjustment(draft.settings, input: input)
+                model.applyPendingAdjustment()
+            } label: {
+                ViewThatFits(in: .horizontal) {
+                    Text(applyTitle).fixedSize()
+                    Text(chinese ? "应用" : "Apply").fixedSize()
+                }
             }
+            .accessibilityLabel(applyTitle)
             .disabled(!canApply)
             .help(applyHelp)
             .accessibilityIdentifier("finish.apply")
@@ -76,17 +84,31 @@ private struct InspectorFinishingActions: View {
 
             Button {
                 releaseComparison()
-                model.stepBackPreview()
+                model.changeWorkspaceHistory(redo: false)
             } label: {
                 Image(systemName: "arrow.uturn.backward")
                     .frame(minWidth: 22, minHeight: 22)
             }
-            .disabled(!canModify || !model.canStepBack)
+            .disabled(!model.canUndoWorkspaceChange)
             .accessibilityLabel(chinese ? "撤销上次调整" : "Undo last adjustment")
             .accessibilityIdentifier("workspace.undo")
-            .help(!canModify ? busyHelp : !model.canStepBack
+            .help(!canModify ? busyHelp : model.pendingTool != nil ? model.pendingAdjustmentMessage : !model.canUndoWorkspaceChange
                   ? (chinese ? "没有可撤销的调整" : "No adjustment to undo")
-                  : (chinese ? "返回上一次预览" : "Restore the previous preview"))
+                  : (chinese ? "撤销上次调整（⌘Z）" : "Undo last edit (⌘Z)"))
+
+            Button {
+                releaseComparison()
+                model.changeWorkspaceHistory(redo: true)
+            } label: {
+                Image(systemName: "arrow.uturn.forward")
+                    .frame(minWidth: 22, minHeight: 22)
+            }
+            .disabled(!model.canRedoWorkspaceChange)
+            .accessibilityLabel(chinese ? "重做调整" : "Redo edit")
+            .accessibilityIdentifier("workspace.redo")
+            .help(!canModify ? busyHelp : model.pendingTool != nil ? model.pendingAdjustmentMessage : !model.canRedoWorkspaceChange
+                  ? (chinese ? "没有可重做的调整" : "No edit to redo")
+                  : (chinese ? "重做调整（⇧⌘Z）" : "Redo edit (⇧⌘Z)"))
 
             Button(action: reset) {
                 Image(systemName: "arrow.counterclockwise")
@@ -96,7 +118,9 @@ private struct InspectorFinishingActions: View {
             // Keep Reset available for a readable generated/layer input too,
             // even when no selected original can be restored.
             .disabled(!canModify || (!pendingPhoto && !pendingCurve && !model.canResetPreviewToOriginal && !model.canProcessCurrentInput))
-            .accessibilityLabel(chinese ? "重置" : "Reset")
+            .accessibilityLabel(model.pendingTool == nil ?
+                (chinese ? "隐藏调整图层并返回原片" : "Hide adjusted layers and return to the original") :
+                (chinese ? "放弃当前试调" : "Discard current draft"))
             .accessibilityIdentifier("workspace.reset")
             .help(resetHelp)
         }
@@ -117,23 +141,28 @@ private struct InspectorFinishingActions: View {
     private var comparisonHelp: String {
         if !canModify { return busyHelp }
         if !comparisonAvailable { return chinese ? "没有可对比的调整前图像" : "No before image is available" }
+        if !pendingPhoto, !pendingCurve, model.fitsReviewSource != nil {
+            let name = model.fitsReviewMode(for: model.fitsReviewSource).comparison.title(chinese: chinese)
+            return chinese ? "按住查看「\(name)」，松开恢复。导出沿用「来源」中的设置。"
+                : "Hold for \(name), release to restore. Export keeps the setting in Source."
+        }
         return chinese ? "按住鼠标或空格查看调整前，松开恢复。辅助功能操作可切换对比。"
             : "Hold the mouse or Space to view before; release to restore. Accessibility press toggles comparison."
     }
     private var applyHelp: String {
         if !canModify { return busyHelp }
         if model.editGraphNeedsReplay { return chinese ? "请先重新计算编辑步骤" : "Replay the editing steps first" }
-        if !pendingPhoto { return chinese ? "没有待应用的明暗、色彩或裁切调整" : "No pending light, color or crop edits" }
+        guard model.pendingTool != nil else { return chinese ? "没有待应用的调整" : "No pending edits" }
         if !model.canProcessCurrentInput { return chinese ? "请选择可读取的图像" : "Select an available image" }
-        return chinese ? "应用当前明暗、色彩和裁切调整" : "Apply pending light, color and crop edits"
+        return applyTitle
     }
     private var resetHelp: String {
         if !canModify { return busyHelp }
-        if pendingPhoto || pendingCurve {
-            return chinese ? "清除未应用的调整和曲线预览，保留已应用结果" : "Clear unapplied edits and curve preview; keep applied results"
+        if model.pendingTool != nil {
+            return chinese ? "放弃当前试调，保留已应用结果" : "Discard the current draft and keep applied edits"
         }
         if model.canResetPreviewToOriginal {
-            return chinese ? "恢复所选素材的原始预览" : "Restore the selected source's original preview"
+            return chinese ? "隐藏调整图层并恢复所选原片" : "Hide adjustment layers and restore the original"
         }
         return model.canProcessCurrentInput
             ? (chinese ? "清除未应用的调整或曲线预览" : "Clear unapplied edits or a pending curve preview")
@@ -149,13 +178,15 @@ private struct InspectorFinishingActions: View {
         guard canModify else { return }
         releaseComparison()
         draft.cancelPicker()
+        if model.pendingTool != nil { model.discardPendingAdjustment(); return }
         let hadPhoto = pendingPhoto
         // This also cancels a curve render before its first frame arrives.
         // resetCurveEditor may unwind applied curves, so do not call it when
         // the intent is only to discard an uncommitted preview.
+        let hadTone = model.liveTone.active
         let hadCurve = model.cancelCurvePreview(restoreBasePreview: true)
         if hadPhoto { model.resetPhotoDraft() }
-        if hadCurve {
+        if hadCurve && !hadTone {
             var parameters = model.parameters
             parameters.resetCurve()
             model.setProcessingParameters(parameters)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +29,10 @@ enum class Stage : unsigned {
     Develop,
     Write,
     Calibration,
+    InputHash,
+    CachePack,
+    CacheWait,
+    CacheWrite,
     Count
 };
 constexpr std::array<const char*, unsigned(Stage::Count)> stageNames{"workflow",
@@ -45,7 +50,9 @@ constexpr std::array<const char*, unsigned(Stage::Count)> stageNames{"workflow",
                                                                      "background-model",
                                                                      "channel-alignment",
                                                                      "stretch-and-finish",
-                                                                     "file-write", "calibration"};
+                                                                     "file-write", "calibration",
+                                                                     "input-hash", "cache-pack", "cache-write-wait",
+                                                                     "cache-write"};
 
 struct StageMetrics {
     unsigned active = 0, peakWorkers = 0;
@@ -58,7 +65,16 @@ struct StageMetrics {
     const char* fallback = "";
 };
 
+// Logical traffic at the application boundary, not physical SSD writes.
+// Cumulative read durations are per-worker and may overlap.
+struct WorkflowIO {
+    std::atomic<std::uint64_t> lightReads{}, repeatReads{}, decodedHits{}, guardHits{}, hashedBytes{},
+        residentFrames{}, spillFrames{}, spillSourceBytes{}, spillBytes{}, readCalls{}, readBytes{},
+        readNanos{}, unpackNanos{}, peakRetainedBytes{}, unselectedSpillBytes{}, windowHits{}, reopenedFiles{};
+};
+
 struct StageProfile {
+    WorkflowIO io;
     void sampleResidentMemory();
     std::mutex mutex;
     std::array<StageMetrics, unsigned(Stage::Count)> stages{};

@@ -44,6 +44,11 @@ final class QAAutomation {
             }
             switch scene {
             case "welcome", "imported", "sidebar-selection": break
+            case "master":
+                guard let input = configuration.master, model.selectedAsset?.originalURL == input else {
+                    throw failure("Pass a readable FITS or TIFF file with --qa-master")
+                }
+                NotificationCenter.default.post(name: .photonStackOpenFinishing, object: nil)
             case "review":
                 await model.runDeepSkyWorkflow(analyzeOnly: true)
                 guard model.deepSkySettings.lastReport?.success == true else { throw failure(model.errorMessage ?? "No frame analysis") }
@@ -61,12 +66,12 @@ final class QAAutomation {
             case "error": await model.inspectSelectedAsset()
             default: throw failure("Unknown QA scene: \(scene)")
             }
-            try await waitForDriver(output.appendingPathComponent(name + ".ready"))
+            if scene != "master" { try await waitForDriver(output.appendingPathComponent(name + ".ready")) }
             // Allow native image decoders, sheet presentation and SwiftUI layout
             // to settle. Image readiness is checked before the final render.
             let active = window.attachedSheet ?? window
             try await activateForCapture(active)
-            try await settle(window: active, needsImage: ["imported", "review", "basic", "advanced", "curves", "sidebar-selection"].contains(scene))
+            try await settle(window: active, needsImage: ["master", "imported", "review", "basic", "advanced", "curves", "sidebar-selection"].contains(scene))
             if scene == "sidebar-selection", model.selectedAsset?.displayName.hasSuffix("0003.png") != true {
                 throw failure("Sidebar AX selection followed by Arrow Down did not select the third asset")
             }
@@ -88,6 +93,27 @@ final class QAAutomation {
                 exit(0)
             }
             var report = geometry(window: window, active: active, name: name)
+            if scene == "master", let input = configuration.master {
+                let destination = output.appendingPathComponent("display.tiff")
+                let sidecar = destination.appendingPathExtension("photonstack.json")
+                let files = [destination, sidecar]
+                guard files.allSatisfy({ !FileManager.default.fileExists(atPath: $0.path) }) else {
+                    throw failure("Use a fresh output directory for master export")
+                }
+                // cacheDisplay cannot capture the drawable of a CAMetalLayer.
+                // Allow a window driver to inspect the composited canvas first.
+                if ProcessInfo.processInfo.arguments.contains("--qa-window-capture") {
+                    try writeJSON(["pid": ProcessInfo.processInfo.processIdentifier, "window": active.windowNumber],
+                                  to: output.appendingPathComponent(name + ".window.json"))
+                    try await waitForDriver(output.appendingPathComponent(name + ".ready"))
+                }
+                await model.exportCurrentImage(to: destination)
+                guard model.errorMessage == nil, files.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
+                    throw failure(model.errorMessage ?? "Missing image or sidecar")
+                }
+                report["fixture"] = input.path
+                report["export"] = destination.path
+            }
             if configuration.verifyFITSCurve {
                 report["fitsCurveVerification"] = try await verifyFITSCurve(window: window, output: output, name: name)
             }

@@ -5,70 +5,172 @@ import SwiftUI
 @MainActor
 final class DeepSkyReviewPreviewStore: ObservableObject {
     private let directory = FileManager.default.temporaryDirectory.appendingPathComponent("PhotonStackFrameReview-\(UUID().uuidString)")
-    private struct Key: Hashable {
+    struct Key: Hashable {
         let input: String
         let version: PreviewFileVersion?
         let decode: String
+        let mode: FITSPreviewMode
+
+        func sameSource(as other: Key) -> Bool {
+            input == other.input && version == other.version && decode == other.decode
+        }
     }
-    private var cache: [Key: URL] = [:]
+    struct Preview {
+        let url: URL
+        let appearance: FITSReviewAppearance
+        let hasIncompleteCoverage: Bool
+        let calibration: SpectralDisplayEvidence?
+        let bytes: Int64
+    }
+    // Views of the same input share a render, including a simultaneous
+    // reference view. Each observer can cancel independently.
+    private struct Render {
+        let task: Task<Preview, Error>
+        var observers: Set<UUID>
+    }
+    private var rendering: [Key: Render] = [:]
+    private var cache: [Key: Preview] = [:]
     private var order: [Key] = []
     private var lastNavigation: ContinuousClock.Instant?
+    private let byteLimit: Int64
 
-    private func key(_ input: String, model: PhotonStackWorkspaceModel) -> Key {
+    init(byteLimit: Int64 = 384 << 20) { self.byteLimit = max(byteLimit, 0) }
+
+    // The receipt and solved master can live on an external disk. Take
+    // filesystem snapshots off the main actor, before and after rendering.
+    private func snapshot(_ input: String, model: PhotonStackWorkspaceModel, mode: FITSPreviewMode) async throws -> Key {
+        let url = URL(fileURLWithPath: input)
+        let settings = model.deepSkyReviewDecodeArguments(for: url).joined(separator: "|")
+        let result = await Task.detached(priority: Task.currentPriority) {
+            Key(input: input, version: PreviewFileVersion(input),
+                decode: settings + SpectralCalibrationDisplayPreview.cacheKey(for: url), mode: mode)
+        }.value
+        try Task.checkCancellation()
+        guard settings == model.deepSkyReviewDecodeArguments(for: url).joined(separator: "|")
+        else { throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: input]) }
+        return result
+    }
+
+    func key(_ input: String, model: PhotonStackWorkspaceModel, mode: FITSPreviewMode = .neutral) -> Key {
         Key(input: input, version: PreviewFileVersion(input),
-            decode: model.deepSkyReviewDecodeKey(for: URL(fileURLWithPath: input)))
+            decode: model.deepSkyReviewDecodeKey(for: URL(fileURLWithPath: input)), mode: mode)
     }
 
     func invalidate(_ input: String, model: PhotonStackWorkspaceModel) {
-        let request = key(input, model: model)
-        order.removeAll { $0 == request }
-        if let url = cache.removeValue(forKey: request) { try? FileManager.default.removeItem(at: url) }
+        // Retry must invalidate the selected transfer as well as stale
+        // versions of the same source, including after a file replacement.
+        for request in rendering.keys.filter({ $0.input == input }) {
+            rendering.removeValue(forKey: request)?.task.cancel()
+        }
+        for request in order.filter({ $0.input == input }) {
+            if let url = cache.removeValue(forKey: request)?.url { try? FileManager.default.removeItem(at: url) }
+        }
+        order.removeAll { $0.input == input }
     }
 
     func cachedURL(_ input: String, model: PhotonStackWorkspaceModel) -> URL? {
-        cachedURL(for: key(input, model: model))
+        cachedPreview(for: key(input, model: model))?.url
     }
 
-    private func cachedURL(for key: Key) -> URL? {
-        guard key.version != nil, let url = cache[key], FileManager.default.fileExists(atPath: url.path) else { return nil }
+    /// A presentation lookup must not extend an entry’s lifetime.
+    func cachedAppearance(_ input: URL, model: PhotonStackWorkspaceModel, mode: FITSPreviewMode) -> FITSReviewAppearance? {
+        let request = key(input.path, model: model, mode: mode)
+        guard request.version != nil else { return nil }
+        return cache[request]?.appearance
+    }
+
+    func hasIncompleteCoverage(_ key: Key) -> Bool {
+        cache[key]?.hasIncompleteCoverage == true
+    }
+
+    func calibration(for key: Key) -> SpectralDisplayEvidence? { cache[key]?.calibration }
+
+    private func cachedPreview(for key: Key) -> Preview? {
+        guard key.version != nil, let preview = cache[key], FileManager.default.fileExists(atPath: preview.url.path) else { return nil }
         order.removeAll { $0 == key }
         order.append(key)
-        return url
+        return preview
     }
 
-    func load(_ input: String, model: PhotonStackWorkspaceModel, browsing: Bool = false) async throws -> URL {
+    func load(_ input: String, model: PhotonStackWorkspaceModel, browsing: Bool = false, mode: FITSPreviewMode = .neutral) async throws -> URL {
+        try await loadPreview(input, model: model, browsing: browsing, mode: mode).url
+    }
+
+    func loadPreview(_ input: String, model: PhotonStackWorkspaceModel, browsing: Bool = false,
+                     mode: FITSPreviewMode) async throws -> Preview {
         try Task.checkCancellation()
         let now = ContinuousClock.now
         let rapidNavigation = browsing && lastNavigation.map { now - $0 < .milliseconds(150) } == true
         if browsing { lastNavigation = now }
-        var request = key(input, model: model)
-        if let url = cachedURL(for: request) { return url }
+        var request = try await snapshot(input, model: model, mode: mode)
+        if let hit = cachedPreview(for: request) { return hit }
         // SwiftUI cancels the old selection's task while the arrow key repeats.
         // A single click or a cached frame can be shown immediately.
         if rapidNavigation {
             try await Task.sleep(for: .milliseconds(100))
-            request = key(input, model: model)
-            if let url = cachedURL(for: request) { return url }
+            request = try await snapshot(input, model: model, mode: mode)
+            if let hit = cachedPreview(for: request) { return hit }
         }
+        // Let the decoder supply its specific missing/unreadable-file error.
+        // A source without an identity must not share a render or publish it.
+        if request.version == nil { return try await render(request, model: model) }
+        let current = request
+        let observer = UUID()
+        let task: Task<Preview, Error>
+        if let shared = rendering[current]?.task {
+            task = shared
+            rendering[current]?.observers.insert(observer)
+        } else {
+            task = Task { @MainActor in
+                try Task.checkCancellation()
+                return try await self.render(current, model: model)
+            }
+            rendering[current] = Render(task: task, observers: [observer])
+        }
+        defer { unsubscribe(observer, from: current) }
+        return try await withTaskCancellationHandler {
+            let result = try await task.value
+            try Task.checkCancellation()
+            return result
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.unsubscribe(observer, from: current) }
+        }
+    }
+
+    private func unsubscribe(_ observer: UUID, from key: Key) {
+        guard rendering[key]?.observers.remove(observer) != nil,
+              rendering[key]?.observers.isEmpty == true else { return }
+        rendering.removeValue(forKey: key)?.task.cancel()
+    }
+
+    private func render(_ request: Key, model: PhotonStackWorkspaceModel) async throws -> Preview {
+        let (input, mode) = (request.input, request.mode)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let output = directory.appendingPathComponent(UUID().uuidString + ".tiff")
         do {
-            try await model.makeDeepSkyReviewPreview(input: URL(fileURLWithPath: input), output: output)
+            let result = try await model.makeDeepSkyReviewPreview(input: URL(fileURLWithPath: input), output: output, mode: mode)
             try Task.checkCancellation()
-            guard request == key(input, model: model) else {
+            guard request.version != nil, try await snapshot(input, model: model, mode: mode) == request else {
                 throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: input])
             }
-            if let existing = cachedURL(for: request) {
+            if let existing = cachedPreview(for: request) {
                 try? FileManager.default.removeItem(at: output)
                 return existing
             }
-            cache[request] = output
+            let report = try? JSONSerialization.jsonObject(with: Data(result.standardOutput.utf8)) as? [String: Any]
+            let calibration = mode.requiresSpectralRecipe ? try SpectralDisplayEvidence.read(report ?? [:], mode: mode) : nil
+            let preview = Preview(url: output, appearance: FITSReviewAppearance(report: report ?? [:], requested: mode),
+                                  hasIncompleteCoverage: report?["hasIncompleteCoverage"] as? Bool == true,
+                                  calibration: calibration, bytes: FileVersionStamp(output.path)?.size ?? Int64.max / 8)
+            cache[request] = preview
             order.removeAll { $0 == request }
             order.append(request)
-            while order.count > 4 {
-                if let expired = cache.removeValue(forKey: order.removeFirst()) { try? FileManager.default.removeItem(at: expired) }
+            // Keep the currently displayed file even when it alone exceeds
+            // the budget. Older entries compete on bytes as well as count.
+            while order.count > 1 && (order.count > 4 || cache.values.reduce(Int64(0), { $0 + $1.bytes }) > byteLimit) {
+                if let expired = cache.removeValue(forKey: order.removeFirst())?.url { try? FileManager.default.removeItem(at: expired) }
             }
-            return output
+            return preview
         } catch {
             try? FileManager.default.removeItem(at: output)
             throw error
@@ -82,8 +184,8 @@ struct DeepSkyFramePreview: View {
     let frame: DeepSkyReport.Frame
     let reference: DeepSkyReport.Frame?
     @StateObject private var previews = DeepSkyReviewPreviewStore()
-    @State private var currentURL: URL?
-    @State private var referenceURL: URL?
+    @State private var current: DeepSkyReviewPreviewStore.Preview?
+    @State private var referencePreview: DeepSkyReviewPreviewStore.Preview?
     @State private var showingReference = false
     @State private var loading = false
     @State private var referenceLoading = false
@@ -94,18 +196,20 @@ struct DeepSkyFramePreview: View {
     @State private var releaseGeneration = 0
     @State private var retry = 0
     private var chinese: Bool { model.language == .simplifiedChinese }
-    private var canCompare: Bool { referenceURL != nil && !frame.reference && !loading && failure == nil }
-    private var displayedURL: URL? { showingReference && canCompare ? referenceURL : currentURL }
+    private var canCompare: Bool { referencePreview != nil && !frame.reference && !loading && failure == nil }
+    private var displayed: DeepSkyReviewPreviewStore.Preview? {
+        showingReference && canCompare ? referencePreview : current
+    }
     private var requestKey: [String] {
         [frame.input, reference?.input].compactMap { $0 }.flatMap {
-            [$0, model.deepSkyReviewDecodeKey(for: URL(fileURLWithPath: $0))]
+            [$0, model.fitsMode.rawValue, model.deepSkyReviewDecodeKey(for: URL(fileURLWithPath: $0))]
         }
     }
 
     var body: some View {
         ZStack {
             Color.clear.photonStackCanvas()
-            if let url = displayedURL {
+            if let url = displayed?.url {
                 NativeImagePreview(url: url, magnification: $magnification, fitToWindow: $fit)
                     // Never label the previous exposure as the newly selected one.
                     .opacity(loading || failure != nil ? 0 : 1)
@@ -137,20 +241,20 @@ struct DeepSkyFramePreview: View {
         .accessibilityIdentifier("review.preview")
         .task(id: requestKey + [String(retry)]) {
             releaseGeneration += 1
-            referenceURL = nil; showingReference = false; failure = nil; loading = true
+            referencePreview = nil; showingReference = false; failure = nil; loading = true
             referenceFailure = nil; referenceLoading = false
             do {
-                let current = try await previews.load(frame.input, model: model, browsing: true)
+                let preview = try await previews.loadPreview(frame.input, model: model, browsing: true, mode: model.fitsMode)
                 try Task.checkCancellation()
-                currentURL = current; loading = false
+                current = preview; loading = false
                 if let reference, reference.input != frame.input {
                     // A failed reference remains a partial failure; the current
                     // frame stays visible and usable at its existing zoom.
                     referenceLoading = true
                     do {
-                        let other = try await previews.load(reference.input, model: model)
+                        let other = try await previews.loadPreview(reference.input, model: model, mode: model.fitsMode)
                         try Task.checkCancellation()
-                        referenceURL = other
+                        referencePreview = other
                         referenceLoading = false
                     } catch is CancellationError { throw CancellationError() }
                     catch {
@@ -165,6 +269,12 @@ struct DeepSkyFramePreview: View {
         .onDisappear { showingReference = false }
     }
 
+    private var appearanceLabel: String {
+        let status = chinese ? "未配准" : "Unregistered"
+        guard !loading, failure == nil, let displayed else { return status }
+        return displayed.appearance.title(chinese: chinese) + " · " + status
+    }
+
     private var information: some View {
         HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
@@ -173,12 +283,12 @@ struct DeepSkyFramePreview: View {
                       : (chinese ? "原片 #\(frame.index + 1)" : "Original #\(frame.index + 1)"),
                       systemImage: showingReference && canCompare ? "star" : "photo")
                     .font(.caption.weight(.medium)).monospacedDigit()
-                Text(chinese ? "拉伸预览 · 未配准" : "Stretched · Unregistered")
+                Text(appearanceLabel)
                     .font(.caption2).foregroundStyle(PhotonStackTheme.textSecondary)
             }
             .padding(8).photonStackHUDSurface()
-            .help(chinese ? "单张拉伸预览 · 未配准 · 不改原片；用于检查星形与轨迹，不直接比较亮度。"
-                  : "Stretched original, unregistered. Inspect star shape and trails; brightness is not directly comparable. The original is unchanged.")
+            .help(chinese ? "单张预览保留原片。请检查星形与轨迹，未配准的预览不宜直接比较亮度。"
+                  : "Inspect star shape and trails on unregistered previews. Brightness is not directly comparable. The original is unchanged.")
             Spacer(minLength: 0)
             if loading || referenceLoading {
                 HStack(spacing: 4) {
@@ -229,7 +339,7 @@ struct DeepSkyFramePreview: View {
         if reference == nil { return chinese ? "报告没有参考帧" : "The report has no reference frame" }
         if referenceLoading { return chinese ? "正在读取参考帧" : "The reference frame is loading" }
         if let referenceFailure { return (chinese ? "参考帧无法读取：" : "Reference preview unavailable: ") + referenceFailure }
-        if referenceURL == nil { return chinese ? "参考帧预览尚不可用" : "The reference preview is not available yet" }
+        if referencePreview == nil { return chinese ? "参考帧预览尚不可用" : "The reference preview is not available yet" }
         return chinese ? "按住鼠标或聚焦后按住空格查看参考帧，松开恢复；辅助功能操作可切换。保持缩放，预览未配准，亮度不可直接比较。"
             : "Hold the mouse or focused Space to view the reference; release to restore. Accessibility press toggles. Zoom is retained; previews are unregistered and brightness is not directly comparable."
     }

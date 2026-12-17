@@ -6,12 +6,28 @@ import CoreImage
 import ImageIO
 import SwiftUI
 
+// A single save panel owns this decision. Never persist clipping consent
+// in project preferences, or reuse it after changing the source or encoding.
+struct FITSExportChoice {
+    let source: URL
+    let format: WorkspaceExportFormat
+    let options: ExportOptions
+    let copyOriginal: Bool
+    let approvedSHA: String?
+
+    func matches(_ plan: WorkspaceFITSExport?, output: URL, requested: ExportOptions) -> Bool {
+        guard let plan, plan.source == source, !plan.mode.requiresSpectralRecipe,
+              requested == options, AssetKind.detect(from: output) == AssetKind.detect(
+                from: URL(fileURLWithPath: "export." + format.filenameExtension)) else { return false }
+        return copyOriginal ? format == .fits && approvedSHA == nil : format != .fits && !plan.isMaster && plan.transfer == .scientific
+    }
+}
+
 extension PhotonStackWorkspaceModel {
     public func exportCurrentImage(to output: URL) async {
-        guard !hasPendingPhotoEdit else {
-            errorMessage = language == .simplifiedChinese ? "请先应用或重置当前调整。" : "Apply or reset the pending edits before exporting."
-            return
-        }
+        let choice = pendingFITSExportChoice
+        pendingFITSExportChoice = nil
+        guard validateExportVersion() else { return }
         guard editGraphNeedsReplay == false else {
             errorMessage = localized(.editGraphNeedsReplay)
             return
@@ -20,7 +36,7 @@ extension PhotonStackWorkspaceModel {
             errorMessage = localized(.editGraphAmbiguousProvenance)
             return
         }
-        if let missingAsset = exportBlockingMissingAsset {
+        if let missingAsset = verifiedExportBlockingAsset {
             errorMessage = "\(localized(.missingAssetExportError)): \(missingAsset.displayName)"
             return
         }
@@ -34,7 +50,33 @@ extension PhotonStackWorkspaceModel {
         }
 
         let taskRequestedExportOptions = exportOptions
-        let taskExportOptions = Self.effectiveExportOptions(taskRequestedExportOptions, for: output)
+        let plan = fitsExportPlan(outputIsFITS: AssetKind.detect(from: output) == .fits)
+        if let choice, !choice.matches(plan, output: output, requested: taskRequestedExportOptions) {
+            errorMessage = language == .simplifiedChinese
+                ? "来源、导出格式或设置已更改。请重新打开导出面板。"
+                : "The source, format or settings changed. Reopen the export sheet."
+            return
+        }
+        let mode = plan?.mode ?? fitsMode
+        let spectralRecipe = mode.requiresSpectralRecipe ? plan.flatMap {
+            SpectralCalibrationDisplayPreview.recipe(for: $0.source)
+        } : nil
+        // A missing or replaced package must not silently turn an already
+        // displayed SPCC master into an ordinary, white-balanced conversion.
+        if let plan {
+            let displayed = canvas.displayedFITSReview.flatMap { $0.input == plan.source.path ? $0 : nil }
+            if mode.requiresSpectralRecipe || displayed?.mode.requiresSpectralRecipe == true {
+                guard spectralRecipe != nil,
+                      displayed?.sameSource(as: canvas.reviews.key(plan.source.path, model: self, mode: mode)) != false else {
+                    errorMessage = language == .simplifiedChinese
+                        ? "SPCC 校准结果已更改或缺少文件。请重新打开完整的校准结果，再导出。"
+                        : "The SPCC result changed or is incomplete. Reopen the complete calibration before exporting."
+                    return
+                }
+            }
+        }
+        let taskExportOptions = Self.effectiveExportOptions(taskRequestedExportOptions, for: output,
+                                                           values: choice?.copyOriginal == true ? .scientific : plan?.effectiveValues)
         let taskRawOptions = parameters.rawProcessingOptions
 
         await runProcessingJob(title: "Export Image", kind: .export, outputURL: output) {
@@ -43,14 +85,54 @@ extension PhotonStackWorkspaceModel {
             }
             self.updateProgress(0, message: self.language == .simplifiedChinese ? "检查导出位置…" : "Checking export destination…")
             try await self.validateExportDestinationInBackground(output)
+            let replacingImage = FileManager.default.fileExists(atPath: output.path)
             self.updateProgress(0, message: self.language == .simplifiedChinese ? "准备全分辨率图像…" : "Preparing full-resolution image…")
             let input: URL?
-            if self.isShowingMosaicResult, !self.editGraphNeedsReplay,
-               let operation = self.latestMosaicOperation,
-               let display = operation.parameters["previewOutput"], display.hasSuffix("/mosaic-developed.tiff"),
-               let linear = operation.parameters["output"], FileManager.default.fileExists(atPath: display) {
-                let fits = AssetKind.detect(from: output) == .fits
-                input = URL(fileURLWithPath: fits ? linear : display)
+            var temporaryDisplay: URL?
+            var renderReport: ProcessingCommandResult?
+            var copyReport: ProcessingCommandResult?
+            defer { if let temporaryDisplay { try? FileManager.default.removeItem(at: temporaryDisplay) } }
+            if let plan {
+                switch plan.transfer {
+                case .scientific, .normalized:
+                    input = plan.source
+                    if spectralRecipe != nil || choice?.copyOriginal == true {
+                        // A saved calibration must always verify its complete
+                        // package. Byte copy is only offered for ordinary FITS.
+                        try await self.validateExportDestinationInBackground(output, additionalSource: plan.source)
+                        let destination = replacingImage
+                            ? output.deletingLastPathComponent().appendingPathComponent(".\(UUID()).fits") : output
+                        if let spectralRecipe {
+                            renderReport = try await self.processingService.runCLI(arguments: [
+                                "spcc-export", "--recipe", spectralRecipe.path, "--output", destination.path
+                            ])
+                        } else {
+                            copyReport = try await self.processingService.copyOriginalFITS(input: plan.source, output: destination)
+                        }
+                        if replacingImage {
+                            defer { try? FileManager.default.removeItem(at: destination) }
+                            try await self.validateExportDestinationInBackground(output, additionalSource: plan.source)
+                            try Task.checkCancellation()
+                            _ = try FileManager.default.replaceItemAt(output, withItemAt: destination)
+                        }
+                    }
+                case .review(let reviewMode):
+                    // review-preview already emits a full-resolution sRGB TIFF.
+                    // For a new matching file use its atomic, create-only
+                    // transaction. Never clean the published file as a proxy.
+                    let display: URL
+                    if Self.canWriteReviewDirectly(source: plan.source, output: output, options: taskExportOptions) {
+                        try await self.validateExportDestinationInBackground(output, additionalSource: plan.source)
+                        display = output
+                    } else {
+                        display = self.makePreviewOutput(prefix: "export-scientific", extension: "tiff")
+                        try FileManager.default.createDirectory(at: display.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        temporaryDisplay = display
+                    }
+                    renderReport = try await self.makeDeepSkyReviewPreview(
+                        input: plan.source, output: display, mode: reviewMode, fullPrecision: true)
+                    input = display
+                }
             } else if self.canReplayFullResolutionForExport {
                 input = try await self.replayEditGraphForExport()
             } else {
@@ -59,21 +141,32 @@ extension PhotonStackWorkspaceModel {
             guard let input else {
                 throw LayerStackPreviewError.noVisibleLayers
             }
-            try await self.validateExportDestinationInBackground(output, additionalSource: input)
-            self.updateProgress(0, message: self.language == .simplifiedChinese ? "写出图像…" : "Writing image…")
-            let result = try await self.processingService.convert(
-                input: input,
-                output: output,
-                options: taskExportOptions,
-                rawOptions: taskRawOptions
-            )
+            let result: ProcessingCommandResult
+            if let copyReport {
+                result = copyReport
+            } else if let renderReport, temporaryDisplay == nil {
+                result = renderReport
+            } else {
+                try await self.validateExportDestinationInBackground(output, additionalSource: plan?.source ?? input)
+                self.updateProgress(0, message: self.language == .simplifiedChinese ? "写出图像…" : "Writing image…")
+                if let sha = choice?.approvedSHA {
+                    result = try await self.processingService.convertConfirmedFITS(
+                        input: input, output: output, options: taskExportOptions, approvedSHA: sha)
+                } else {
+                    result = try await self.processingService.convert(
+                        input: input, output: output, options: taskExportOptions, rawOptions: taskRawOptions)
+                }
+            }
             try Task.checkCancellation()
             do {
-                try await self.validateExportDestinationInBackground(output, additionalSource: input)
+                try await self.validateExportDestinationInBackground(output, additionalSource: plan?.source ?? input)
                 try await self.writeExportSidecar(
-                    input: input,
+                    input: plan?.source ?? input,
                     output: output,
                     options: taskExportOptions,
+                    replacingImage: replacingImage,
+                    displayMode: mode, renderReport: renderReport,
+                    conversion: renderReport == nil ? result : nil,
                     requestedOptions: taskRequestedExportOptions,
                     rawOptions: taskRawOptions
                 )
@@ -84,6 +177,14 @@ extension PhotonStackWorkspaceModel {
             }
             return result
         }
+    }
+
+    static func canWriteReviewDirectly(source: URL, output: URL, options: ExportOptions) -> Bool {
+        // Both renderers can publish new full-resolution sRGB TIFFs directly.
+        (output.pathExtension == "tiff" || output.pathExtension == "tif")
+            && options.bitDepth == .sixteen && options.colorSpace == .srgb
+            && options.fitsValueMode == .display && AssetKind.detect(from: source) == .fits
+            && !FileManager.default.fileExists(atPath: output.path)
     }
 
     func validateExportDestination(_ output: URL, additionalSource: URL? = nil, includesSidecar: Bool = true) throws {
@@ -147,6 +248,9 @@ extension PhotonStackWorkspaceModel {
         input: URL,
         output: URL,
         options: ExportOptions,
+        replacingImage: Bool,
+        displayMode: FITSPreviewMode, renderReport: ProcessingCommandResult?,
+        conversion: ProcessingCommandResult?,
         requestedOptions: ExportOptions,
         rawOptions: RawProcessingOptions
     ) async throws {
@@ -158,7 +262,19 @@ extension PhotonStackWorkspaceModel {
                 "isEnabled": operation.isEnabled,
             ]
         }
-        let object: [String: Any] = [
+        let fitsOutput = AssetKind.detect(from: output) == .fits
+        let report = renderReport.flatMap {
+            try? JSONSerialization.jsonObject(with: Data($0.standardOutput.utf8)) as? [String: Any]
+        }
+        let transfer = conversion.flatMap {
+            try? JSONSerialization.jsonObject(with: Data($0.standardOutput.utf8)) as? [String: Any]
+        }
+        let original = transfer?["fitsTransfer"] as? String == "original"
+        let storedSRGB = fitsOutput && transfer?["colorSpace"] as? String == "srgb"
+        // A neutral request masks nonfinite samples at scientific decode,
+        // before the renderer chooses between a saved, neutral or auto transfer.
+        let masksInvalid = displayMode.usesLinearReview && report?["command"] as? String == "review-preview"
+        var object: [String: Any] = [
             "type": "photonstack-export",
             "source": input.path,
             "output": output.path,
@@ -166,12 +282,14 @@ extension PhotonStackWorkspaceModel {
             "projectID": project.id.uuidString,
             "projectName": project.name,
             "exportOptions": [
-                "bitDepth": options.bitDepth.rawValue,
+                "bitDepth": original ? "original" : (fitsOutput ? "float32" : options.bitDepth.rawValue),
                 "requestedBitDepth": requestedOptions.bitDepth.rawValue,
-                "colorSpace": options.colorSpace.rawValue,
+                "colorSpace": original ? "original" : (fitsOutput ? (storedSRGB ? ExportColorSpace.srgb : .linearSRGB) : options.colorSpace).rawValue,
+                "requestedColorSpace": requestedOptions.colorSpace.rawValue,
                 "fitsValueMode": options.fitsValueMode.rawValue,
-                "nonFiniteHandling": Self.exportNonFiniteHandling(options: options, output: output),
-                "dynamicRangeHandling": Self.exportDynamicRangeHandling(options: options, output: output),
+                "requestedFitsValueMode": requestedOptions.fitsValueMode.rawValue,
+                "nonFiniteHandling": masksInvalid ? "mask" : Self.exportNonFiniteHandling(options: options, output: output),
+                "dynamicRangeHandling": original ? "byte-identical" : Self.exportDynamicRangeHandling(options: options, output: output),
                 "jpegQuality": options.jpegQuality,
                 "alphaHandling": Self.exportAlphaHandling(for: output),
             ],
@@ -184,11 +302,39 @@ extension PhotonStackWorkspaceModel {
             ],
             "operations": operationDictionaries,
         ]
+        if let transfer, transfer["fitsTransfer"] != nil {
+            let fields = ["fitsTransfer", "sourceSHA", "wcs", "unit", "planes", "primaryOnly", "range", "clippingApproved"]
+            object["fitsConversion"] = transfer.filter { fields.contains($0.key) }
+        }
+        if let calibration = report?["spcc"] as? [String: Any] {
+            object["spcc"] = calibration
+        }
+        if let report, report["command"] as? String != "spcc-export" {
+            // Persist reproducible measurements only, never the temporary
+            // preview's path, process timings or unrelated command output.
+            let fields = ["command", "renderVersion", "stretched", "skyModel", "skyCells", "colorConfidence",
+                          "stellarReferences", "stellarCorrections", "stellarGains", "redShift", "blueShift"]
+            object["requestedFitsPreviewMode"] = displayMode.rawValue
+            object["fitsPreviewMode"] = FITSReviewAppearance(report: report, requested: displayMode).identifier
+            object["fitsPreview"] = report.filter { fields.contains($0.key) }
+        }
         let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
         let sidecar = exportSidecarURL(for: output)
         let writer = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
-            try data.write(to: sidecar, options: .atomic)
+            if replacingImage {
+                try data.write(to: sidecar, options: .atomic)
+            } else {
+                // A new image does not authorize overwriting an unrelated
+                // sidecar. Atomically publish a complete JSON or leave it alone.
+                let stage = sidecar.deletingLastPathComponent().appendingPathComponent(".\(UUID()).json")
+                try data.write(to: stage, options: .withoutOverwriting)
+                defer { try? FileManager.default.removeItem(at: stage) }
+                try Task.checkCancellation()
+                guard renamex_np(stage.path, sidecar.path, UInt32(RENAME_EXCL)) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
         }
         try await withTaskCancellationHandler {
             try await writer.value
@@ -200,7 +346,7 @@ extension PhotonStackWorkspaceModel {
         output.deletingLastPathComponent().appendingPathComponent("\(output.lastPathComponent).photonstack.json")
     }
 
-    private static func effectiveExportOptions(_ options: ExportOptions, for output: URL) -> ExportOptions {
+    private static func effectiveExportOptions(_ options: ExportOptions, for output: URL, values: FITSValueMode?) -> ExportOptions {
         let imageExtension = output.pathExtension.lowercased()
         let bitDepth: ExportBitDepth
         switch imageExtension {
@@ -216,7 +362,7 @@ extension PhotonStackWorkspaceModel {
         return ExportOptions(
             bitDepth: bitDepth,
             colorSpace: options.colorSpace,
-            fitsValueMode: options.fitsValueMode,
+            fitsValueMode: values ?? options.fitsValueMode,
             jpegQuality: options.jpegQuality
         )
     }
@@ -284,6 +430,36 @@ extension PhotonStackWorkspaceModel {
                 ].joined(separator: ":")
             }
             .joined(separator: "|")
+    }
+
+    /// The preview's file extension alone is insufficient. A stack displayed
+    /// as a PNG may replay into a linear FITS, while a composite is a PNG.
+    var exportMayReadFITS: Bool {
+        func preservesFITS(_ inputIsFITS: Bool, operation: EditOperation) -> Bool {
+            switch operation.kind {
+            case .rawDecode: return rawOptionsParameter(in: operation).linearOutput
+            case .stack: return operation.parameters["mode"] != "deepSkyRecipe"
+            case .drizzle, .register, .mosaic: return true
+            case .background, .normalize, .crop, .artifactRemove, .meteorRestore, .preview: return inputIsFITS
+            default: return false
+            }
+        }
+        if canReplayFullResolutionForExport, let replay = fullResolutionExportReplayPlan() {
+            return replay.operations.reduce(AssetKind.detect(from: replay.input) == .fits, preservesFITS)
+        }
+        if canvasMode != .sourcePreview, !visiblePreviewLayers.isEmpty {
+            guard visiblePreviewLayers.count == 1, let layer = visiblePreviewLayers.first,
+                  layer.maskArtifactID == nil, layer.blendMode == .normal, layer.opacity >= 0.999 else { return false }
+            if let operation = editOperation(for: layer) {
+                return preservesFITS(true, operation: operation)
+            }
+            if let id = layer.parameters["assetID"].flatMap(UUID.init(uuidString:)),
+               let asset = project.assets.first(where: { $0.id == id }) {
+                return asset.kind == .fits || (asset.kind == .raw && (persistedRawOptions(for: asset) ?? parameters.rawProcessingOptions).linearOutput)
+            }
+            return (layer.inputURL ?? selectedAsset?.originalURL).map { AssetKind.detect(from: $0) == .fits } ?? false
+        }
+        return currentInputURL.map { AssetKind.detect(from: $0) == .fits } ?? false
     }
 
     var canReplayFullResolutionForExport: Bool {

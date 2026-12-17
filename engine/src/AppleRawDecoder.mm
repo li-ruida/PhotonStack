@@ -119,6 +119,10 @@ ImageReadResult decodeAppleRawFloat(const std::filesystem::path& path, const Raw
             }
             if (options.linearOutput) {
                 rawFilter.boostAmount = 0.0F;
+                // RAW edge enhancement creates a dark undershoot around
+                // bright stars which persists through subpixel registration.
+                if (options.suppressSharpening && rawFilter.sharpnessSupported)
+                    rawFilter.sharpnessAmount = 0.0F;
                 if (rawFilter.localToneMapSupported) {
                     rawFilter.localToneMapAmount = 0.0F;
                 }

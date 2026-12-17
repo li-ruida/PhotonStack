@@ -47,6 +47,7 @@ extension PhotonStackWorkspaceModel {
 
     public func loadDeepSkySchema() async {
         guard deepSkySchema == nil else { return }
+        scheduleAssetAvailability()
         do { deepSkySchema = try await processingService.deepSkySchema() }
         catch { errorMessage = processingErrorMessage(error) }
     }
@@ -97,34 +98,35 @@ extension PhotonStackWorkspaceModel {
         triggerAutosave()
     }
 
-    private func deepSkyReviewDecodeArguments(for input: URL) -> [String] {
+    private func reviewValue(_ key: String, initialDefault: String) -> String {
         // Inspection normalizes old recipes, including their legacy Malvar
-        // default. A new project follows the bundled schema; its first canvas
-        // preview may be requested before the processing panel loads it.
-        let overrides = project.deepSkySettings?.values ?? [:]
-        func value(_ key: String, initialDefault: String) -> String {
-            overrides[key] ?? deepSkySchema?.fields.first { $0.key == key }?.defaultValue ?? initialDefault
+        // default. A new project may request a preview before loading a schema.
+        project.deepSkySettings?.values[key] ?? deepSkySchema?.fields.first { $0.key == key }?.defaultValue ?? initialDefault
+    }
+
+    var fitsReviewDecode: FITSReviewDecode {
+        let gains = ["decode.cfa-red", "decode.cfa-green", "decode.cfa-blue"].map {
+            reviewValue($0, initialDefault: "1")
         }
+        return FITSReviewDecode(debayer: reviewValue("decode.debayer", initialDefault: "on"),
+                                demosaic: reviewValue("decode.demosaic", initialDefault: "malvar-guarded"),
+                                gains: gains.joined(separator: ","))
+    }
+
+    func deepSkyReviewDecodeArguments(for input: URL, decode: FITSReviewDecode? = nil) -> [String] {
         switch AssetKind.detect(from: input) {
         case .fits:
-            let gains = ["decode.cfa-red", "decode.cfa-green", "decode.cfa-blue"].map {
-                value($0, initialDefault: "1")
-            }
-            return [
-                "--fits-debayer", value("decode.debayer", initialDefault: "on"),
-                "--fits-demosaic", value("decode.demosaic", initialDefault: "malvar-guarded"),
-                "--fits-cfa-gains", gains.joined(separator: ",")
-            ]
+            return (decode ?? fitsReviewDecode).arguments
         case .raw:
             // The stack decodes linear sensor values before its display render.
             return [
-                "--raw-white-balance", value("raw.white-balance", initialDefault: "camera"),
-                "--raw-temperature", value("raw.temperature", initialDefault: "6500"),
-                "--raw-tint", value("raw.tint", initialDefault: "0"),
-                "--raw-exposure-bias", value("raw.exposure", initialDefault: "0"),
-                "--raw-black-level", value("raw.black-level", initialDefault: "camera"),
-                "--raw-black-value", value("raw.manual-black", initialDefault: "0"),
-                "--raw-demosaic", value("raw.demosaic", initialDefault: "high"),
+                "--raw-white-balance", reviewValue("raw.white-balance", initialDefault: "camera"),
+                "--raw-temperature", reviewValue("raw.temperature", initialDefault: "6500"),
+                "--raw-tint", reviewValue("raw.tint", initialDefault: "0"),
+                "--raw-exposure-bias", reviewValue("raw.exposure", initialDefault: "0"),
+                "--raw-black-level", reviewValue("raw.black-level", initialDefault: "camera"),
+                "--raw-black-value", reviewValue("raw.manual-black", initialDefault: "0"),
+                "--raw-demosaic", reviewValue("raw.demosaic", initialDefault: "high"),
                 "--raw-linear", "on"
             ]
         default:
@@ -136,16 +138,59 @@ extension PhotonStackWorkspaceModel {
         deepSkyReviewDecodeArguments(for: input).joined(separator: "|") + SpectralCalibrationDisplayPreview.cacheKey(for: input)
     }
 
-    /// Independent review preview. Never replaces the editor's stack or adds history.
-    func makeDeepSkyReviewPreview(input: URL, output: URL) async throws {
-        if let recipe = SpectralCalibrationDisplayPreview.recipe(for: input) {
-            _ = try await processingService.runCLI(arguments: ["spcc-preview", "--recipe", recipe.path, "--output", output.path, "--full-resolution", "1"])
-            try Task.checkCancellation()
-            return
+    /// Only resolve unedited scientific products. Hand-developed TIFFs,
+    /// user adjustments and layer compositions retain their own appearance.
+    var visibleScientificMaster: URL? {
+        guard canvasMode == .sourcePreview, let preview = previewURL else { return nil }
+        if isShowingMosaicResult, let path = latestMosaicOperation?.parameters["output"] {
+            let url = URL(fileURLWithPath: path)
+            if AssetKind.detect(from: url) == .fits { return url }
         }
-        _ = try await processingService.runCLI(arguments: ["review-preview", "--input", input.path,
-            "--output", output.path] + deepSkyReviewDecodeArguments(for: input))
+        if let report = project.deepSkySettings?.lastReport, preview.path == report.developed,
+           preview.lastPathComponent == "stack-preview.tiff", !report.backgroundMaster.isEmpty,
+           FileManager.default.fileExists(atPath: report.backgroundMaster) {
+            return URL(fileURLWithPath: report.backgroundMaster)
+        }
+        return nil
+    }
+
+    /// The preview cache, mosaic renderer and display export share a single
+    /// decode policy. Existing spectral calibration owns its display transfer.
+    @discardableResult
+    func makeDeepSkyReviewPreview(input: URL, output: URL, mode: FITSPreviewMode = .neutral,
+                                  fullPrecision: Bool = false, decode: FITSReviewDecode? = nil,
+                                  trimCoverage: Bool = false, structureVersion: Int? = nil) async throws -> ProcessingCommandResult {
+        var arguments: [String]
+        let recipe = SpectralCalibrationDisplayPreview.recipe(for: input)
+        if mode.requiresSpectralRecipe && recipe == nil {
+            throw ProcessingServiceError.invalidArguments(language == .simplifiedChinese
+                ? "此步骤需要独立校准的 calibrated.fits 及其完整 SPCC 结果目录。"
+                : "This step requires a calibrated.fits file with its own complete SPCC result folder.")
+        }
+        if recipe != nil && mode == .structure {
+            throw ProcessingServiceError.invalidArguments(language == .simplifiedChinese
+                ? "此母片已校准。请用「SPCC · 突出主体」来保留校准记录。"
+                : "Choose SPCC · Emphasize structure for this calibrated master to retain the calibration record.")
+        }
+        if let recipe, mode != .spectral && mode != .spectralStructure {
+            // Keep existing saved copies on the exact transfer they used.
+            guard !trimCoverage else { throw CocoaError(.featureUnsupported) }
+            arguments = ["spcc-preview", "--recipe", recipe.path, "--output", output.path, "--full-resolution", "1"]
+        } else {
+            arguments = ["review-preview", "--input", input.path, "--output", output.path]
+                + deepSkyReviewDecodeArguments(for: input, decode: decode)
+                + (AssetKind.detect(from: input) == .fits ? ["--fits-preview", mode.rawValue] : [])
+                + (fullPrecision || mode == .spectral || mode.emphasizesStructure ? ["--preview-depth", "16"] : [])
+                + (trimCoverage ? ["--trim-coverage", "full"] : [])
+            // A new request lets the decoder preserve an already rendered
+            // FITS. Only a recorded linear structure transfer pins a version.
+            if let structureVersion, mode.emphasizesStructure {
+                arguments += ["--render-version", String(structureVersion)]
+            }
+        }
+        let result = try await processingService.runCLI(arguments: arguments)
         try Task.checkCancellation()
+        return result
     }
 
     public func resetDeepSkySettings() {
@@ -224,23 +269,27 @@ extension PhotonStackWorkspaceModel {
         }
     }
 
-    public var latestDeepSkyResultURL: URL? {
+    private var latestDeepSkyResult: (operation: UUID, url: URL)? {
         guard let operation = project.editGraph.operations.last(where: {
             $0.isEnabled && $0.parameters["mode"] == "deepSkyRecipe"
         }), let path = operation.parameters["output"], !path.isEmpty,
               FileManager.default.fileExists(atPath: path) else { return nil }
-        return URL(fileURLWithPath: path)
+        return (operation.id, URL(fileURLWithPath: path))
     }
 
+    public var latestDeepSkyResultURL: URL? { latestDeepSkyResult?.url }
+
     public func showLatestDeepSkyResult() {
-        guard canModifyProcessingConfiguration, let url = latestDeepSkyResultURL else { return }
+        guard canModifyProcessingConfiguration, let result = latestDeepSkyResult else { return }
+        history.beginBrowsing(from: currentPreviewHistoryState())
         rememberCurrentResult()
         // Navigation supersedes a background RAW preview without interrupting
         // an actual processing job or letting the late preview replace the result.
         cancelRawPreviewUpdate()
         activeLayerID = nil
-        setPreview(url, canvasMode: .sourcePreview)
+        setPreview(result.url, trackHistory: false, operationID: result.operation, canvasMode: .sourcePreview)
         errorMessage = nil
+        synchronizeAdjustmentTarget()
         triggerAutosave()
     }
 
@@ -259,11 +308,13 @@ extension PhotonStackWorkspaceModel {
     public func showSelectedOriginal() {
         guard canModifyProcessingConfiguration, let selectedAsset,
               !rejectMissingAsset(in: [selectedAsset]) else { return }
+        history.beginBrowsing(from: currentPreviewHistoryState())
         rememberCurrentResult()
         cancelRawPreviewUpdate()
         activeLayerID = nil
-        setPreview(selectedAsset.originalURL, canvasMode: .sourcePreview)
+        setPreview(selectedAsset.originalURL, trackHistory: false, canvasMode: .sourcePreview)
         errorMessage = nil
+        synchronizeAdjustmentTarget()
         triggerAutosave()
     }
 
@@ -308,7 +359,7 @@ extension PhotonStackWorkspaceModel {
             self.project.deepSkySettings = settings
             self.project.appendArtifact(ProcessingArtifact(kind: .stackMaster, name: "Deep Sky Reprocessed Background",
                 operationKind: .stack, outputDirectory: directory,
-                outputURLs: ([report.backgroundMaster] + report.noiseReferencePaths + report.drizzlePaths).map { URL(fileURLWithPath: $0) }, parameters: ["recipe": recipe],
+                outputURLs: ([report.backgroundMaster] + report.noiseReferencePaths + report.drizzlePaths + report.monoPaths).map { URL(fileURLWithPath: $0) }, parameters: ["recipe": recipe],
                 metrics: ["frames": String(report.selectedCount)]))
             let output = URL(fileURLWithPath: report.developed)
             try await self.commitPreviewAfterHistogramRefresh(output)
@@ -389,7 +440,7 @@ extension PhotonStackWorkspaceModel {
             self.project.deepSkySettings = settings
             if !analyzeOnly {
                 let output = URL(fileURLWithPath: report.developed)
-                let masters = ([report.master, report.backgroundMaster, report.rejectionLow, report.rejectionHigh] + report.noiseReferencePaths + report.drizzlePaths)
+                let masters = ([report.master, report.backgroundMaster, report.rejectionLow, report.rejectionHigh] + report.noiseReferencePaths + report.drizzlePaths + report.monoPaths)
                     .filter { !$0.isEmpty }.map { URL(fileURLWithPath: $0) }
                 self.project.appendArtifact(ProcessingArtifact(
                     kind: .stackMaster, name: "Deep Sky Linear Masters", operationKind: .stack,

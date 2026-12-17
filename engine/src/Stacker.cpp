@@ -83,18 +83,34 @@ float pixelCoverage(const ImageBuffer& image, std::size_t pixel) {
 std::array<float, 3> sampledBackground(const ImageBuffer& image) {
     const detail::StageScope timer(detail::Stage::Normalize);
     std::array<std::vector<float>, 3> values;
-    const auto stride = std::max<std::uint32_t>(
-        1, static_cast<std::uint32_t>(std::sqrt(static_cast<double>(image.pixelCount()) / 65536.0)));
+    // Alternate CFA phases instead of locking every sample to one
+    // parity when the image dimensions happen to give an even stride.
+    const auto stride = std::max(1U, static_cast<unsigned>(std::sqrt(image.pixelCount() / 65536.0))) | 1U;
     const auto channels = std::min<std::uint16_t>(3, image.channels);
-    for (std::uint32_t y = 0; y < image.height; y += stride) {
-        for (std::uint32_t x = 0; x < image.width; x += stride) {
-            const auto pixel = static_cast<std::size_t>(y) * image.width + x;
-            if (pixelCoverage(image, pixel) < 0.99F)
-                continue;
-            for (std::uint16_t c = 0; c < channels; ++c) {
-                values[c].push_back(image.pixels[pixel * image.channels + c]);
+    auto sample = [&](unsigned step, float minimum) {
+        float maximum = 0;
+        for (std::uint32_t y = 0; y < image.height; y += step)
+            for (std::uint32_t x = 0; x < image.width; x += step) {
+                const auto pixel = static_cast<std::size_t>(y) * image.width + x;
+                const float coverage = pixelCoverage(image, pixel);
+                maximum = std::max(maximum, coverage);
+                if (coverage <= 0 || coverage < minimum) continue;
+                for (std::uint16_t c = 0; c < channels; ++c)
+                    values[c].push_back(image.pixels[pixel * image.channels + c]);
             }
+        return maximum;
+    };
+    auto step = stride;
+    auto maximum = sample(step, .99F);
+    // A cropped panel may have no full-weight pixels. Use its best
+    // supported samples. Missing coverage is not a zero-valued sky.
+    if (values[0].empty()) {
+        if (maximum <= 0 && stride > 1) {
+            step = 1;
+            maximum = sample(step, .99F);
         }
+        if (maximum <= 0) return {std::numeric_limits<float>::quiet_NaN(), 0, 0};
+        if (values[0].empty()) sample(step, maximum * .95F);
     }
     std::array<float, 3> result{};
     for (std::uint16_t c = 0; c < channels; ++c) {
@@ -107,9 +123,30 @@ std::array<float, 3> sampledBackground(const ImageBuffer& image) {
     return result;
 }
 
-void matchBackground(ImageBuffer& image, const std::array<float, 3>& reference) {
+// Weights here are exposure weights, never per-pixel rejection weights.
+// The common pedestal must not vary across an overlap or a rejection mask.
+struct EnsembleSky {
+    std::array<double, 3> sum{};
+    double total = 0;
+
+    void add(const std::array<float, 3>& sky, double weight) {
+        if (!std::isfinite(sky[0])) return;
+        total += weight;
+        for (unsigned c = 0; c < 3; ++c) sum[c] += weight * sky[c];
+    }
+
+    std::array<float, 3> mean() const {
+        std::array<float, 3> sky{};
+        if (total > 0)
+            for (unsigned c = 0; c < 3; ++c) sky[c] = static_cast<float>(sum[c] / total);
+        return sky;
+    }
+};
+
+void shiftBackground(ImageBuffer& image, const std::array<float, 3>& background,
+                     const std::array<float, 3>& reference) {
+    if (!std::isfinite(background[0]) || !std::isfinite(reference[0])) return;
     const detail::StageScope timer(detail::Stage::Normalize);
-    const auto background = sampledBackground(image);
     const auto channels = std::min<std::uint16_t>(3, image.channels);
     for (std::size_t pixel = 0; pixel < image.pixelCount(); ++pixel) {
         if (pixelCoverage(image, pixel) <= 0.0F)
@@ -444,9 +481,16 @@ StackResult streamAverageFiles(const std::vector<std::filesystem::path>& inputs,
         return explicitWeight * (quality.ok ? std::max(0.01F, quality.score) : 1.0F);
     };
 
+    const bool ensemble = options.normalizeBackground && options.ensembleBackground && !externalReference;
+    // If the first frame is empty, accumulate around zero until the
+    // exposure-weighted sky can be restored at the end.
+    const auto pivot = ensemble && !std::isfinite(referenceBackground[0])
+        ? std::array<float, 3>{} : referenceBackground;
+    EnsembleSky sky;
     double totalWeight = 0;
     if (!externalReference) {
         totalWeight = frameWeight(reference, referenceIndex);
+        if (ensemble) sky.add(referenceBackground, totalWeight);
         accumulateStreamingFrame(accumulator, reference, totalWeight, progress, 1, referenceReadEnd, frameSpan);
         const auto released = notifyInputConsumed(options, referenceIndex);
         if (!released.ok) return released;
@@ -485,8 +529,11 @@ StackResult streamAverageFiles(const std::vector<std::filesystem::path>& inputs,
             return validation;
         }
         progress.report(StackProgressStage::Reading, readEnd, processedFrames);
-        if (options.normalizeBackground)
-            matchBackground(readResult.image, referenceBackground);
+        std::array<float, 3> frameSky{};
+        if (options.normalizeBackground) {
+            frameSky = sampledBackground(readResult.image);
+            shiftBackground(readResult.image, frameSky, pivot);
+        }
 
         AlignmentPlan alignmentPlan;
         StackResult alignment;
@@ -517,6 +564,7 @@ StackResult streamAverageFiles(const std::vector<std::filesystem::path>& inputs,
                 return stackError("ImageBufferInvalid",
                                   "Alignment row rendering failed for frame " + std::to_string(index));
             }
+            if (ensemble) sky.add(frameSky, weight);
             totalWeight += weight;
         } else if (requiresAlignment) {
             std::vector<float> luminance;
@@ -544,9 +592,11 @@ StackResult streamAverageFiles(const std::vector<std::filesystem::path>& inputs,
                                                                       processedFrames, accumulationStart, frameEnd);
                 if (!accumulationResult.ok) return accumulationResult;
             }
+            if (ensemble) sky.add(frameSky, weight);
             totalWeight += weight;
         } else {
             const double weight = frameWeight(readResult.image, index);
+            if (ensemble) sky.add(frameSky, weight);
             totalWeight += weight;
             accumulateStreamingFrame(accumulator, readResult.image, weight, progress, processedFrames,
                                      readEnd, frameEnd);
@@ -576,6 +626,9 @@ StackResult streamAverageFiles(const std::vector<std::filesystem::path>& inputs,
     PixelStorage().swap(weightedResident);
     finalizeStreamingAccumulator(accumulator, totalWeight, progress, framePhaseEnd, 1.0);
     metrics.image = accumulator.takeImage();
+    // Streaming cannot know the final sky until the last frame. A constant
+    // offset commutes with the mean and extrema, including partial coverage.
+    if (ensemble) shiftBackground(metrics.image, pivot, sky.mean());
     return metrics;
 }
 
@@ -809,6 +862,7 @@ StackResult stackCachedRobustFrames(const std::vector<std::filesystem::path>& pa
     storage::FrameTileReader reader(std::move(sources), output.sampleCount(), plan.strips.pixels * output.channels,
                                     detail::workingMemoryBudget() / 2);
     const auto readerCount = plan.readers;
+    std::vector<storage::FrameTileReader::Scratch> scratch(readerCount);
     if (options.collectAcceptedWeights) metrics.acceptedWeights = output;
     if (!options.acceptedGroups.empty()) {
         if (output.colorEncoding != ColorEncoding::Linear || (output.channels != 3 && output.channels != 4))
@@ -839,6 +893,17 @@ StackResult stackCachedRobustFrames(const std::vector<std::filesystem::path>& pa
     }
     progress.report(StackProgressStage::Combining, start, 0, 0, output.height);
 
+    const bool normalizeTiles = options.normalizeBackground && !registered.empty();
+    std::array<float, 3> targetSky{};
+    if (normalizeTiles) {
+        targetSky = registered.front().background;
+        if (options.ensembleBackground && options.alignmentReference.empty()) {
+            EnsembleSky sky;
+            for (std::size_t i = 0; i < frameCount; ++i)
+                sky.add(registered[i].background, options.frameWeights.empty() ? 1.0 : options.frameWeights[i]);
+            targetSky = sky.mean();
+        }
+    }
     std::size_t failed = frameCount;
     const auto load = [&](image::Strip strip, PixelStorage& tileData) {
         const auto tileSamples = strip.pixels * output.channels;
@@ -849,16 +914,17 @@ StackResult stackCachedRobustFrames(const std::vector<std::filesystem::path>& pa
             for (std::size_t frame = frameCount * worker / readerCount;
                  frame < frameCount * (worker + 1) / readerCount; ++frame) {
                 auto* samples = tileData.data() + frame * tileSamples;
-                if (!reader.read(frame, strip.first * output.channels, {samples, tileSamples})) {
+                if (!reader.read(frame, strip.first * output.channels, {samples, tileSamples}, scratch[worker])) {
                     errors[worker] = frame;
                     break;
                 }
-                if (options.normalizeBackground && !registered.empty() && frame != 0) {
+                if (normalizeTiles && std::isfinite(targetSky[0]) && std::isfinite(registered[frame].background[0]) &&
+                    registered[frame].background != targetSky) {
                     std::array<float, 3> delta{};
-                    for (unsigned c = 0; c < 3; ++c) delta[c] = registered[0].background[c] - registered[frame].background[c];
-                    for (std::size_t offset = 0; offset < tileSamples; offset += 4) {
-                        if (rowPixelCoverage(samples, 4, offset) <= 0) continue;
-                        for (unsigned c = 0; c < 3; ++c) samples[offset + c] += delta[c];
+                    for (unsigned c = 0; c < 3; ++c) delta[c] = targetSky[c] - registered[frame].background[c];
+                    for (std::size_t offset = 0; offset < tileSamples; offset += output.channels) {
+                        if (rowPixelCoverage(samples, output.channels, offset) <= 0) continue;
+                        for (unsigned c = 0; c < std::min<unsigned>(3, output.channels); ++c) samples[offset + c] += delta[c];
                     }
                 }
             }
@@ -866,13 +932,46 @@ StackResult stackCachedRobustFrames(const std::vector<std::filesystem::path>& pa
         failed = *std::min_element(errors.begin(), errors.end());
         return failed == frameCount;
     };
-    const auto reduce = [&](image::Strip strip, const PixelStorage& tileData) {
+    const auto reduce = [&](image::Strip strip, PixelStorage& tileData) {
+        // Pack local weights into the disposable tile for both CPU and Metal.
+        // Preserve physical coverage separately so downweighting never crops the field.
+        std::vector<float> coverage;
+        if (!options.fieldWeights.empty() && output.channels == 4) {
+            coverage.resize(strip.pixels);
+            const double total = options.frameWeights.empty() ? double(frameCount)
+                : std::accumulate(options.frameWeights.begin(), options.frameWeights.end(), 0.);
+            detail::parallelRanges(strip.pixels, 1024, [&](std::size_t begin, std::size_t end) {
+                constexpr int w = FieldConfidence::columns, h = FieldConfidence::rows;
+                for (auto i = begin; i < end; ++i) {
+                    const auto pixel = strip.first + i;
+                    const float x = std::clamp((float(pixel % output.width) + .5F) * w / output.width - .5F, 0.F, float(w - 1));
+                    const float y = std::clamp((float(pixel / output.width) + .5F) * h / output.height - .5F, 0.F, float(h - 1));
+                    const int l = int(x), r = std::min(l + 1, w - 1);
+                    const int t = int(y) * w, b = std::min(t + w, (h - 1) * w);
+                    double sum = 0;
+                    for (std::size_t f = 0; f < frameCount; ++f) {
+                        const auto& a = options.fieldWeights[inputOrder[f]].values;
+                        const float top = a[t+l] + (a[t+r] - a[t+l]) * (x-l);
+                        const float bottom = a[b+l] + (a[b+r] - a[b+l]) * (x-l);
+                        auto* p = tileData.data() + 4 * (f * strip.pixels + i);
+                        const float alpha = rowPixelCoverage(p, 4, 0);
+                        sum += alpha * (options.frameWeights.empty() ? 1.F : options.frameWeights[f]);
+                        p[3] = alpha * (top + (bottom - top) * (y - int(y)));
+                    }
+                    coverage[i] = float(sum / total);
+                }
+            });
+        }
         processRobustTile(tileData, frameCount, strip.pixels, output.channels,
                           strip.first, options, inputOrder, output,
                           options.collectRejectionMaps ? &metrics : nullptr,
                           options.collectNoiseDiagnostic ? &metrics.noiseDiagnostic : nullptr,
                           options.acceptedGroups.empty() ? nullptr : &metrics,
                           options.collectAcceptedWeights ? &metrics.acceptedWeights : nullptr);
+        for (std::size_t i = 0; i < coverage.size(); ++i) {
+            integration::setCoverageAlpha(output, strip.first + i, coverage[i]);
+            if (options.collectAcceptedWeights) integration::setCoverageAlpha(metrics.acceptedWeights, strip.first + i, coverage[i]);
+        }
     };
     const auto publish = [&](image::Strip strip) {
         const auto completedRows = static_cast<std::uint32_t>((strip.first + strip.pixels) / output.width);
@@ -964,6 +1063,11 @@ StackResult streamRobustFiles(const std::vector<std::filesystem::path>& inputs, 
     const auto referenceHeight = reference.height;
     const auto referenceChannels = reference.channels;
     const auto referenceColorEncoding = reference.colorEncoding;
+    std::vector<detail::RegisteredFrame> skies;
+    if (options.normalizeBackground && options.ensembleBackground && !externalReference) {
+        skies.resize(inputs.size());
+        skies.front().background = referenceBackground;
+    }
     const auto frameBytes = reference.pixels.size() * sizeof(float);
     const auto storageResult = validateTemporaryStorage(cache.directory, frameBytes,
                                                         options.inputConsumed ? 1 : inputs.size());
@@ -1010,8 +1114,10 @@ StackResult streamRobustFiles(const std::vector<std::filesystem::path>& inputs, 
             return validation;
         }
         progress.report(StackProgressStage::Reading, readEnd, frameNumber);
-        if (options.normalizeBackground)
-            matchBackground(readResult.image, referenceBackground);
+        if (!skies.empty())
+            skies[position].background = sampledBackground(readResult.image);
+        else if (options.normalizeBackground)
+            shiftBackground(readResult.image, sampledBackground(readResult.image), referenceBackground);
 
         AlignmentPlan alignmentPlan;
         StackResult alignment;
@@ -1074,7 +1180,7 @@ StackResult streamRobustFiles(const std::vector<std::filesystem::path>& inputs, 
             combineOptions.frameNoiseVariances[position] = options.frameNoiseVariances[inputOrder[position]];
     std::vector<std::filesystem::path> paths;
     for (std::size_t i = 0; i < inputs.size(); ++i) paths.push_back(cache.framePath(i));
-    auto result = stackCachedRobustFrames(paths, {}, combineOptions, inputOrder, std::move(output), std::move(metrics), progress,
+    auto result = stackCachedRobustFrames(paths, skies, combineOptions, inputOrder, std::move(output), std::move(metrics), progress,
                                          framePhaseEnd, 1.0);
     if (result.ok && options.collectRejectionMaps) {
         const auto low = result.rejectedLowSamples, high = result.rejectedHighSamples, count = result.comparedSamples;
@@ -1156,6 +1262,13 @@ static StackResult stackInputs(const std::vector<std::filesystem::path>& inputs,
     if (!options.alignmentReference.empty() &&
         !(options.alignTranslation || options.alignSimilarity || options.alignAffine || options.alignDistortion)) {
         return stackError("ArgumentInvalid", "An external alignment reference requires alignment");
+    }
+    if (!options.fieldWeights.empty()) {
+        if (options.method != StackMethod::WinsorizedSigmaClip || options.fieldWeights.size() != inputs.size())
+            return stackError("ArgumentInvalid", "Spatial weighting requires one grid per Winsorized input");
+        for (const auto& grid : options.fieldWeights)
+            for (float v : grid.values) if (!(v > 0 && v <= 1))
+                return stackError("ArgumentInvalid", "Local weights must be in (0, 1]");
     }
     if (!options.frameWeights.empty()) {
         if (isExtremaMethod(options.method))

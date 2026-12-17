@@ -16,6 +16,7 @@
 
 #include "photonstack/Curves.hpp"
 #include "photonstack/FitsCodec.hpp"
+#include "photonstack/FileDigest.hpp"
 #include "photonstack/ImageCodec.hpp"
 #include "photonstack/ImageResizer.hpp"
 #include "photonstack/MosaicBuilder.hpp"
@@ -185,8 +186,7 @@ photonstack::ImageReadOptions bridgeCurvePreviewReadOptions(const PhotonStackCur
 
 struct CurvePreviewSourceKey {
     std::string inputPath;
-    std::uintmax_t fileSize = 0;
-    std::int64_t modificationTime = 0;
+    photonstack::FileVersion version{};
     PhotonStackRawWhiteBalanceMode whiteBalanceMode = PHOTONSTACK_RAW_WHITE_BALANCE_CAMERA;
     std::uint32_t manualWhiteBalanceTemperature = 0;
     std::uint32_t manualWhiteBalanceTint = 0;
@@ -281,17 +281,11 @@ CurvePreviewSourceKey curvePreviewSourceKey(
         }
     }
 
-    error.clear();
-    const auto fileSize = std::filesystem::file_size(inputPath, error);
-    const auto resolvedFileSize = error ? 0 : fileSize;
-    error.clear();
-    const auto lastWriteTime = std::filesystem::last_write_time(inputPath, error);
-    const auto resolvedModificationTime = error ? 0 : static_cast<std::int64_t>(lastWriteTime.time_since_epoch().count());
-
+    const auto version = photonstack::regularFileVersion(inputPath);
+    if (!version) throw std::runtime_error("Cannot identify curve preview input");
     return {
         .inputPath = normalizedPath.string(),
-        .fileSize = resolvedFileSize,
-        .modificationTime = resolvedModificationTime,
+        .version = *version,
         .whiteBalanceMode = request.rawWhiteBalanceMode,
         .manualWhiteBalanceTemperature = std::bit_cast<std::uint32_t>(request.rawManualWhiteBalanceTemperature),
         .manualWhiteBalanceTint = std::bit_cast<std::uint32_t>(request.rawManualWhiteBalanceTint),
@@ -347,6 +341,10 @@ std::shared_ptr<const CurvePreviewDecodedSource> loadCurvePreviewDecodedSource(
         decoded->scientific = std::move(scientificRead.image);
     }
 
+    if (photonstack::regularFileVersion(inputPath) != key.version) {
+        errorMessage = "Curve preview input changed during decoding";
+        return nullptr;
+    }
     lock.lock();
     if (generation != curvePreviewCacheGeneration) return decoded;
     curvePreviewResizeCache.clear();
@@ -674,6 +672,8 @@ static PhotonStackCurvePreviewRunResult renderCurvePreview(
             outputImage = std::move(bridgeCorrection.image);
         }
 
+        if (photonstack::regularFileVersion(inputPath) != sourceKey.version)
+            throw std::runtime_error("Curve preview input changed while rendering");
 #ifdef __APPLE__
         if (rgba) {
             *rgba = photonstack::displayRGBA8(outputImage);
@@ -743,5 +743,140 @@ extern "C" PhotonStackCurvePreviewRunResult photonstack_curve_preview_pixels(
 }
 extern "C" void photonstack_free_preview_pixels(void* storage) {
     delete static_cast<std::vector<std::uint8_t>*>(storage);
+}
+#endif
+
+#ifdef __APPLE__
+#include "TonePreview.hpp"
+#include "photonstack/BackgroundExtractor.hpp"
+#include "photonstack/FrameNormalizer.hpp"
+#include <cmath>
+
+struct PhotonStackToneSession {
+    std::filesystem::path path;
+    photonstack::FileVersion version{};
+    bool develop = false, needsStats = false;
+    uint32_t width = 0, height = 0;
+    photonstack::AstroDevelopOptions key;
+    photonstack::AstroDevelopResult prepared;
+    photonstack::detail::AutoStatistics stats;
+    photonstack::detail::ToneRange range;
+    photonstack::ImageBuffer grid;
+
+    void prepare(const char* input, bool developing, bool stretch, const photonstack::AstroDevelopOptions& options) {
+        using namespace photonstack;
+        auto signature = options;
+        // Selective star exposure uses mapped peak brightness during preparation.
+        if (options.starExposure == 1 || options.starPeakThreshold == 0) {
+            signature.background = 0;
+            signature.brightness = 1;
+        }
+        signature.saturation = 0;
+        signature.shadowNeutralization = options.shadowNeutralization > 0 ? 1 : 0;
+        const auto stamp = regularFileVersion(input);
+        if (!stamp) throw std::runtime_error("Cannot identify tone preview input");
+        if (path == input && version == *stamp && develop == developing && needsStats == stretch && (!develop || signature == key)) return;
+        path.clear();
+        ImageReadOptions read;
+        read.fits.mode = FitsDecodeMode::Scientific;
+        read.fits.maskNonFinitePixels = true;
+        if (developing) read.fits.debayer = true;
+        auto source = ImageCodec{}.read(input, read);
+        if (!source.ok) throw std::runtime_error(source.message);
+        if (developing) {
+            prepared = detail::prepareDevelopment(source.image, options, nullptr, &range);
+            if (!prepared.ok) throw std::runtime_error(prepared.message);
+            if (!prepared.image.empty()) {
+                source.image = std::move(prepared.image);
+                prepared.image = {};
+            }
+        } else if (stretch) {
+            stats = detail::previewStatistics(source.image);
+            if (!stats.valid) throw std::runtime_error("Auto stretch requires covered pixels");
+        }
+        auto& image = source.image;
+        width = image.width;
+        height = image.height;
+        const auto longest = std::max(image.width, image.height);
+        if (longest > 1100) {
+            auto resized = ImageResizer{}.resizeToWidth(image, std::max(1u, static_cast<unsigned>(
+                std::round(1100.0 * image.width / longest))));
+            if (!resized.ok) throw std::runtime_error(resized.message);
+            grid = std::move(resized.image);
+        } else {
+            grid = std::move(image);
+        }
+        key = signature;
+        if (regularFileVersion(input) != stamp)
+            throw std::runtime_error("Tone preview input changed during decoding");
+        version = *stamp;
+        develop = developing;
+        needsStats = stretch;
+        path = input;
+    }
+};
+
+extern "C" PhotonStackToneSession* photonstack_create_tone_session() {
+    return new (std::nothrow) PhotonStackToneSession;
+}
+extern "C" void photonstack_free_tone_session(PhotonStackToneSession* session) { delete session; }
+
+extern "C" PhotonStackCurvePreviewRunResult photonstack_tone_preview_pixels(
+    PhotonStackToneSession* session, const char* input, PhotonStackToneRequest r, PhotonStackPreviewPixels* pixels,
+    char* errorBuffer, size_t errorBufferSize) {
+    using namespace photonstack;
+    if (!session || !input || !pixels) return {};
+    *pixels = {};
+    try {
+        if (!std::isfinite(r.background) || r.background < 0 || r.background >= (r.develop ? .5F : 1.F) ||
+            (!r.develop && !r.correctBackground && r.background == 0) || !std::isfinite(r.saturation) || r.saturation < 0 || r.saturation > 3 ||
+            !std::isfinite(r.shadowNeutralization) || r.shadowNeutralization < 0 || r.shadowNeutralization > 1)
+            throw std::invalid_argument("Invalid tone controls");
+        AstroDevelopOptions options{
+            .stellarBalance = bool(r.stellarBalance), .gains = {r.redGain, 1, r.blueGain},
+            .background = r.background, .skyPercentile = r.skyPercentile, .toneScale = r.toneScale,
+            .brightness = r.brightness, .saturation = r.saturation, .shadowNeutralization = r.shadowNeutralization,
+            .starColorCleanup = r.starColorCleanup, .starExposure = r.starExposure, .starPeakThreshold = r.starPeakThreshold,
+            .toneCurve = r.asinhCurve ? AstroToneCurve::Asinh : AstroToneCurve::Rational,
+            .whitePoint = r.whitePoint, .linearDisplayColor = bool(r.linearDisplayColor)
+        };
+        session->prepare(input, r.develop, !r.develop && !r.correctBackground && !r.normalize, options);
+        ImageBuffer display;
+        if (r.develop) {
+            auto result = session->prepared;
+            if (!std::isfinite(r.brightness) || r.brightness <= 0 || r.brightness > 20 ||
+                !session->range.resolve(result, options)) throw std::invalid_argument("Invalid brightness");
+            detail::renderDevelopment(result, session->grid, options);
+            display = std::move(result.image);
+        } else if (r.correctBackground) {
+            BackgroundExtractionOptions extraction{.mode = r.divide ? BackgroundMode::Divide : BackgroundMode::Subtract,
+                .strength = r.strength, .preserveBrightness = bool(r.preserveBrightness)};
+            BackgroundGridOptions grid;
+            grid.extraction = extraction;
+            grid.protectBrightTargets = r.protectBrightTargets;
+            auto result = r.grid ? BackgroundExtractor{}.extractGrid(session->grid, grid)
+                                 : BackgroundExtractor{}.extractGlobal(session->grid, extraction);
+            if (!result.ok) throw std::runtime_error(result.message);
+            display = std::move(result.image);
+        } else if (r.normalize) {
+            auto result = FrameNormalizer{}.normalize(session->grid, {.targetBackground = r.background, .targetScale = r.targetScale});
+            if (!result.ok) throw std::runtime_error(result.message);
+            display = std::move(result.image);
+        } else {
+            auto result = Stretch{}.apply(session->grid, detail::previewStretch(session->stats, r.background));
+            if (!result.ok) throw std::runtime_error(result.message);
+            display = std::move(result.image);
+        }
+        auto storage = std::make_unique<std::vector<uint8_t>>(displayRGBA8(display));
+        if (regularFileVersion(input) != session->version)
+            throw std::runtime_error("Tone preview input changed while rendering");
+        pixels->data = storage->data();
+        pixels->storage = storage.release();
+        return {.ok = 1, .width = display.width, .height = display.height,
+                .decodedWidth = session->width, .decodedHeight = session->height};
+    } catch (const std::exception& error) {
+        writeError(errorBuffer, errorBufferSize, error.what());
+        return {};
+    }
 }
 #endif

@@ -4,6 +4,14 @@ import PhotonStackAppCore
 enum QAFixture {
     /// Procedural display-domain fixture, deliberately not a scientific quality reference.
     static func project(configuration: QAConfiguration, directory: URL) throws -> PhotonStackProject {
+        if configuration.scenario == "master" {
+            var project = PhotonStackProject(name: "PhotonStack QA")
+            if let input = configuration.master, [.fits, .tiff].contains(AssetKind.detect(from: input)),
+               FileManager.default.isReadableFile(atPath: input.path) {
+                project.addAssets(from: [input])
+            }
+            return project
+        }
         let title = configuration.language == .simplifiedChinese ? "暗房 QA · 合成星野" : "Darkroom QA · Synthetic star field"
         var project = PhotonStackProject(name: title)
         if configuration.mosaicWorkflow { project.mosaicWorkflow = true }

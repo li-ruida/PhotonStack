@@ -6,7 +6,7 @@ extension PhotonStackWorkspaceModel {
     public func enqueueCurrent(_ kind: ProcessingOperationKind) {
         guard isBatchRunning == false,
               batchTask == nil,
-              let input = validatedCurrentInputURL()
+              let input = validatedDisplayInputURL(allowStandaloneFITS: true)
         else {
             return
         }
@@ -172,6 +172,7 @@ extension PhotonStackWorkspaceModel {
         var errorMessage: String?
         var wasCancelled: Bool
         var progressJobID: UUID
+        var previousVersion: FileVersionStamp? = nil
     }
 
     private static let supportedBatchOperationKinds: [ProcessingOperationKind] = [
@@ -194,179 +195,112 @@ extension PhotonStackWorkspaceModel {
             }
         }
 
-        while true {
-            guard batchGeneration == generation else {
-                return
-            }
-            guard batchQueue.contains(where: { $0.status == .queued }) else {
-                return
-            }
-            while isBatchPaused {
-                if batchGeneration != generation {
-                    return
-                }
-                if Task.isCancelled {
-                    markRunningBatchItemsCancelled()
-                    return
-                }
-                try? await Task.sleep(for: .milliseconds(150))
-            }
-
-            guard batchGeneration == generation else {
-                return
-            }
-            if Task.isCancelled {
-                markRunningBatchItemsCancelled()
-                return
-            }
-
-            let indices = nextQueuedBatchIndices(limit: project.batchMaxConcurrentTasks)
-            guard indices.isEmpty == false else {
-                return
-            }
-
-            for index in indices {
-                batchQueue[index].status = .running
-                batchQueue[index].recordAttempt()
-            }
-            persistBatchQueue()
-
-            let workItems = indices.map { index -> (index: Int, item: BatchQueueItem, output: URL?, parameters: [String: String], setupError: String?) in
-                let item = batchQueue[index]
-                let operationParameters = batchParameters(for: item.kind)
-                do {
-                    return (index, item, try makeBatchOutputURL(for: item, parameters: operationParameters), operationParameters, nil)
-                } catch {
-                    return (index, item, nil, operationParameters, error.localizedDescription)
-                }
-            }
-
-            for workItem in workItems where workItem.setupError != nil {
-                guard batchGeneration == generation else {
-                    return
-                }
-                batchQueue[workItem.index].status = .failed
-                batchQueue[workItem.index].message = workItem.setupError ?? ""
-                batchItemProgress[workItem.item.id] = 1
-                persistBatchQueue()
-                errorMessage = workItem.setupError
-                updateBatchAggregateProgress(message: workItem.item.title)
-            }
-
-            let runnableItems = workItems.compactMap { workItem -> (index: Int, item: BatchQueueItem, output: URL, parameters: [String: String], progressJobID: UUID)? in
-                guard let output = workItem.output, workItem.setupError == nil else {
-                    return nil
-                }
-                return (workItem.index, workItem.item, output, workItem.parameters, UUID())
-            }
-            for workItem in runnableItems {
-                batchProgressJobItems[workItem.progressJobID] = workItem.item.id
-            }
-
-            await withTaskGroup(of: BatchItemOutcome.self) { group in
-                let service = processingService
-                let previewDirectory = previewDirectory
-                let parameters = parameters
-                for workItem in runnableItems {
+        // Refill one slot per completion. A slow exposure no longer stalls
+        // unrelated queued work. Generation checks still retire obsolete queues.
+        let service = processingService, previewDirectory = previewDirectory
+        let settings = parameters
+        let pending = batchQueue.indices.filter { batchQueue[$0].status == .queued }
+        var cursor = 0, running = 0
+        var reserved = Set<String>()
+        await withTaskGroup(of: BatchItemOutcome.self) { group in
+            while batchGeneration == generation {
+                let limit = max(1, min(project.batchMaxConcurrentTasks, 4))
+                while !Task.isCancelled && !isBatchPaused && running < limit && cursor < pending.count {
+                    let index = pending[cursor]
+                    cursor += 1
+                    batchQueue[index].status = .running
+                    batchQueue[index].recordAttempt()
+                    let item = batchQueue[index]
+                    let parameters = batchParameters(for: item.kind)
+                    let output: URL
+                    do {
+                        var candidate = try makeBatchOutputURL(for: item, parameters: parameters)
+                        if reserved.contains(candidate.path) {
+                            let ext = candidate.pathExtension
+                            candidate = candidate.deletingLastPathComponent()
+                                .appendingPathComponent("batch-" + UUID().uuidString).appendingPathExtension(ext)
+                        }
+                        reserved.insert(candidate.path)
+                        output = candidate
+                    } catch {
+                        batchQueue[index].status = .failed
+                        batchQueue[index].message = error.localizedDescription
+                        batchItemProgress[item.id] = 1
+                        persistBatchQueue()
+                        errorMessage = error.localizedDescription
+                        updateBatchAggregateProgress(message: item.title)
+                        continue
+                    }
+                    let jobID = UUID()
+                    batchProgressJobItems[jobID] = item.id
+                    running += 1
+                    persistBatchQueue()
                     group.addTask {
+                        let previousVersion = FileVersionStamp(output.path, followSymlinks: false)
                         do {
-                            let result = try await ProcessingProgressContext.$jobID.withValue(workItem.progressJobID) {
-                                try await Self.runQueuedItem(
-                                    workItem.item,
-                                    output: workItem.output,
-                                    parameters: parameters,
-                                    previewDirectory: previewDirectory,
-                                    processingService: service
-                                )
+                            let result = try await ProcessingProgressContext.$jobID.withValue(jobID) {
+                                try await Self.runQueuedItem(item, output: output, parameters: settings,
+                                                              previewDirectory: previewDirectory, processingService: service)
                             }
-                            return BatchItemOutcome(
-                                index: workItem.index,
-                                output: workItem.output,
-                                parameters: workItem.parameters,
-                                result: result,
-                                errorMessage: nil,
-                                wasCancelled: false,
-                                progressJobID: workItem.progressJobID
-                            )
-                        } catch is CancellationError {
-                            return BatchItemOutcome(
-                                index: workItem.index,
-                                output: workItem.output,
-                                parameters: workItem.parameters,
-                                result: nil,
-                                errorMessage: nil,
-                                wasCancelled: true,
-                                progressJobID: workItem.progressJobID
-                            )
+                            return BatchItemOutcome(index: index, output: output, parameters: parameters, result: result,
+                                                    errorMessage: nil, wasCancelled: false, progressJobID: jobID,
+                                                    previousVersion: previousVersion)
                         } catch {
-                            return BatchItemOutcome(
-                                index: workItem.index,
-                                output: workItem.output,
-                                parameters: workItem.parameters,
-                                result: nil,
-                                errorMessage: error.localizedDescription,
-                                wasCancelled: false,
-                                progressJobID: workItem.progressJobID
-                            )
+                            return BatchItemOutcome(index: index, output: output, parameters: parameters, result: nil,
+                                                    errorMessage: error.localizedDescription,
+                                                    wasCancelled: error is CancellationError || Task.isCancelled, progressJobID: jobID)
                         }
                     }
                 }
-
-                for await outcome in group {
-                    guard batchGeneration == generation else {
-                        continue
-                    }
-                    guard batchQueue.indices.contains(outcome.index) else {
-                        continue
-                    }
-                    batchProgressJobItems.removeValue(forKey: outcome.progressJobID)
-                    batchItemProgress[batchQueue[outcome.index].id] = 1
-
-                    if outcome.wasCancelled || Task.isCancelled {
-                        batchQueue[outcome.index].status = .cancelled
-                        batchQueue[outcome.index].message = localized(.cancellingTask)
-                        persistBatchQueue()
-                        updateBatchAggregateProgress(message: batchQueue[outcome.index].title)
-                        continue
-                    }
-
-                    if let result = outcome.result, let output = outcome.output {
-                        batchQueue[outcome.index].status = .succeeded
-                        batchQueue[outcome.index].outputURL = output
-                        batchQueue[outcome.index].message = message(for: result)
-                        persistBatchQueue()
-                        setPreview(output)
-                        recordOperation(
-                            batchQueue[outcome.index].kind,
-                            parameters: outcome.parameters,
-                            outputURL: output,
-                            sourceURL: batchQueue[outcome.index].inputURL
-                        )
-                        commandOutput = batchQueue[outcome.index].message
-                        updateBatchAggregateProgress(message: batchQueue[outcome.index].title)
-                    } else {
-                        batchQueue[outcome.index].status = .failed
-                        batchQueue[outcome.index].message = outcome.errorMessage ?? "Batch item failed"
-                        persistBatchQueue()
-                        errorMessage = batchQueue[outcome.index].message
-                        updateBatchAggregateProgress(message: batchQueue[outcome.index].title)
-                    }
+                if running == 0 {
+                    if Task.isCancelled || cursor == pending.count { break }
+                    // Paused, and no child left that could wake group.next().
+                    try? await Task.sleep(for: .milliseconds(100))
+                    continue
                 }
+                guard let outcome = await group.next() else { break }
+                running -= 1
+                guard batchGeneration == generation, batchQueue.indices.contains(outcome.index) else { break }
+                finishBatchItem(outcome)
             }
-
-            guard batchGeneration == generation else {
-                return
-            }
-            if Task.isCancelled {
-                markRunningBatchItemsCancelled()
-                return
-            }
+            if batchGeneration != generation { group.cancelAll() }
         }
     }
 
-    private func nextQueuedBatchIndices(limit: Int) -> [Int] {
-        let clampedLimit = max(1, min(limit, 4))
-        return Array(batchQueue.indices.filter { batchQueue[$0].status == .queued }.prefix(clampedLimit))
+    static func verifiedBatchPublication(at url: URL, replacing previous: FileVersionStamp?) -> Bool {
+        guard let current = FileVersionStamp(url.path, followSymlinks: false), current != previous else { return false }
+        return CachedImage.isUsable(url)
+    }
+
+    private func finishBatchItem(_ outcome: BatchItemOutcome) {
+        let index = outcome.index
+        batchProgressJobItems.removeValue(forKey: outcome.progressJobID)
+        batchItemProgress[batchQueue[index].id] = 1
+        // A cancelled service can report success without publishing. Only a
+        // changed, readable product may survive a late cancellation. An old
+        // preview at this deterministic path is not evidence of this attempt.
+        let latePublication = Task.isCancelled && outcome.result != nil
+        let published = !latePublication || outcome.output.map {
+            Self.verifiedBatchPublication(at: $0, replacing: outcome.previousVersion)
+        } == true
+        if let result = outcome.result, let output = outcome.output, published {
+            batchQueue[index].status = .succeeded
+            batchQueue[index].outputURL = output
+            batchQueue[index].message = message(for: result)
+            setPreview(output)
+            recordOperation(batchQueue[index].kind, parameters: outcome.parameters, outputURL: output,
+                            sourceURL: batchQueue[index].inputURL)
+            commandOutput = batchQueue[index].message
+        } else if outcome.wasCancelled || Task.isCancelled {
+            batchQueue[index].status = .cancelled
+            batchQueue[index].message = localized(.cancellingTask)
+        } else {
+            batchQueue[index].status = .failed
+            batchQueue[index].message = outcome.errorMessage ?? "Batch item failed"
+            errorMessage = batchQueue[index].message
+        }
+        persistBatchQueue()
+        updateBatchAggregateProgress(message: batchQueue[index].title)
     }
 
     func markRunningBatchItemsCancelled() {
@@ -429,7 +363,6 @@ extension PhotonStackWorkspaceModel {
         default:
             throw BatchQueueError.unsupportedOperation
         }
-        try Task.checkCancellation()
         return result
     }
 

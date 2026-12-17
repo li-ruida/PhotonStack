@@ -272,6 +272,8 @@ public enum DeepSkyResultReuse {
         mapped.noiseReference = current.noiseReference
         mapped.noiseReferenceManifest = current.noiseReferenceManifest
         mapped.noiseReferenceInputs = current.noiseReferenceInputs
+        mapped.monoMaster = current.monoMaster
+        mapped.monoCoverage = current.monoCoverage
         mapped.drizzleWeights = current.drizzleWeights
         mapped.drizzleProvenance = current.drizzleProvenance
         mapped.sensorPatternReport = current.sensorPatternReport

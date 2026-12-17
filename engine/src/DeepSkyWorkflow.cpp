@@ -1,11 +1,14 @@
 #include "photonstack/StageProfile.hpp"
 #include "RegisteredStackCache.hpp"
+#include "WideFieldRestoration.hpp"
 #include "photonstack/DeepSkyWorkflow.hpp"
 #include "photonstack/BackgroundDenoiser.hpp"
 #include "photonstack/FitsCodec.hpp"
+#include "photonstack/MonoStack.hpp"
 #include "photonstack/FileDigest.hpp"
 #include "photonstack/SensorPatternBuilder.hpp"
 #include "photonstack/DeepSkyRecipe.hpp"
+#include "CoverageCrop.hpp"
 #include "DeepSkyNoiseReference.hpp"
 #include "DeepSkyDrizzle.hpp"
 #include "DeepSkyAnalysisScheduling.hpp"
@@ -18,6 +21,7 @@
 #include "photonstack/WorkingMemory.hpp"
 #include "photonstack/ImageCodec.hpp"
 #include "photonstack/ImageInspector.hpp"
+#include "photonstack/RawCodec.hpp"
 #include "photonstack/NonlocalDenoiser.hpp"
 
 #include <algorithm>
@@ -56,47 +60,6 @@ void write(const ImageBuffer& image, const fs::path& output) {
     const auto r = ImageCodec().write(image, output, options);
     ensure(r.ok, r.errorCode, r.message);
 }
-struct Rectangle { std::uint32_t x = 0, y = 0, w = 0, h = 0; };
-Rectangle coverageRectangle(const ImageBuffer& image, double threshold) {
-    if (threshold <= 0) return {0, 0, image.width, image.height};
-    Rectangle best;
-    std::vector<std::uint32_t> heights(image.width + 1, 0), positions;
-    for (std::uint32_t y = 0; y < image.height; ++y) {
-        for (std::uint32_t x = 0; x < image.width; ++x) {
-            const auto p = (std::size_t(y) * image.width + x) * image.channels;
-            bool valid = image.channels != 4 || (std::isfinite(image.pixels[p + 3]) && image.pixels[p + 3] >= threshold);
-            for (std::uint16_t c = 0; c < std::min<std::uint16_t>(image.channels, 3); ++c)
-                valid = valid && std::isfinite(image.pixels[p + c]);
-            heights[x] = valid ? heights[x] + 1 : 0;
-        }
-        positions.clear();
-        for (std::uint32_t x = 0; x <= image.width; ++x) {
-            while (!positions.empty() && heights[positions.back()] > heights[x]) {
-                const auto height = heights[positions.back()]; positions.pop_back();
-                const auto left = positions.empty() ? 0 : positions.back() + 1;
-                const auto width = x - left;
-                if (std::uint64_t(width) * height > std::uint64_t(best.w) * best.h)
-                    best = {left, y + 1 - height, width, height};
-            }
-            positions.push_back(x);
-        }
-    }
-    return best;
-}
-ImageBuffer crop(const ImageBuffer& image, const Rectangle& r) {
-    ImageBuffer out;
-    out.width = r.w; out.height = r.h; out.channels = image.channels;
-    out.format = image.format; out.colorEncoding = image.colorEncoding;
-    out.sourceBitsPerChannel = image.sourceBitsPerChannel;
-    out.pixels.resize(out.sampleCount());
-    for (std::uint32_t y = 0; y < r.h; ++y) {
-        const auto source = (std::size_t(y + r.y) * image.width + r.x) * image.channels;
-        std::copy_n(image.pixels.begin() + source, std::size_t(r.w) * image.channels,
-            out.pixels.begin() + std::size_t(y) * r.w * image.channels);
-    }
-    return out;
-}
-
 ImageBuffer denoiseMap(const ImageBuffer& image, double noise, double amount) {
     const auto w = image.width, h = image.height;
     std::vector<double> summed(std::size_t(w + 1) * (h + 1), 0);
@@ -159,15 +122,43 @@ void finishImage(ImageBuffer stacked, const fs::path& directory, const DeepSkyWo
             for (std::size_t i = 3; i < stacked.pixels.size(); i += 4)
                 if (stacked.pixels[i] == roundedUnit) stacked.pixels[i] = 1.0F;
         }
-        auto rectangle = coverageRectangle(stacked, o.cropCoverage);
-        ensure(rectangle.w > 2ULL * o.cropInset + 15 && rectangle.h > 2ULL * o.cropInset + 15,
+        auto rectangle = detail::coverageRectangle(stacked, o.cropCoverage);
+        ensure(rectangle.width > 2ULL * o.cropInset + 15 && rectangle.height > 2ULL * o.cropInset + 15,
             "CoverageInsufficient", "No sufficiently large common-coverage rectangle; review registration and crop settings");
         rectangle.x += o.cropInset; rectangle.y += o.cropInset;
-        rectangle.w -= 2 * o.cropInset; rectangle.h -= 2 * o.cropInset;
-        result.cropX = rectangle.x; result.cropY = rectangle.y; result.cropWidth = rectangle.w; result.cropHeight = rectangle.h;
-        auto image = crop(stacked, rectangle);
-        if(independent) noise=crop(noise,rectangle);
-        stacked = {};
+        rectangle.width -= 2 * o.cropInset; rectangle.height -= 2 * o.cropInset;
+        result.cropX = rectangle.x; result.cropY = rectangle.y; result.cropWidth = rectangle.width; result.cropHeight = rectangle.height;
+        auto image = detail::crop(std::move(stacked), rectangle);
+        if (independent) noise = detail::crop(std::move(noise), rectangle);
+        if (!o.developEnabled) {
+            // Preserve the same product slots for project replay. The FITS copy
+            // contains cropped linear samples. The TIFF writer only encodes
+            // linear RGB as 16-bit sRGB, with no per-channel sky subtraction.
+            result.backgroundMaster = directory / "stack-cropped.fits";
+            result.developed = directory / "stack-preview.tiff";
+            emit("write", .95);
+            write(image, result.backgroundMaster);
+            // FITS in detector counts can lie entirely above the sRGB unit
+            // interval. Only when most covered pixels would be solid white,
+            // express the viewing copy in peak-relative units, equally for RGB.
+            std::size_t valid = 0, white = 0;
+            float peak = 1;
+            for (std::size_t i = 0; i < image.pixels.size(); i += image.channels) {
+                const auto* p = image.pixels.data() + i;
+                if ((image.channels == 4 && !(p[3] > 0)) || !std::isfinite(p[0]) ||
+                    !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
+                ++valid;
+                white += std::min({p[0], p[1], p[2]}) >= 1;
+                peak = std::max({peak, p[0], p[1], p[2]});
+            }
+            if (white > valid / 2 && peak > 1) {
+                result.development.whitePoint = peak;
+                for (std::size_t i = 0; i < image.pixels.size(); i += image.channels)
+                    for (int c = 0; c < 3; ++c) image.pixels[i + c] /= peak;
+            }
+            write(image, result.developed);
+            return;
+        }
         if (o.alignChannels) {
             const detail::StageScope channelTimer(detail::Stage::Channels);
             emit("align-color-channels", .87);
@@ -254,6 +245,17 @@ void finishImage(ImageBuffer stacked, const fs::path& directory, const DeepSkyWo
             auto reduced = BackgroundDenoiser().apply(image, blend, o.backgroundDenoiseStrength);
             ensure(reduced.ok, reduced.errorCode, reduced.message); image = std::move(reduced.image);
             if (o.saveDenoiseStages) write(image, directory / "stack-background-denoised.fits");
+        }
+        ensure(o.starRestoration >= 0 && o.starRestoration <= 1, "ArgumentInvalid", "Invalid star restoration strength");
+        if (o.starRestoration > 0) {
+            emit("star-restoration", .948);
+            auto q = o.quality;
+            q.measureStars = false;
+            const auto measured = SequenceQualityAnalyzer().sample(image, q);
+            if (measured.ok)
+                result.restoredFieldNodes = detail::restoreWideFieldStars(
+                    image, float(o.starRestoration), float(measured.noise), o.recoverStarWings);
+            if (o.saveDenoiseStages) write(image, directory / "stack-stars-restored.fits");
         }
         emit("develop", .95);
         result.development = AstroDevelop().apply(image, o.develop,
@@ -372,6 +374,9 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         ImageReadOptions readOptions;
         readOptions.raw = o.stack.raw; readOptions.raw.linearOutput = true;
         readOptions.raw.useGPU = o.gpuAcceleration && backend != ComputeBackend::CPU;
+        // Calibration inputs must retain the same decoder response as existing
+        // masters. Decide how to read lights after capturing their identities.
+        readOptions.raw.suppressSharpening = false;
         readOptions.fits.mode = FitsDecodeMode::Scientific;
         readOptions.fits.maskNonFinitePixels = true;
         readOptions.fits.debayer = o.stack.debayerFits;
@@ -434,10 +439,19 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
             guardReplay.reserve(inputs.size());
             for (std::size_t i = 0; i < inputs.size(); ++i) guardReplay.emplace_back(perFrame);
         }
+        auto* io = detail::currentStage.profile ? &detail::currentStage.profile->io : nullptr;
+        std::vector<unsigned char> readOnce(io ? inputs.size() : 0);
         const auto readLight = [&](std::size_t index) {
+            if (io) {
+                ++io->lightReads;
+                if (std::exchange(readOnce[index], 1)) ++io->repeatReads;
+            }
             const auto& path = result.frames[index].input;
-            if (!guardReplay.empty() && isFitsPath(path))
-                return detail::readAnalysisFits(path, readOptions.fits, guardReplay[index]);
+            if (!guardReplay.empty() && isFitsPath(path)) {
+                auto decoded = detail::readAnalysisFits(path, readOptions.fits, guardReplay[index]);
+                if (io && guardReplay[index].replayedLastRead()) ++io->guardHits;
+                return decoded;
+            }
             if (!calibrated) return codec.read(path, readOptions);
             if (isFitsPath(path)) return FitsCodec().read(path, readOptions.fits, &calibration);
             auto read = codec.read(path, readOptions);
@@ -449,10 +463,8 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         };
         const SequenceQualityAnalyzer analyzer;
         std::vector<fs::path> aligned(inputs.size());
-        const auto method = o.stack.method;
-        const bool directCache = method == StackMethod::WinsorizedSigmaClip || method == StackMethod::SigmaClip ||
-                                 method == StackMethod::Median || method == StackMethod::PercentileClip;
-        const bool streamSelected = !directCache && !o.sensorPattern && !o.cfaDrizzle;
+        const bool directCache = o.usesRegisteredCache();
+        const bool streamSelected = o.streamsSelectedFrames();
         const auto suffix = directCache ? ".f32" : ".fits";
         std::vector<detail::RegisteredFrame> registered(inputs.size());
         const bool assessNativeGrid = !alignFrames;
@@ -491,12 +503,21 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                                                              o.stack.normalizeBackground,
                                                              registered[index], resident, &cacheWriter);
                 if (resident && !registered[index].resident) resources.releaseRegistered(index);
+                if (io && r.ok) {
+                    if (registered[index].resident) ++io->residentFrames;
+                    else {
+                        ++io->spillFrames;
+                        io->spillSourceBytes += bytes;
+                        io->spillBytes += registered[index].packed ? registered[index].packed->offsets.back() : bytes;
+                    }
+                }
                 ensure(r.ok, r.errorCode, r.message);
             } else write(image, aligned[index]);
         };
         std::vector<ImageReadResult> decodedCache(inputs.size());
         const auto takeLight = [&](std::size_t i) {
             if (decodedCache[i].image.empty()) return readLight(i);
+            if (io) ++io->decodedHits;
             resources.releaseDecoded(i);
             return std::move(decodedCache[i]);
         };
@@ -538,7 +559,9 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
             }
             if(o.cfaDrizzle) detail::validateDrizzleSource(f.input, inputs.front());
             if(o.sensorPattern || independentNoise || o.cfaDrizzle || cacheSupported) {
+                const detail::StageScope digestStage(detail::Stage::InputHash);
                 f.sha256=fileSHA256(f.input);
+                if (io) io->hashedBytes += f.bytes;
                 if (o.sensorPattern || independentNoise || o.cfaDrizzle)
                     ensure(sourceDigests.insert(f.sha256).second,"DuplicateInput","Identical source bytes cannot be independent samples");
                 checkLight(i);
@@ -549,9 +572,14 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         // Identity capture precedes reuse and holds the same source versions through
         // the entire run. No cache-provided pathname is ever used to read a light.
         for (std::size_t i = 0; i < inputs.size(); ++i) prepareMeasurement(i);
+        // readLight uses the canonical path, whose extension may differ from
+        // a symlink supplied by the caller. Keep all calibrated runs unchanged.
+        readOptions.raw.suppressSharpening = o.darks.empty() && o.biases.empty() && o.flats.empty() &&
+            std::all_of(result.frames.begin(), result.frames.end(),
+                        [](const auto& frame) { return isRawPath(frame.input); });
         std::string cacheFingerprint;
         if (cacheSupported) {
-            try { cacheFingerprint = detail::analysisFingerprint(o, backend, result.frames, calibrationIdentities); }
+            try { cacheFingerprint = detail::analysisFingerprint(o, backend, readOptions.raw, result.frames, calibrationIdentities); }
             catch (const std::exception& e) {
                 cacheSupported = false;
                 result.analysisCacheStatus = "write-failed";
@@ -912,6 +940,7 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         std::vector<fs::path> selected;
         std::vector<std::size_t> selectedIndices;
         auto stackOptions = o.stack;
+        stackOptions.ensembleBackground = true;
         // Combining operates on registered float samples, independent of the
         // original codec/demosaic/calibration path. Keep warp promotion separate.
         const bool automaticCombine = backend == ComputeBackend::Automatic && inputs.size() >= 16 &&
@@ -924,6 +953,14 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         stackOptions.alignTranslation = stackOptions.alignSimilarity = stackOptions.alignAffine = stackOptions.alignDistortion = false;
         stackOptions.registration.refineSimilarityCentroids = false;
         stackOptions.alignmentReference.clear(); stackOptions.frameWeights.clear();
+        if (io && directCache) {
+            for (std::size_t i = 0; i < inputs.size(); ++i) {
+                const auto& frame = registered[i];
+                if (result.frames[i].assessment.selected || frame.resident || !frame.width) continue;
+                io->unselectedSpillBytes += frame.packed ? frame.packed->offsets.back() :
+                    std::uint64_t(frame.width) * frame.height * 4 * sizeof(float);
+            }
+        }
         const bool useDistortionWeights = o.stack.alignDistortion && o.stack.frameWeights.empty() &&
             o.stack.method != StackMethod::Maximum && o.stack.method != StackMethod::Minimum &&
             std::count_if(result.frames.begin(), result.frames.end(), [](const auto& f) {
@@ -939,7 +976,14 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                 stackOptions.frameWeights.push_back(frame.integrationWeight);
             } else if (useDistortionWeights) {
                 const auto& validation = frame.registration.distortionValidation;
-                const float blur = std::max(0.0F, std::max(validation.p90, validation.edgeP90) - .65F);
+                if (stackOptions.method == StackMethod::WinsorizedSigmaClip)
+                    stackOptions.fieldWeights.push_back(validation.confidence);
+                // With spatial weights, use measured patch shifts for the global
+                // penalty. Catalog centroids of elongated stars are noisy even
+                // for near-identical patches and can overweight the reference.
+                const float blur = validation.refined && stackOptions.method == StackMethod::WinsorizedSigmaClip
+                    ? std::max(0.F, std::max(validation.patchError, validation.edgePatchError) - .3F)
+                    : std::max(0.F, std::max(validation.p90, validation.edgeP90) - .65F);
                 if (!frame.reference && validation.patches) {
                     const float agreement = validation.edgePatches >= 20
                         ? std::min(validation.patchAgreement, validation.edgePatchAgreement) : validation.patchAgreement;
@@ -1024,8 +1068,29 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
             }
         }
         ensure(stacked.ok, stacked.errorCode, stacked.message);
+        if (io) io->peakRetainedBytes = resources.peakBytes();
         decodedCache.clear();
-        if (!o.cfaDrizzle) { result.master = directory / "stack-linear.fits"; write(stacked.image, result.master); }
+        if (!o.cfaDrizzle) {
+            result.master = directory / "stack-linear.fits";
+            write(stacked.image, result.master);
+            // The registration reference defines the untrimmed canvas. Export
+            // before background removal, cropping, display gains or stretching.
+            const auto mono = calibratedMonoIdentity(result.frames.front().input);
+            if (mono && std::all_of(result.frames.begin() + 1, result.frames.end(), [&](const auto& frame) {
+                    return calibratedMonoIdentity(frame.input) == mono;
+                })) {
+                std::optional<SolvedPanel> sky;
+                try { sky = readOptionalFitsWcs(result.frames[reference].input); }
+                catch (const std::invalid_argument&) {} // Unsupported WCS never becomes an assumed solution.
+                const detail::StageScope timer(detail::Stage::Write);
+                const auto science = directory / "stack-mono.fits";
+                const auto coverage = directory / "stack-mono-coverage.fits";
+                if (writeMonoStack(stacked.image, *mono, sky, result.selectedCount, science, coverage)) {
+                    result.monoMaster = science;
+                    result.monoCoverage = coverage;
+                }
+            }
+        }
         ImageBuffer noise;
         if(independentNoise) {
             std::ostringstream provenance;provenance<<std::setprecision(17);

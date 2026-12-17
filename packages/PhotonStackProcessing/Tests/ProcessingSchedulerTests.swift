@@ -102,4 +102,6 @@ private actor ExecutionOrder {
     #expect(Work(["artifacts", "detect"]) == .image)
     #expect(Work(["develop"]) == .image)
     #expect(Work(["ser-inspect"]) == .interactive)
+    #expect(Work(["review-preview"]) == .review)
+    #expect(Work(["spcc-preview"]) == .review)
 }

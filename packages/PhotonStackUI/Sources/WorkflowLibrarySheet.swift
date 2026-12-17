@@ -21,6 +21,7 @@ struct WorkflowLibrarySheet: View {
     @State private var ready = false
     @State private var busy = false
     @State private var error: String?
+    @State private var resume: WorkflowJournal.Resume?
     @State private var confirmDelete = false
     @State private var creating = false
     private var chinese: Bool { model.language == .simplifiedChinese }
@@ -35,6 +36,17 @@ struct WorkflowLibrarySheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     librarySection
+                    if !creating {
+                        HStack {
+                            Button(t("核验并继续原任务…", "Verify & resume a run…")) { chooseRun() }
+                                .disabled(locked).accessibilityIdentifier("workflow.resume")
+                            if batch.isRunning && selected == nil {
+                                Button(t("取消运行", "Cancel run")) { model.cancelCurrentTask() }
+                            }
+                            Text(t("打开上次输出目录，跳过已核验项。", "Open a run folder and skip verified results."))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                     if creating {
                         captureSection
                     }
@@ -64,6 +76,15 @@ struct WorkflowLibrarySheet: View {
             if selected?.combinesFrames == true { await model.loadDeepSkySchema() }
         }
         .onChange(of: selection) { _, _ in ready = false; checks = []; creating = false }
+        .confirmationDialog(t("继续原工作流？", "Resume this workflow?"),
+            isPresented: Binding(get: { resume != nil }, set: { if !$0 { resume = nil } }), presenting: resume) { run in
+            Button(t("核验并继续", "Verify & resume")) {
+                model.startReusableWorkflowBatch(batch, workflow: run.workflow, folders: run.journal.folders,
+                                                 output: run.root, resuming: true)
+            }
+        } message: { run in
+            Text("\(run.workflow.name) · \(run.items.count) " + t("项。核验原片、校准与成片摘要。失败或成片被改动的任务将另存重跑，原片变更时停止该项。", "jobs. Check sources, calibration and exports. Retry failed or edited exports in new folders. Changed inputs block their jobs."))
+        }
         .confirmationDialog(t("删除这个已保存的工作流？", "Delete this saved workflow?"), isPresented: $confirmDelete) {
             Button(t("删除工作流", "Delete workflow"), role: .destructive) {
                 guard let selected else { return }
@@ -170,25 +191,23 @@ struct WorkflowLibrarySheet: View {
 
     private func stepSummary(_ workflow: ReusableWorkflow) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            Label(workflow.combinesFrames ? t("整组堆栈 + 后期 · 每个文件夹生成一张结果", "Stack + finish · One result per folder") : t("逐张后期 · 每张照片生成独立结果", "Per-image finishing · One result per photo"),
-                  systemImage: workflow.combinesFrames ? "photo.stack" : "photo")
+            if workflow.steps.first?.isFITSReviewCopy == true {
+                Label(t("逐张 FITS 后期 · 只处理 FITS 文件", "Per-image finishing · FITS files only"), systemImage: "photo")
+            } else {
+                Label(workflow.combinesFrames ? t("整组堆栈 + 后期 · 每个文件夹生成一张结果", "Stack + finish · One result per folder") : t("逐张后期 · 每张照片生成独立结果", "Per-image finishing · One result per photo"),
+                      systemImage: workflow.combinesFrames ? "photo.stack" : "photo")
+            }
             ForEach(Array(workflow.steps.enumerated()), id: \.offset) { index, step in
                 DisclosureGroup("\(index + 1). \(step.title(chinese: chinese))") {
-                    ForEach((step.deepSkyValues ?? step.parameters).keys.sorted(), id: \.self) { key in
-                        HStack(alignment: .top) {
-                            let field = model.deepSkySchema?.fields.first { $0.key == key }
-                            Text(field.map { chinese ? $0.chineseLabel : $0.label }
-                                 ?? model.language.parameterTitle(key, kind: step.kind)).foregroundStyle(.secondary)
-                            Spacer()
-                            let value = (step.deepSkyValues ?? step.parameters)[key] ?? ""
-                            if field?.type == "bool" || ["true", "false"].contains(value) {
-                                Text(["on", "true"].contains(value) ? t("开启", "On") : t("关闭", "Off"))
-                            } else if let field, field.type == "choice" {
-                                Text(model.language.deepSkyChoiceTitle(value, field: field))
-                            } else {
-                                Text(model.language.parameterOption(value, key: key, kind: step.kind)).textSelection(.enabled)
-                            }
+                    if let decode = step.fitsReviewDecode {
+                        Group {
+                            LabeledContent(t("去马赛克", "Demosaic"), value: decode.debayer == "on" ? decode.demosaic : t("关闭", "Off"))
+                            LabeledContent(t("红绿蓝增益", "RGB gains"), value: decode.gains)
+                            LabeledContent(t("边缘", "Edges"), value: step.parameters["trimCoverage"] == "full"
+                                ? t("按新图裁去覆盖不足的区域", "Trim incomplete coverage on each target") : t("保留", "Keep"))
                         }.font(.caption)
+                    } else {
+                        parameterRows(step)
                     }
                 }
             }
@@ -198,6 +217,25 @@ struct WorkflowLibrarySheet: View {
                 Text(localizedWorkflowMessage($0)).font(.caption).foregroundStyle(.secondary)
             }
         }.padding(10).background(PhotonStackTheme.card, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func parameterRows(_ step: WorkflowStep) -> some View {
+        ForEach((step.deepSkyValues ?? step.parameters).keys.sorted(), id: \.self) { key in
+            HStack(alignment: .top) {
+                let field = model.deepSkySchema?.fields.first { $0.key == key }
+                Text(field.map { chinese ? $0.chineseLabel : $0.label }
+                     ?? model.language.parameterTitle(key, kind: step.kind)).foregroundStyle(.secondary)
+                Spacer()
+                let value = (step.deepSkyValues ?? step.parameters)[key] ?? ""
+                if field?.type == "bool" || ["true", "false"].contains(value) {
+                    Text(["on", "true"].contains(value) ? t("开启", "On") : t("关闭", "Off"))
+                } else if let field, field.type == "choice" {
+                    Text(model.language.deepSkyChoiceTitle(value, field: field))
+                } else {
+                    Text(model.language.parameterOption(value, key: key, kind: step.kind)).textSelection(.enabled)
+                }
+            }.font(.caption)
+        }
     }
 
     private func targetSection(_ workflow: ReusableWorkflow) -> some View {
@@ -236,6 +274,9 @@ struct WorkflowLibrarySheet: View {
             let failed = batch.items.filter { $0.status == .failed }.count
             Text(t("共 \(batch.items.count) 项 · 已完成 \(succeeded) · 失败 \(failed)", "\(batch.items.count) jobs · \(succeeded) completed · \(failed) failed"))
                 .font(.caption).foregroundStyle(.secondary)
+            if batch.reusedCount > 0 {
+                Text(t("已核验并跳过 \(batch.reusedCount) 项", "\(batch.reusedCount) verified and skipped")).font(.caption)
+            }
             ForEach(batch.items) { item in
                 HStack(alignment: .top) {
                     Image(systemName: item.status == .succeeded ? "checkmark.circle.fill" : item.status == .failed ? "exclamationmark.triangle" : "circle")
@@ -282,6 +323,16 @@ struct WorkflowLibrarySheet: View {
             do { try await action() } catch { self.error = error.localizedDescription }
         }
     }
+    private func chooseRun() {
+        #if os(macOS)
+        let panel = NativeFilePanels.makeImportFolderPanel(message: t("选择含 session.json 和 workflow.json 的上次运行目录。", "Choose a previous run containing session.json and workflow.json."))
+        guard panel.runModal() == .OK, let root = panel.url else { return }
+        perform {
+            let identity = try await model.workflowEngineIdentity()
+            resume = try await WorkflowJournal.open(root, engine: identity)
+        }
+        #endif
+    }
     private func chooseFolders() {
         #if os(macOS)
         if let urls = NativeFilePanels.workflowTargetFolders(message: t("选择一组或多组新目标照片所在的文件夹", "Select folders containing new target photos")) {
@@ -323,7 +374,11 @@ extension PhotonStackWorkspaceModel {
 
 extension WorkflowStep {
     func title(chinese: Bool) -> String {
-        if deepSkyValues != nil { return chinese ? "筛片 → 校准 → 配准 → 堆栈 → 深空后期" : "Analyze → calibrate → register → stack → develop" }
+        if let mode = fitsPreviewMode { return (chinese ? "16 位显示副本 · " : "16-bit display copy · ") + mode.title(chinese: chinese) }
+        if let values = deepSkyValues {
+            let stack = chinese ? "筛片 → 校准 → 配准 → 堆栈" : "Analyze → calibrate → register → stack"
+            return values["develop.enabled"] == "off" ? stack : stack + (chinese ? " → 深空后期" : " → develop")
+        }
         return (chinese ? AppLanguage.simplifiedChinese : .english).processingOperationName(kind)
     }
 }

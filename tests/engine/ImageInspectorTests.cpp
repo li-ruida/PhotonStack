@@ -5839,6 +5839,72 @@ void testAutoStretchExactOrderStatistics() {
     }
 }
 
+void testAutoStretchFractionalCoverage() {
+    struct Sample { double value, weight; };
+    const auto byValue = [](const Sample& a, const Sample& b) { return a.value < b.value; };
+    for (unsigned repeats : {1U, 87383U}) {
+        photonstack::ImageBuffer image;
+        image.height = 1;
+        image.channels = 4;
+        std::vector<Sample> values;
+        const auto add = [&](float value, float alpha) {
+            image.pixels.insert(image.pixels.end(), {value, value, value, alpha});
+            if (alpha > 1.e-6F)
+                values.push_back({value * .2126 + value * .7152 + value * .0722, alpha});
+        };
+        // Half the weight ends at the tied 3s. Interpolate to 6 for the
+        // background and across the corresponding exact split in the MAD.
+        for (unsigned i = 0; i < repeats; ++i) {
+            add(3, .75F); add(12, 1); add(1, .5F);
+            add(-8, .5F); add(3, .25F); add(6, 1);
+        }
+        // Above the 524288-sample parallel threshold even this tiny extra
+        // weight tips the median to 6. The next two pixels must not count.
+        if (repeats > 1) add(64, std::nextafter(1.e-6F, 1.F));
+        add(-100, 1.e-6F);
+        add(std::numeric_limits<float>::quiet_NaN(), 0);
+        image.width = static_cast<std::uint32_t>(image.pixels.size() / 4);
+
+        std::sort(values.begin(), values.end(), byValue);
+        double total = 0;
+        for (const auto& s : values) total += s.weight;
+        const auto median = [total](const auto& sorted) {
+            double sum = 0;
+            for (std::size_t i = 0; i < sorted.size(); ++i) {
+                sum += sorted[i].weight;
+                if (sum < total * .5) continue;
+                if (sum - total * .5 <= std::max(1., total) * 1.e-12 && i + 1 < sorted.size())
+                    return (sorted[i].value + sorted[i + 1].value) * .5;
+                return sorted[i].value;
+            }
+            return sorted.back().value;
+        };
+        const double background = median(values);
+        auto deviations = values;
+        for (auto& s : deviations) s.value = std::fabs(s.value - background);
+        std::sort(deviations.begin(), deviations.end(), byValue);
+        const double mad = median(deviations) * 1.4826;
+        for (float clip : {.75F, 1.F}) {
+            const photonstack::AutoStretchOptions options{.shadowsSigma = .65F, .targetBackground = .18F, .highlightClip = clip};
+            const float black = static_cast<float>(std::max(values.front().value, background - options.shadowsSigma * mad));
+            const double rank = clip * std::max(0., total - 1.);
+            double cumulative = 0;
+            float white = 0;
+            for (const auto& s : values) {
+                cumulative += s.weight;
+                if (cumulative > rank) { white = static_cast<float>(s.value); break; }
+            }
+            const double normalized = std::clamp((background - black) / (static_cast<double>(white) - black), .001, .999);
+            const double gamma = std::log(static_cast<double>(options.targetBackground)) / std::log(normalized);
+            const float mid = static_cast<float>(std::clamp(std::pow(.5, 1. / gamma), .001, .999));
+            const auto actual = photonstack::Stretch().estimateAuto(image, options);
+            assert(actual.blackPoint == black);
+            assert(actual.whitePoint == white);
+            assert(actual.midPoint == mid);
+        }
+    }
+}
+
 void testAutoStretch() {
     photonstack::ImageBuffer image;
     image.width = 5;
@@ -7489,7 +7555,7 @@ void testMosaicBuilderAutoAffineGeometry() {
     std::filesystem::remove(movingPath);
 }
 
-void testMosaicCorrectsCurvedOverlap() {
+void testMosaicCorrectsCurvedOverlap(bool shear = false) {
     photonstack::ImageBuffer reference;
     reference.width = 512;
     reference.height = 768;
@@ -7509,9 +7575,10 @@ void testMosaicCorrectsCurvedOverlap() {
             const float height = (y - 384) / 384;
             const float referenceX = x + 280 + 2.0F * height * height;
             const float peak = 0.35F + 0.65F * jitter();
-            addGaussianStar(reference, referenceX, y, peak);
+            const float referenceY = y + (shear ? .65F * height * (x - 116) / 110 : 0);
+            addGaussianStar(reference, referenceX, referenceY, peak);
             addGaussianStar(moving, x, y, peak);
-            expectedCenters.emplace_back(referenceX, y);
+            expectedCenters.emplace_back(referenceX, referenceY);
         }
     }
     photonstack::MosaicOptions options;
@@ -7521,6 +7588,7 @@ void testMosaicCorrectsCurvedOverlap() {
     const auto result = photonstack::MosaicBuilder().stitchHorizontal({reference, moving}, options);
     assert(result.ok);
     assert(!result.placements[1].residuals.empty());
+    if (shear) assert(result.placements[1].residuals.front().crossMax > 0);
     const auto& markers = result.placements[1].alignmentStars;
     assert(markers.size() >= 32);
     for (const auto& marker : markers) {
@@ -9896,6 +9964,7 @@ int main() {
     testStretchPreservesColorRatio();
     testAutoStretch();
     testAutoStretchExactOrderStatistics();
+    testAutoStretchFractionalCoverage();
     testParallelStretchMatchesSerialTiles();
     testCurves();
     testLocalContrast();
@@ -9917,6 +9986,7 @@ int main() {
     testMosaicBuilderAutoAlignment();
     testMosaicBuilderAutoAffineGeometry();
     testMosaicCorrectsCurvedOverlap();
+    testMosaicCorrectsCurvedOverlap(true);
     testMosaicBuilderAutoAffineExposureMatching();
     testMosaicBuilderAutoGridUsesAvailableNeighbors();
     testMosaicUsesLaterBridgePanel();

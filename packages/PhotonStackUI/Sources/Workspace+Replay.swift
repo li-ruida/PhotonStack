@@ -61,8 +61,12 @@ extension PhotonStackWorkspaceModel {
             progressScope?.update(lowerBound: histogramLowerBound, upperBound: 1)
             self.updateProgress(histogramLowerBound, message: self.language == .simplifiedChinese ? "更新直方图" : "Replay histogram")
             if appliedCount > 0 || replayPlan.anchorOperationID != nil {
+                // Copy creation and redo already save the original bookmark
+                // with its graph. Restoring the pixels adds no further edit.
+                let restoringCopy = enabledOperations.last?.isFITSReviewCopy == true &&
+                    self.previewOperationID == replayPlan.anchorOperationID
                 try await self.commitPreviewAfterHistogramRefresh(
-                    input,
+                    input, trackHistory: !restoringCopy && !self.editGraphNeedsReplay,
                     resetDetectedStarCount: false,
                     operationID: replayPlan.anchorOperationID ?? enabledOperations.last?.id
                 )
@@ -162,7 +166,8 @@ extension PhotonStackWorkspaceModel {
         _ operation: EditOperation,
         input: URL,
         mode: EditGraphReplayMode,
-        fingerprint: String? = nil
+        fingerprint: String? = nil,
+        returnScientificMaster: Bool = false
     ) async throws -> URL {
         if let invalidParameter = Self.invalidEditOperationParameterKey(in: operation) {
             throw EditGraphReplayError(
@@ -303,7 +308,7 @@ extension PhotonStackWorkspaceModel {
             return output
         case .stack:
             if operation.parameters["mode"] == "deepSkyRecipe", let recipe = operation.parameters["recipe"] {
-                if let reportPath = operation.parameters["report"], let outputPath = operation.parameters["output"],
+                if !returnScientificMaster, let reportPath = operation.parameters["report"], let outputPath = operation.parameters["output"],
                    let verified = try await processingService.reusableDeepSkyResult(
                     reportURL: URL(fileURLWithPath: reportPath), recipe: recipe,
                     output: URL(fileURLWithPath: outputPath), buildIdentity: cacheBuildIdentity, computeBackend: computeBackend,
@@ -322,7 +327,9 @@ extension PhotonStackWorkspaceModel {
                     stackWorkers: stackWorkerCount,
                     computeBackend: computeBackend
                 )
-                return URL(fileURLWithPath: report.developed)
+                // A portable display step consumes the new target's cropped
+                // FITS, exactly as visibleScientificMaster does on the canvas.
+                return URL(fileURLWithPath: returnScientificMaster ? report.backgroundMaster : report.developed)
             }
             return try await replayStackMacro(operation, mode: mode)
         case .drizzle:
@@ -446,6 +453,9 @@ extension PhotonStackWorkspaceModel {
             )
             return output
         case .stretch:
+            if operation.isFITSReviewCopy {
+                return try await replayFITSReviewCopy(operation, input: input)
+            }
             if operation.parameters["mode"] == "astro-v1" {
                 let output = makePreviewOutput(prefix: "replay-develop", extension: "tiff")
                 _ = try await processingService.develop(input: input, output: output,

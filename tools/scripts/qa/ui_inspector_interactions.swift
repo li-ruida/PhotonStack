@@ -507,6 +507,39 @@ func perform() throws {
           evidence: ["crop-before", "crop-expanded"], "Crop expands inside Basic while retaining its existing Exposure draft and source")
     try press("finish.tab.composition")
 
+    // Verify the native choice without writing a file or applying an edit.
+    try press("journey.next")
+    let choice = try observed("draft-export-choice")
+    let prompts = descendants(application).flatMap(labels)
+    let offersApply = prompts.contains(localized("Apply and export…", "应用并导出…"))
+    let offersCommitted = prompts.contains(localized("Export last applied version…", "导出已应用版本…"))
+    let offersReturn = prompts.contains(localized("Return to edits", "返回调整"))
+    try key(53)
+    let returned = try observed("draft-return")
+    check("draft-export-choice", offersApply && offersCommitted && offersReturn && inputUnchanged(choice, returned) &&
+          Double(numericField().map(value) ?? "") == 0.25, evidence: ["draft-export-choice", "draft-return"],
+          "Choose Apply, last applied, or Return. Escape retains the edit and input.")
+    try press("journey.next")
+    try press("export.committed")
+    try wait("format sheet after choosing committed image") { find("export.choose-destination") != nil }
+    let lastApplied = try observed("export-committed")
+    try key(53)
+    try wait("format sheet dismissed") { find("export.choose-destination") == nil }
+    let stillEditing = try observed("export-committed-return")
+    check("draft-export-committed", flag(lastApplied, "attachedSheet") && inputUnchanged(initial, stillEditing) &&
+          Double(numericField().map(value) ?? "") == 0.25,
+          evidence: ["export-committed", "export-committed-return"],
+          "Opening and cancelling the last-applied format sheet leaves pending edits on the same source.")
+
+    try press("finish.tab.advanced")
+    let guarded = try observed("draft-cross-tool")
+    try press("finish.resume")
+    let resumed = try observed("draft-resume")
+    check("draft-cross-tool", inputUnchanged(guarded, resumed) && Double(numericField().map(value) ?? "") == 0.25,
+          evidence: ["draft-cross-tool", "draft-resume"], "A draft on another tab can be resumed without losing its value.")
+    try press("finish.tab.advanced")
+    try press("finish.discard")
+
     // Search must retain @State inside the inline Develop editor, not merely
     // retain the currently selected tool enum. No processing action is applied.
     try press("finish.tab.advanced")
@@ -533,6 +566,7 @@ func perform() throws {
     if let brightness = labeledField(brightnessLabel) { try edit(brightness, text: originalBrightness) }
     try search("")
     try press("finish.tab.basic")
+    if find("finish.discard") != nil { try press("finish.discard") }
     try scrollInspector(1200)
     try replaceExposure("0.25")
 
@@ -653,6 +687,40 @@ func perform() throws {
     let final = try observed("final-restored")
     check("source-and-draft-restored", inputUnchanged(initial, final) && numericField().map(value) == originalExposure,
           evidence: ["initial", "final-restored"], "Interactions leave input/preview URLs unchanged and restore the original photo draft")
+
+    // Exercise a separate, reversible edit against the isolated QA fixture.
+    // Never choose a destination or save anything outside the QA working set.
+    try press("finish.tab.curves")
+    try edit(requireField("finish.curve.y"), text: "0.61")
+    let curve = try observed("curve-numeric")
+    try press("journey.next")
+    try press("export.apply-draft")
+    try wait("format sheet after applying curve") { find("export.choose-destination") != nil }
+    let applied = try observed("export-applied")
+    try key(53)
+    try wait("format sheet dismissed") { find("export.choose-destination") == nil }
+    try focusCanvas()
+    try key(6, flags: .maskCommand)
+    let undone = try observed("curve-undo")
+    try key(6, flags: [.maskCommand, .maskShift])
+    let redone = try observed("curve-redo")
+    check("curve-apply-export-history", inputUnchanged(initial, curve) && !inputUnchanged(curve, applied) &&
+          flag(applied, "attachedSheet") && inputUnchanged(initial, undone) && inputUnchanged(applied, redone),
+          evidence: ["curve-numeric", "export-applied", "curve-undo", "curve-redo"],
+          "Numeric curve editing commits before export settings. Canvas Cmd-Z and Shift-Cmd-Z restore both versions.")
+    let compareApplied = try compareButton()
+    guard let center = frame(compareApplied).map({ CGPoint(x: $0.midX, y: $0.midY) }) else {
+        throw DriverFailure(description: "Applied comparison needs a visible hold button")
+    }
+    try mouse(.leftMouseDown, at: center)
+    let reference = try observed("curve-committed-before")
+    try mouse(.leftMouseUp, at: center)
+    let released = try observed("curve-committed-after")
+    check("curve-matched-before", flag(reference, "showingOriginal") && !flag(released, "showingOriginal") &&
+          inputUnchanged(redone, reference) && inputUnchanged(redone, released) &&
+          near(pixelZoom(reference), pixelZoom(released)), evidence: ["curve-committed-before", "curve-committed-after"],
+          "Before and after use the same proxy geometry after applying and redoing a curve.")
+    try press("workspace.undo")
 }
 
 do { try perform() }

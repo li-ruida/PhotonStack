@@ -29,11 +29,17 @@ final class CalibrationBatchSession: ObservableObject {
         guard let directory, !busy else { return }
         perform { self.batch = try await self.library.inspectBatch(directory) }
     }
-    func create(at destination: URL) {
+    func create(at destination: URL, grouping: CalibrationStackGrouping, additional: [CalibrationStackSource]) {
         guard directory == nil, !busy, let source = launch.calibration, let expected = launch.expected else { return }
         perform {
-            self.batch = try await self.library.createBatch(calibration: source, expected: expected, destination: destination, backend: self.backend)
+            self.batch = try await self.library.createBatch(calibration: source, expected: expected, destination: destination, backend: self.backend, grouping: grouping, additional: additional)
             self.directory = destination
+        }
+    }
+    func append(_ additional: [CalibrationStackSource], grouping: CalibrationStackGrouping) {
+        guard let directory, let batch, !busy else { return }
+        perform {
+            self.batch = try await self.library.appendBatch(directory, expected: batch, additional: additional, grouping: grouping)
         }
     }
     func run() {
@@ -55,6 +61,9 @@ final class CalibrationBatchSession: ObservableObject {
 
 struct CalibrationBatchView: View {
     @StateObject private var model: CalibrationBatchSession
+    @Environment(\.calibrationWorkspace) private var workspace
+    @State private var showChannels = false
+    @State private var planning = false
     let chinese: Bool
     let openProject: (URL) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -74,6 +83,16 @@ struct CalibrationBatchView: View {
                 if let batch = model.batch {
                     Text(batch.complete ? t("全部分组已完成", "All groups complete") : batch.calibrated ? t("校准完成；可继续未完成的分组", "Calibration complete; unfinished groups can resume") : t("先完成校准，再准备分组", "Finish calibration before preparing groups"))
                         .accessibilityIdentifier("calibration.batch-summary")
+                    if batch.schema == 2 {
+                        Button(t("预演并追加观测夜…", "Review & add observing nights…")) { planning = true }
+                            .disabled(model.busy).accessibilityIdentifier("calibration.batch-append")
+                    }
+                    if let workspace, let root = model.directory, !CalibrationChannel.choices(in: batch).isEmpty {
+                        Button(t("配准并合成单色母片…", "Register & compose mono stacks…")) { showChannels = true }
+                            .accessibilityIdentifier("calibration.batch-channels")
+                            .disabled(model.busy || workspace.hasActiveProcessing)
+                            .sheet(isPresented: $showChannels) { CalibrationChannelSheet(directory: root, workspace: workspace) }
+                    }
                     List(batch.items) { item in
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
@@ -128,15 +147,29 @@ struct CalibrationBatchView: View {
                             .help(model.busy ? t("任务进行中", "A task is running") : model.batch == nil ? t("请先核对批处理记录", "Verify the batch journal first") : model.batch?.complete == true ? t("全部分组已完成", "All groups are complete") : t("运行或继续批处理（Return）", "Run or resume the batch (Return)"))
                     } else {
                         Spacer()
-                        Button(t("保存批处理…", "Save batch…")) {
-                            let panel = NSSavePanel(); panel.nameFieldStringValue = "Calibration batch"
-                            if panel.runModal() == .OK, let url = panel.url { model.create(at: url) }
+                        Button(t("预演并保存批处理…", "Review & save batch…")) {
+                            planning = true
                         }.disabled(model.busy).toolPrimaryAction().accessibilityIdentifier("calibration.batch-save")
                             .help(model.busy ? t("任务进行中", "A task is running") : t("保存批处理（Return）", "Save batch (Return)"))
                     }
                 }
             }
         }.task { model.load() }
+            .sheet(isPresented: $planning) {
+                if let batch = model.batch {
+                    CalibrationStackPlannerView(library: model.library, zh: chinese, sources: batch.sources, existing: batch) {
+                        model.append($1, grouping: $0)
+                    }
+                } else if let url = model.launch.calibration, let expected = model.launch.expected {
+                    CalibrationStackPlannerView(library: model.library, zh: chinese,
+                      sources: [.init(directory: url.path, jobSHA: expected.jobSHA)]) { grouping, additional in
+                        let panel = NSSavePanel(); panel.nameFieldStringValue = "Calibration batch"
+                        if panel.runModal() == .OK, let url = panel.url {
+                            model.create(at: url, grouping: grouping, additional: additional)
+                        }
+                    }
+                }
+            }
             .onDisappear { model.cancel() }.interactiveDismissDisabled(model.busy)
     }
     private func status(_ value: String) -> String {

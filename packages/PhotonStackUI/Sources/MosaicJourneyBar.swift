@@ -63,7 +63,7 @@ struct MosaicJourneyPresentation {
         case .importPanels: return false
         case .preview, .build: return !model.canRunMosaic
         case .finish: return !products.result && !model.isShowingMosaicResult
-        case .export: return (!products.result && !model.isShowingMosaicResult) || !model.canExportCurrentImage
+        case .export: return (!products.result && !model.isShowingMosaicResult) || !model.canRequestImageExport
         }
     }
 
@@ -93,7 +93,7 @@ struct MosaicJourneyPresentation {
             if products.result { chinese ? "查看拼接成片" : "Show full mosaic" }
             else { chinese ? "生成拼接成片" : "Build full mosaic" }
         case .finish: chinese ? "进入后期调整" : "Edit mosaic"
-        case .export: chinese ? "导出成片…" : "Export image…"
+        case .export: model.exportActionTitle
         }
     }
 
@@ -123,7 +123,7 @@ struct MosaicJourneyPresentation {
         case .preview: return chinese ? "计算低分辨率拼接预览，检查重叠区星点对齐。" : "Compute a preview to inspect star alignment in the overlap."
         case .build: return products.result ? (chinese ? "查看当前完整拼接成片。" : "Show the current full mosaic.") : (chinese ? "按当前天区和参数生成完整拼接。" : "Build the full mosaic with the current panels and settings.")
         case .finish: return chinese ? "调整拼接成片；保留原片。" : "Edit the mosaic while keeping the originals."
-        case .export: return chinese ? "导出当前拼接成片…" : "Export the current mosaic…"
+        case .export: return model.exportActionTitle + " · " + model.exportSourceTitle
         }
     }
 

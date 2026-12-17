@@ -9,7 +9,7 @@ struct SkyAnnotationControl: View {
         Button(model.language == .simplifiedChinese ? "天体标注与星表…" : "Deep-sky annotations…") { presented = true }
             .disabled(model.currentInputURL == nil || model.hasActiveProcessing)
                 .help(model.language == .simplifiedChinese ? "请先选择图像，并等待当前任务结束" : "Select an image and wait for the current task to finish").accessibilityIdentifier("sky-annotation.open")
-            .sheet(isPresented: $presented) { if let source = model.currentInputURL { SkyAnnotationView(source: source, chinese: model.language == .simplifiedChinese) } }
+            .sheet(isPresented: $presented) { if let source = model.visibleScientificMaster ?? model.currentInputURL { SkyAnnotationView(source: source, chinese: model.language == .simplifiedChinese) } }
     }
 }
 struct SkyAnnotationView: View {

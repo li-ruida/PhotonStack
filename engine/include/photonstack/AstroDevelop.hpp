@@ -35,6 +35,9 @@ struct AstroDevelopOptions {
     float whitePoint = 0; // Asinh normalization in physical units, zero estimates it.
     // Mix calibrated RGB in linear display light. False replays the earlier sRGB-code transfer.
     bool linearDisplayColor = true;
+    // Optional display-only S curve. Zero preserves previous recipes.
+    float skyContrast = 0;
+    bool operator==(const AstroDevelopOptions&) const = default;
 };
 struct AstroDevelopResult {
     bool ok = false;

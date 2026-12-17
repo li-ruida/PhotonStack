@@ -34,15 +34,13 @@ struct ProjectPackage: Codable {
     }
 
     private static func generation(_ file: URL) throws -> String {
-        let values = try FileManager.default.attributesOfItem(atPath: file.path)
-        guard values[.type] as? FileAttributeType == .typeRegular,
-              let inode = values[.systemFileNumber] as? NSNumber,
-              let bytes = values[.size] as? NSNumber,
-              let time = values[.modificationDate] as? Date else { throw JournalError.damagedRevision }
-        return "\(inode):\(bytes):\(time.timeIntervalSince1970.bitPattern)"
+        guard let version = FileVersionStamp(file.path, followSymlinks: false) else {
+            throw JournalError.damagedRevision
+        }
+        return "v2:" + version.reviewSignature
     }
 
-    private static func digest(_ file: URL) throws -> String {
+    static func digest(_ file: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         var hash = SHA256()
@@ -53,7 +51,7 @@ struct ProjectPackage: Codable {
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func productURL(_ source: String, folder: UUID, in root: URL) throws -> URL {
+    static func productURL(_ source: String, folder: UUID, in root: URL) throws -> URL {
         let name = URL(fileURLWithPath: source).lastPathComponent
         guard source.hasPrefix("/"), !name.isEmpty, name != ".", name != "..", !name.contains("/") else {
             throw JournalError.damagedRevision
@@ -71,8 +69,16 @@ struct ProjectPackage: Codable {
         let fm = FileManager.default
         let originals = Set(project.assets.map { $0.originalURL.standardizedFileURL.path })
         var files = Set<URL>()
+        // Preserve the relative layout of compound scientific results and
+        // their receipts. Unrelated edits often share one scratch directory.
+        // A new sibling there must not duplicate every previous revision.
+        var bundles = Set<String>()
+        func parentPath(_ file: URL) -> String { file.deletingLastPathComponent().standardizedFileURL.path }
         for artifact in project.artifacts where [.stackMaster, .editedImage, .mask, .meteorLayer, .starLayer].contains(artifact.kind) {
             files.formUnion(artifact.outputURLs)
+            if artifact.outputURLs.count > 1 || artifact.kind == .stackMaster {
+                bundles.formUnion(artifact.outputURLs.map(parentPath))
+            }
         }
         if let preview = project.workspaceState?.previewURL { files.insert(preview) }
         if let result = project.workspaceState?.lastResult { files.insert(result.previewURL) }
@@ -80,8 +86,12 @@ struct ProjectPackage: Codable {
         var auxiliary = Set<String>()
         if let report = project.deepSkySettings?.lastReport {
             let paths = [report.master, report.backgroundMaster, report.developed, report.rejectionHigh, report.rejectionLow]
-            auxiliary = Set(report.noiseReferencePaths + report.drizzlePaths + [report.sensorPatternReport ?? ""])
-            for path in paths + auxiliary where path.hasPrefix("/") { files.insert(URL(fileURLWithPath: path)) }
+            auxiliary = Set(report.noiseReferencePaths + report.drizzlePaths + report.monoPaths + [report.sensorPatternReport ?? ""])
+            for path in paths + auxiliary where path.hasPrefix("/") {
+                let file = URL(fileURLWithPath: path)
+                files.insert(file)
+                bundles.insert(parentPath(file))
+            }
         }
 
         // Keep original reports and reuse evidence byte-for-byte. Rewriting
@@ -92,6 +102,7 @@ struct ProjectPackage: Codable {
             let appReport = parent.appendingPathComponent("app-report.json")
             let receipt = parent.appendingPathComponent("app-result-reuse.json")
             if fm.fileExists(atPath: receipt.path) || previous?.products[receipt.path] != nil {
+                bundles.insert(parentPath(output))
                 evidence.insert(receipt)
                 evidence.insert(appReport)
             }
@@ -111,7 +122,10 @@ struct ProjectPackage: Codable {
             guard url.isFileURL, !originals.contains(url.standardizedFileURL.path) else { return false }
             return evidence.contains(url) || [.fits, .tiff, .png, .jpeg, .heif].contains(AssetKind.detect(from: url)) ||
                 (auxiliary.contains(url.path) && ["txt","json","csv"].contains(url.pathExtension.lowercased()))
-        }, by: { $0.deletingLastPathComponent().standardizedFileURL.path })
+        }, by: { url in
+            let parent = parentPath(url)
+            return bundles.contains(parent) ? parent : url.standardizedFileURL.path
+        })
 
         var prior: [String: (Product, URL)] = [:]
         for (path, product) in previous?.products ?? [:] {
@@ -121,6 +135,7 @@ struct ProjectPackage: Codable {
         }
         var products: [String: Product] = [:]
         for group in groups.values {
+            try Task.checkCancellation()
             var retained: [String: Product] = [:]
             var expectedDigests: [String: String] = [:]
             var inputs: [String: URL] = [:]
@@ -226,6 +241,8 @@ struct ProjectPackage: Codable {
             report.noiseReference = report.noiseReference.map(path)
             report.noiseReferenceManifest = report.noiseReferenceManifest.map(path)
             report.noiseReferenceInputs = report.noiseReferenceInputs.map(path)
+            report.monoMaster = report.monoMaster.map(path)
+            report.monoCoverage = report.monoCoverage.map(path)
             report.drizzleWeights = report.drizzleWeights.map(path)
             report.drizzleProvenance = report.drizzleProvenance.map(path)
             report.sensorPatternReport = report.sensorPatternReport.map(path)

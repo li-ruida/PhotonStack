@@ -78,6 +78,19 @@ struct MosaicSeamReportView: View {
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }.font(.caption).accessibilityIdentifier("mosaic.seams.final")
                 }
+                if let match = report.backgroundMatch {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(text("重叠区背景匹配 · \(match.degree) 阶 · \(match.cells) 格",
+                                  "Overlap background · degree \(match.degree) · \(match.cells) cells"))
+                            .font(.caption.weight(.medium))
+                        Text(text("留出区残差 RMS  ", "Held-out RMS  ") + number(match.constantRms[channel])
+                             + " → " + number(match.heldOutRms[channel]))
+                            .font(.caption.monospacedDigit())
+                        Text(text("分区验证通过。只在重叠区域对 RGB 加减相同的亮度值，保留原星光增益。",
+                                  "Spatial checks passed. Only the overlap receives a shared RGB offset. Stellar gains are unchanged."))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }.accessibilityIdentifier("mosaic.seams.background")
+                }
                 DisclosureGroup(text("实际应用的曝光校正", "Applied exposure corrections")) {
                     ForEach([pair.first, pair.second], id: \.self) { index in
                         Text("#\(index + 1) " + report.inputs[index]).font(.caption2).textSelection(.enabled)

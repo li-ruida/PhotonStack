@@ -234,6 +234,7 @@ std::vector<Binding> fields(DeepSkyWorkflowOptions& o) {
         {{"asinh", AstroToneCurve::Asinh}, {"rational", AstroToneCurve::Rational}});
     f.choice<bool>("develop.color-transfer", "Display color rendering", "显影色彩模式", "develop", o.develop.linearDisplayColor,
         {{"linear-light", true}, {"legacy-code", false}});
+    f.boolean("develop.enabled", "Develop after stacking", "堆栈后显影", "develop", o.developEnabled);
     f.boolean("develop.align-channels", "Automatic RGB channel alignment", "自动对齐 RGB 通道（可靠星点才启用）", "develop", o.alignChannels);
     f.boolean("develop.lock-denoise-stretch", "Use pre-denoise tone reference", "固定降噪前的色调参考", "develop", o.lockDenoiseStretch);
     f.numeric("develop.shadow-neutralization", "Low-SNR background color suppression", "低信噪比背景彩色抑制", "develop", o.develop.shadowNeutralization, 0, 1);
@@ -241,12 +242,16 @@ std::vector<Binding> fields(DeepSkyWorkflowOptions& o) {
     f.numeric("develop.red-gain", "Red gain", "红色增益", "develop", o.develop.gains[0], .1, 10);
     f.numeric("develop.green-gain", "Green gain", "绿色增益", "develop", o.develop.gains[1], .1, 10);
     f.numeric("develop.blue-gain", "Blue gain", "蓝色增益", "develop", o.develop.gains[2], .1, 10);
+    f.numeric("develop.sky-contrast", "Sky contrast", "星空对比度", "develop", o.develop.skyContrast, 0, 1);
     f.numeric("develop.background", "Display background", "显示背景亮度", "develop", o.develop.background, 0, .3);
     f.numeric("develop.sky-percentile", "Sky reference quantile (0.5 = median)", "背景参考分位数（0.5 为中位数）", "develop", o.develop.skyPercentile, .05, .5);
     f.numeric("develop.tone-scale", "Tone scale (0 auto)", "拉伸尺度（0 自动）", "develop", o.develop.toneScale, 0, 1000000000);
     f.numeric("develop.white-point", "Highlight reference (0 auto)", "高光参考（0 自动）", "develop", o.develop.whitePoint, 0, 1000000000);
     f.numeric("develop.brightness", "Brightness", "亮度", "develop", o.develop.brightness, .1, 10);
     f.numeric("develop.saturation", "Saturation", "饱和度", "develop", o.develop.saturation, 0, 2);
+    f.numeric("develop.star-restoration", "Directional star restoration", "星点拖线还原", "develop", o.starRestoration, 0, 1);
+    f.boolean("develop.star-wing-recovery", "Recover isolated stars with overlapping wings", "拖线还原时补处理边翼相交的孤立星",
+              "develop", o.recoverStarWings);
     f.numeric("develop.star-exposure", "Star exposure", "恒星曝光", "develop", o.develop.starExposure, .05, 1);
     f.numeric("develop.star-color-cleanup", "Stellar color-fringe suppression (0 off)", "星点彩边抑制（0 关闭）", "develop", o.develop.starColorCleanup, 0, 1);
     f.numeric("develop.star-threshold", "Bright-star threshold", "亮星阈值", "develop", o.develop.starPeakThreshold, 0, 1);
@@ -271,6 +276,7 @@ DeepSkyRecipe DeepSkyRecipe::parse(const std::string& text, const std::filesyste
     // An omitted decode field in an old recipe keeps its original algorithm.
     recipe.options.stack.fitsDemosaic = FitsDemosaic::Malvar;
     // Recipes saved before this display adjustment must replay identically.
+    recipe.options.developEnabled = true; // Old recipes always ran the finishing pipeline.
     recipe.options.develop.starColorCleanup = 0;
     recipe.options.develop.linearDisplayColor = false;
     auto bindings = fields(recipe.options);

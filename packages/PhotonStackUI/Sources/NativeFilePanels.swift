@@ -17,18 +17,18 @@ enum NativeFilePanels {
         return [.image] + fileTypes
     }
 
-    static func makeImportFilesPanel(message: String) -> NSOpenPanel {
+    static func makeImportFilesPanel(message: String, multiple: Bool = true) -> NSOpenPanel {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = true
+        panel.allowsMultipleSelection = multiple
         panel.allowedContentTypes = importFileContentTypes
         panel.message = message
         return panel
     }
 
-    static func importAssetURLs(message: String) -> [URL]? {
-        let panel = makeImportFilesPanel(message: message)
+    static func importAssetURLs(message: String, multiple: Bool = true) -> [URL]? {
+        let panel = makeImportFilesPanel(message: message, multiple: multiple)
         return panel.runModal() == .OK ? panel.urls : nil
     }
 

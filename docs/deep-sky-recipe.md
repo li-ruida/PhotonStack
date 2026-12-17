@@ -46,6 +46,20 @@ Reports identify complete star counting with `starCountEstimator: "deduplicated-
 
 5. A largest common-coverage rectangle, optional extra inset, polynomial and/or grid background correction, protected linear nonlocal and multiscale denoising, and astronomical development to a full-resolution 16-bit TIFF. There is no forced aspect ratio, fixed channel-curve chain or repeated star shrinking.
 
+### Directional star restoration
+
+`develop.star-restoration` sets the strength from 0 (disabled) to 1. The
+optional `develop.star-wing-recovery "on"` retries isolated stars whose faint
+outer wings overlap an already corrected patch. It leaves the first pass
+intact and skips candidates with a nearby secondary peak, overlapping core,
+invalid coverage or a conflicting destination. The strength still comes from
+the same slider. The Wide-field Milky Way starting profile selects 0.8 with
+recovery on. Omitting the switch or choosing `"off"` preserves earlier recipes.
+
+Both operations run before the display stretch. The original linear and
+calibrated mono stacks remain unchanged. Use the unmodified linear data for
+photometry and optical PSF measurements.
+
 ### Channel alignment and low-SNR display color
 
 New projects and generated recipes use `develop.color-transfer "linear-light"` for display development. It applies color in linear RGB before encoding the displayed channels. Saved version-1 recipes, project settings and reusable workflows that predate this field retain `legacy-code` for historical rendering. To use the new mode on an existing result, open **Color & development → Display color rendering → Linear light (default)** and choose **Reprocess master**. The setting affects the developed image and can reuse the existing scientific stack and frame assessment.

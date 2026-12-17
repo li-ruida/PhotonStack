@@ -91,15 +91,9 @@ public enum PendingProcessingInterruption: Equatable, Sendable {
 }
 
 public struct PreviewCacheCleanupPlan: Equatable, Sendable {
-    public let fileCount: Int
+    public var fileCount: Int { versions.count }
     public let totalBytes: Int64
-    let fileURLs: [URL]
-
-    init(fileURLs: [URL], totalBytes: Int64) {
-        self.fileURLs = fileURLs
-        self.fileCount = fileURLs.count
-        self.totalBytes = totalBytes
-    }
+    let versions: [URL: FileVersionStamp]
 }
 
 struct PreviewCacheReceipt: Codable {
@@ -237,6 +231,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             let assetsChanged = oldValue.id != project.id || oldValue.assets != project.assets
             if assetsChanged {
                 library.invalidateAssets()
+                invalidateAssetAvailability()
             }
             if assetsChanged || oldValue.mosaicWorkflow != project.mosaicWorkflow ||
                 oldValue.template != project.template || oldValue.mosaicPanelOrder != project.mosaicPanelOrder {
@@ -254,6 +249,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         set { library.selectedAssetID = newValue }
     }
     @Published public internal(set) var parameters: ProcessingParameters
+    @Published var fitsMode: FITSPreviewMode = .neutral
+    @Published var spectralMode: FITSPreviewMode = .spectral
     @Published public var language: AppLanguage
     @Published public var selectedTemplate: ProjectTemplate
     @Published public var autosaveEnabled: Bool
@@ -405,6 +402,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     var pendingLayerOpacityAdjustment: LayerAdjustmentSession?
     var pendingLayerMaskAdjustment: LayerAdjustmentSession?
     var pendingAssetImportURLs: [URL] = []
+    var pendingExternalSelection: URL?
     var batchRegistrationCandidateIDs: Set<PhotonStackAsset.ID> = []
     private var progressObserver: NotificationObserverToken?
     var workerControls: WorkspaceWorkerControls { scene.controls }
@@ -419,6 +417,10 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     var mosaicQualityReportSourceURL: URL?
     let photoPreview = PhotoAdjustmentPreview()
     let photoDraft = PhotoAdjustmentDraft()
+    let adjustments = AdjustmentWorkspace()
+    @Published var pendingTool: AdjustmentTool?
+    @Published var committedExportChoice: PendingAdjustment?
+    var pendingFITSExportChoice: FITSExportChoice?
 
     func resetPhotoDraft() {
         photoDraft.cancelPicker()
@@ -429,6 +431,12 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     @Published private(set) var pendingPhotoInput: URL?
 
     func markPhotoDraft(for input: URL?) {
+        if let input {
+            guard input == currentInputURL, !photoDraft.settings.isNeutral,
+                  stageAdjustment(.photo(photoDraft.settings), source: input) else { return }
+        } else {
+            clearPendingValues(for: .photo)
+        }
         if pendingPhotoInput != input { pendingPhotoInput = input }
     }
 
@@ -437,14 +445,15 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     let interactiveCurve = InteractiveCurvePreview()
+    let liveTone = LiveTonePreview()
     var interactiveCurveURL: URL? { interactiveCurve.frame?.file }
     private var curvePreviewBaseInputURL: URL?
     private var curvePreviewReferenceHistogram: HistogramSnapshot?
     private var pendingCurvePreviewPoints: [CurveEditorPoint]?
     private var curvePreviewLoopID: UUID?
     let cacheBuildIdentity: String
-    let previewCacheSchemaVersion = "preview-cache-v4"
-    let previewCacheReceiptSchemaVersion = "preview-cache-receipt-v2"
+    let previewCacheSchemaVersion = "preview-cache-v5"
+    let previewCacheReceiptSchemaVersion = "preview-cache-receipt-v3"
     let artifactRemovalCacheRevision = "artifact-trails-v22-chromatic-beacon-foreground"
     static let maximumCurvePresetImportBytes: UInt64 = 4 * 1_024 * 1_024
     static let maximumImportedCurvePresetCount = 1_000
@@ -777,9 +786,15 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     public var canExportCurrentImage: Bool {
+        canRequestImageExport && ((pendingTool == nil && !hasPendingPhotoEdit && !liveTone.active &&
+                                   interactiveCurve.frame == nil) ||
+                                  (committedExportChoice != nil && committedExportChoice == adjustments.current))
+    }
+
+    var canRequestImageExport: Bool {
         // exportCanvasInputsAvailable already checks every visible layer,
         // mask and replay source. Only compute diagnostic names on export.
-        !isProcessing && !hasPendingPhotoEdit && !editGraphNeedsReplay &&
+        !isProcessing && !editGraphNeedsReplay &&
             !hasAmbiguousEditGraphProvenance && exportCanvasInputsAvailable &&
             exportBlockingMissingAsset == nil
     }
@@ -864,7 +879,24 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         }
     }
 
+    // Large libraries get a background snapshot for UI availability only.
+    // The export action always performs the authoritative dependency check.
+    var availabilityTask: Task<Void, Never>?
+    var availabilityGeneration = 0
+    var availabilityDate: ContinuousClock.Instant?
+    var allAssetsOnline: Bool?
+
     var exportBlockingMissingAsset: PhotonStackAsset? {
+        if project.assets.count >= 32 {
+            if availabilityDate.map({ $0.duration(to: .now) > .seconds(3) }) ?? true {
+                scheduleAssetAvailability()
+            }
+            if allAssetsOnline == true { return nil }
+        }
+        return verifiedExportBlockingAsset
+    }
+
+    var verifiedExportBlockingAsset: PhotonStackAsset? {
         // Completed stacks usually depend on the whole sequence. When every
         // original exists, no subset can contain a missing input. Recheck the
         // filesystem on every query. Missing files require exact ancestry so
@@ -1532,10 +1564,12 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         let proxy = operation.parameters["previewOutput"].flatMap {
             FileManager.default.fileExists(atPath: $0) ? URL(fileURLWithPath: $0) : nil
         }
+        history.beginBrowsing(from: currentPreviewHistoryState())
         cancelRawPreviewUpdate()
         activeLayerID = nil
-        setPreview(proxy ?? URL(fileURLWithPath: path), operationID: operation.id)
+        setPreview(proxy ?? URL(fileURLWithPath: path), trackHistory: false, operationID: operation.id)
         errorMessage = nil
+        synchronizeAdjustmentTarget()
         triggerAutosave()
     }
 
@@ -1576,6 +1610,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     public func startAutoStretchPreview() {
+        if pendingTool == .stretch { applyPendingAdjustment(); return }
         launch { await self.autoStretchPreview() }
     }
 
@@ -1648,6 +1683,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         preserveBrightness: Bool = true,
         protectBrightTargets: Bool = true
     ) {
+        if pendingTool == .background { applyPendingAdjustment(); return }
         launch {
             await self.backgroundPreview(
                 model: model,
@@ -1679,6 +1715,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     public func startNormalizePreview(targetBackground: Double, targetScale: Double) {
+        if pendingTool == .normalize { applyPendingAdjustment(); return }
         launch { await self.normalizePreview(targetBackground: targetBackground, targetScale: targetScale) }
     }
 
@@ -1699,6 +1736,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     public func startExportCurrentImage(to output: URL) {
+        guard validateExportVersion(), scene.available else { return }
         guard editGraphNeedsReplay == false else {
             errorMessage = localized(.editGraphNeedsReplay)
             return
@@ -1707,7 +1745,10 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             errorMessage = localized(.editGraphAmbiguousProvenance)
             return
         }
-        launch { await self.exportCurrentImage(to: output) }
+        launch(preservingPreview: true) {
+            defer { self.endExportChoice() }
+            await self.exportCurrentImage(to: output)
+        }
     }
 
     public func startExportProductManifestToDesktop() {
@@ -1780,6 +1821,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
 
     public func startApplyCurve() {
         guard canModifyProcessingConfiguration, !editGraphNeedsReplay else { return }
+        if pendingTool == .curve { applyPendingAdjustment(); return }
         cancelCurvePreviewTask()
         let inputOverride = currentInputURL == curvePreviewBaseInputURL ? curvePreviewBaseInputURL : nil
         let referenceHistogramOverride = curvePreviewReferenceHistogram
@@ -1802,9 +1844,10 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             return
         }
         if curvePreviewBaseInputURL != currentInputURL { cancelCurvePreview() }
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL() else {
             return
         }
+        guard stageAdjustment(.curve(points, parameters.curveChannel), source: input) else { return }
         if curvePreviewBaseInputURL == nil {
             curvePreviewBaseInputURL = input
             curvePreviewReferenceHistogram = curveReferenceHistogram ?? histogram
@@ -1871,7 +1914,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
                     width: interactiveWidth,
                     points: normalizedPoints.count
                 )
-                guard currentInputURL == input else { return }
+                guard currentInputURL == input, validatePendingAdjustment() else { return }
                 let previous = interactiveCurveURL
                 interactiveCurve.frame = .init(input: input, image: image, file: fallbackFile)
                 if let previous { try? FileManager.default.removeItem(at: previous) }
@@ -1890,13 +1933,26 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
 
     @discardableResult
     public func cancelCurvePreview(restoreBasePreview: Bool = false) -> Bool {
+        if liveTone.active {
+            liveTone.cancel(self)
+            return true
+        }
         let baseInput = curvePreviewBaseInputURL
         guard baseInput != nil || curvePreviewTask != nil else { return false }
+        clearPendingValues(for: .curve)
         cancelCurvePreviewTask()
         curvePreviewBaseInputURL = nil
         curvePreviewReferenceHistogram = nil
         Task { await EngineCurvePreview.clearCachedSourceAsync() }
         return baseInput != nil
+    }
+
+    /// The inspector's reset only edits control points. Explicit history
+    /// navigation remains the way to remove previously applied curves.
+    func resetCurveControlPoints() {
+        guard canModifyWorkspaceProducts else { return }
+        if pendingTool == .curve { cancelCurvePreview() }
+        parameters.resetCurve()
     }
 
     public func resetCurveEditor() {
@@ -2191,7 +2247,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         guard hasActiveProcessing == false else {
             return false
         }
-        guard hasUnsavedChanges else {
+        guard hasUnsavedChanges || hasWorkspaceDrafts else {
             createProject(template: template, name: name, reuseCurrentAssets: reuseCurrentAssets)
             return true
         }
@@ -2205,7 +2261,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         guard hasActiveProcessing == false else {
             return
         }
-        guard hasUnsavedChanges else {
+        guard hasUnsavedChanges || hasWorkspaceDrafts else {
             startLoadProject(from: directory)
             return
         }
@@ -2218,7 +2274,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             pendingProcessingInterruption = .terminateApplication
             return false
         }
-        guard promptToSaveOnExit && hasUnsavedChanges else {
+        guard (promptToSaveOnExit && hasUnsavedChanges) || hasWorkspaceDrafts else {
             return true
         }
         pendingProjectTransition = .terminateApplication
@@ -2231,7 +2287,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             pendingProcessingInterruption = .closeWindow
             return false
         }
-        guard promptToSaveOnExit && hasUnsavedChanges else {
+        guard (promptToSaveOnExit && hasUnsavedChanges) || hasWorkspaceDrafts else {
             return true
         }
         pendingProjectTransition = .closeWindow
@@ -2257,7 +2313,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         case .terminateApplication:
             .terminateApplication
         }
-        guard promptToSaveOnExit && hasUnsavedChanges else {
+        guard (promptToSaveOnExit && hasUnsavedChanges) || hasWorkspaceDrafts else {
             return transition
         }
         pendingProjectTransition = transition
@@ -2601,6 +2657,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     func clearProjectTransientState() {
+        discardPendingAdjustment()
+        adjustments.parked.removeAll()
         currentResultBookmark = nil
         lastPerformance = nil
         // Interactive previews do not count as foreground processing. Invalidate
@@ -2789,6 +2847,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     public func startAstroDevelop(settings: AstroDevelopSettings) {
+        if pendingTool == .develop { applyPendingAdjustment(); return }
         launch { await self.astroDevelopPreview(settings: settings) }
     }
 
@@ -2824,6 +2883,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         guard canModifyProcessingConfiguration, let result = currentResultBookmark,
               currentResultURL != nil,
               !rejectUnavailableWorkspaceURL(result.previewURL, name: language == .simplifiedChinese ? "当前成片" : "Current result") else { return }
+        history.beginBrowsing(from: currentPreviewHistoryState())
         cancelRawPreviewUpdate()
         cancelMetadataRefresh()
         if let asset = project.assets.first(where: { $0.id == result.selectedAssetID }) {
@@ -2832,10 +2892,11 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         }
         activeLayerID = result.activeLayerID.flatMap { id in project.layers.contains(where: { $0.id == id }) ? id : nil }
         let needsReplay = result.needsReplay || result.graphFingerprint != currentResultGraphFingerprint()
-        setPreview(result.previewURL, operationID: result.operationID, canvasMode: result.canvasMode)
+        setPreview(result.previewURL, trackHistory: false, operationID: result.operationID, canvasMode: result.canvasMode)
         editGraphNeedsReplay = needsReplay
         rememberCurrentResult()
         errorMessage = nil
+        synchronizeAdjustmentTarget()
         triggerAutosave()
     }
 
@@ -2908,14 +2969,20 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         triggerAutosave()
     }
 
-    func launch(_ operation: @escaping @MainActor () async -> Void) {
+    func launch(preservingPreview: Bool = false, _ operation: @escaping @MainActor () async -> Void) {
         guard scene.available else { return }
-        cancelCurvePreview()
+        if !preservingPreview {
+            if adjustments.current != nil { parkAdjustment() }
+            else { cancelCurvePreview() }
+        }
         rawPreviewGeneration += 1
         rawPreviewTask?.cancel()
         rawPreviewTask = nil
         isRawPreviewUpdating = false
-        scene.launch(operation) { [weak self] in self?.importPendingAssetsIfPossible() }
+        scene.launch(operation) { [weak self] in
+            self?.importPendingAssetsIfPossible()
+            self?.synchronizeAdjustmentTarget()
+        }
     }
 
     func setPreview(
@@ -2929,7 +2996,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         layerPreviewGeneration += 1
         layerPreviewTask?.cancel()
         layerPreviewTask = nil
-        cancelCurvePreview()
+        if adjustments.current != nil { parkAdjustment() }
+        else { cancelCurvePreview() }
         if trackHistory {
             appendPreviewHistoryState()
         }
@@ -3086,6 +3154,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
 
     func clearPreviewHistory() {
         history.previews.removeAll()
+        history.forward.removeAll()
         pendingLayerOpacityAdjustment = nil
         pendingLayerMaskAdjustment = nil
     }
@@ -3096,6 +3165,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
 
     func currentPreviewHistoryState() -> PreviewHistoryState {
         PreviewHistoryState(
+            selectedAssetID: selectedAssetID,
             previewURL: previewURL ?? selectedAsset?.originalURL,
             previewOperationID: previewOperationID,
             editGraphNeedsReplay: editGraphNeedsReplay,
@@ -3111,13 +3181,17 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     @discardableResult
-    func restorePreviousPreviewState(command: String) -> Bool {
-        guard let previous = history.previews.popLast() else {
-            return false
-        }
+    func restorePreviousPreviewState(command: String, movingGraph: Bool = true, redo: Bool = false) -> Bool {
+        let state = movingGraph ? history.movePreview(redo: redo, current: currentPreviewHistoryState())
+                                : history.previews.popLast()
+        guard let previous = state else { return false }
 
         pendingLayerOpacityAdjustment = nil
         pendingLayerMaskAdjustment = nil
+        if let id = previous.selectedAssetID, selectedAssetID != id, let asset = asset(withID: id) {
+            selectedAssetID = id
+            restorePersistedRawOptions(for: asset)
+        }
         project.layers = previous.layers
         project.editGraph = previous.editGraph
         canvasMode = previous.canvasMode
@@ -3144,9 +3218,10 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         replaceMarkedPreview(nil)
         histogram = nil
         curveReferenceHistogram = nil
-        clearEditGraphHistory()
+        rememberCurrentResult()
         errorMessage = historyPreviewIsMissing ? localized(.missingWorkspaceSourceError) : nil
         commandOutput = command
+        synchronizeAdjustmentTarget()
         triggerAutosave()
         return true
     }
@@ -3155,7 +3230,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         history.clearEdits()
     }
 
-    func recordEditGraphUndoSnapshot() {
+    func recordEditGraphUndoSnapshot(includePreview: Bool = false) {
+        if includePreview { appendPreviewHistoryState() }
         history.record(currentEditGraphHistoryState())
     }
 

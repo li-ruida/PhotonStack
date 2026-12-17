@@ -65,10 +65,14 @@ def main():
         parser.add_argument('--'+key, type=Path, required=True)
     for key in ['profile-name', 'white-name', 'white-source', 'white-license', 'observation-date']:
         parser.add_argument('--'+key, required=True)
+    parser.add_argument('--mode', choices=('broadband', 'filtered'), default='broadband',
+                        help='Use filtered for an external passband curve. Only in-band stellar colors are calibrated.')
     filters = parser.add_mutually_exclusive_group(required=True)
     filters.add_argument('--filter', type=Path, help='One OSC_FILTER or OSC_LPF record in response JSON')
     filters.add_argument('--ideal-cutoff', nargs=2, type=float, metavar=('LOW_NM', 'HIGH_NM'), help='Explicit approximate top-hat, never treated as measured')
     args = parser.parse_args()
+    if args.mode == 'filtered' and not args.filter:
+        parser.error('--mode filtered requires --filter with a sampled OSC transmission curve')
     out = args.output_dir
     if out.exists():
         raise ValueError('Output directory must be new')
@@ -100,6 +104,12 @@ def main():
             raise ValueError('Select one common OSC filter curve')
         filter_curve = response_curve(records[0])
         assumption = 'Imported component curves; no measured full-system or atmospheric throughput is asserted.'
+        if args.mode == 'filtered':
+            if len(filter_curve[0]) < 3 or np.ptp(filter_curve[1]) == 0:
+                raise ValueError('Filtered mode requires a nonconstant sampled transmission curve')
+            assumption = (f'Filter SHA256 {hashes[str(args.filter.resolve())]}. ' + assumption +
+                          ' Only stellar colors within the filter passbands are calibrated.'
+                          ' Broadband colors and absolute flux cannot be recovered.')
     else:
         low, high = args.ideal_cutoff
         if not (math.isfinite(low) and math.isfinite(high) and 336 <= low < high <= 1020):
@@ -173,7 +183,7 @@ def main():
     aggregate = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
     source_note = f'Sensor SHA256 {sha(args.sensor)}; ' + assumption + ' OEM source: ' + str(sources[0]['dataSource'])
     license_note = f'External user response data; original license SHA256 {sha(args.response_license_file)}; retain response-source-license.txt from this import.'
-    profile = 'PhotonStack-SpectralProfile-1\n'+' '.join(quote(x) for x in [args.profile_name, 'broadband', 'approximate', source_note, license_note])+'\n'
+    profile = 'PhotonStack-SpectralProfile-1\n'+' '.join(quote(x) for x in [args.profile_name, args.mode, 'approximate', source_note, license_note])+'\n'
     for band in bands:
         profile += str(len(band))+'\n'+''.join(curve_text(x, y) for x, y in band)
     white_source = f'{args.white_source}; SHA256 {sha(args.white_calspec)}; ANGSTROMS/FLAM converted to nm/W m^-2 nm^-1.'
@@ -190,6 +200,10 @@ def main():
     manifest = dict(schema=1, inputs=hashes, inputManifestSHA256=aggregate, observationDate=args.observation_date,
                     epoch=epoch, responseMetadata=sources, responseAssumption=assumption, skipped=skipped,
                     references=len(rows), note='Native spcc validates curves and photometry again. No physical response accuracy is inferred.')
+    if args.mode == 'filtered':
+        manifest['mode'] = args.mode
+        manifest['filterMetadata'] = {k: records[0].get(k) for k in ['name', 'type', 'dataQualityMarker', 'dataSource']}
+        manifest['filterSHA'] = hashes[str(args.filter.resolve())]
     out.mkdir(parents=True)
     try:
         (out/'profile.txt').write_text(profile)

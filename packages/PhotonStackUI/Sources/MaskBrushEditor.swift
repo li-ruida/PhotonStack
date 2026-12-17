@@ -126,6 +126,7 @@ struct MaskBrushStrokeSampler: Equatable {
 }
 
 struct MaskBrushEditorSheet: View {
+    private enum Display: Hashable { case mask, overlay, reference }
     @ObservedObject var model: PhotonStackWorkspaceModel
     let layerID: ProcessingLayer.ID
     let maskURL: URL
@@ -139,8 +140,22 @@ struct MaskBrushEditorSheet: View {
     @State private var zoomScale = 1.0
 
     @State private var maskImage: CGImage?
+    @State private var referenceImage: CGImage?
+    @State private var overlayImage: CGImage?
+    @State private var display: Display = .mask
+    @State private var overlayOpacity = 0.55
+    @State private var session: MaskBrushSession?
+    @State private var saveTask: Task<Void, Never>?
+    @State private var saveError: String?
+    @State private var confirmDiscard = false
+    @State private var loadRevision = 0
     @State private var loading = true
     @State private var sourceSize = CGSize(width: 1, height: 1)
+    private var zh: Bool { model.language == .simplifiedChinese }
+    private var saving: Bool { saveTask != nil }
+    private var zoomLabel: String {
+        (zh ? "适配 ×" : "Fit ×") + zoomScale.formatted(.number.precision(.fractionLength(0...2)))
+    }
 
     init(model: PhotonStackWorkspaceModel, layerID: ProcessingLayer.ID, maskURL: URL) {
         self.model = model
@@ -151,7 +166,9 @@ struct MaskBrushEditorSheet: View {
 
     var body: some View {
         ToolSheetShell(id: "mask-brush", title: model.localized(.maskEditorTitle),
-                       size: .standard, chinese: model.language == .simplifiedChinese, onClose: { dismiss() }) {
+                       size: .standard, chinese: zh, busy: saving, onClose: {
+                           if strokeGroups.isEmpty { dismiss() } else { confirmDiscard = true }
+                       }) {
             HStack(spacing: 12) {
                 Picker(model.localized(.editLayerMask), selection: $mode) {
                     Label(model.localized(.maskBrushHide), systemImage: "paintbrush.pointed.fill")
@@ -177,6 +194,8 @@ struct MaskBrushEditorSheet: View {
 
                 Slider(value: $zoomScale, in: 1...8)
                     .frame(width: 100)
+                    .accessibilityLabel(zh ? "相对适配大小的倍率" : "Zoom relative to fit")
+                    .accessibilityValue(zoomLabel)
 
                 Button {
                     zoomScale = min(8, zoomScale * 1.25)
@@ -187,10 +206,10 @@ struct MaskBrushEditorSheet: View {
                 .help(zoomScale >= 8 ? (model.language == .simplifiedChinese ? "已达到最大缩放" : "At maximum zoom") : model.localized(.zoomIn))
                 .disabled(zoomScale >= 8)
 
-                Text("\(Int((zoomScale * 100).rounded()))%")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(width: 48, alignment: .trailing)
+                Button(zoomLabel) { zoomScale = 1 }
+                    .font(.caption.monospacedDigit()).buttonStyle(.plain)
+                    .frame(width: 74, alignment: .trailing)
+                    .help(zh ? "恢复适配窗口" : "Fit to window")
 
                 Button {
                     _ = strokeGroups.popLast()
@@ -211,6 +230,7 @@ struct MaskBrushEditorSheet: View {
                 .help(strokeGroups.isEmpty && activeSampler.visibleSegments.isEmpty ? (model.language == .simplifiedChinese ? "没有可清除的笔划" : "No strokes to clear") : model.localized(.resetMaskStrokes))
                 .disabled(strokeGroups.isEmpty && activeSampler.visibleSegments.isEmpty)
             }
+            .disabled(saving || loading)
         } content: {
             ToolSheetColumns {
             GeometryReader { proxy in
@@ -220,22 +240,12 @@ struct MaskBrushEditorSheet: View {
                     zoomScale: zoomScale
                 )
                 ScrollView([.horizontal, .vertical]) {
-                    ZStack {
-                        if let maskImage {
-                            Image(decorative: maskImage, scale: 1).resizable()
-                                .frame(width: geometry.imageRect.width, height: geometry.imageRect.height)
-                                .position(x: geometry.imageRect.midX, y: geometry.imageRect.midY)
-                        }
-                        CommittedBrushStrokes(groups: strokeGroups, geometry: geometry).equatable()
-                        Canvas { context, _ in
-                            draw(strokes: [], activeSegments: activeSampler.visibleSegments,
-                                 geometry: geometry, context: &context)
-                        }
-                    }
+                    brushCanvas(geometry)
                     .frame(width: geometry.canvasSize.width, height: geometry.canvasSize.height)
                     .photonStackCanvas()
                     .contentShape(Rectangle())
-                    .gesture(brushGesture(in: geometry))
+                    .gesture(brushGesture(in: geometry), including:
+                        saving || maskImage == nil || display == .reference ? .none : .all)
                 }
                 .photonStackCanvas()
                 .overlay {
@@ -246,6 +256,8 @@ struct MaskBrushEditorSheet: View {
             }
             } parameters: {
                 VStack(alignment: .leading, spacing: 16) {
+                    displayControls
+                    Divider()
                     ParameterRow(title: model.localized(.maskBrushSize), value: $brushSize,
                                  range: brushSizeRange, continuous: true,
                                  resetValue: min(max(min(sourceSize.width, sourceSize.height) * 0.025, 8), 160),
@@ -254,39 +266,153 @@ struct MaskBrushEditorSheet: View {
                                  range: 0.05...1, continuous: true, resetValue: 1,
                                  resetLabel: model.localized(.resetAction))
                 }
+                .disabled(saving || loading)
             }
         } footer: {
-            if !loading && maskImage == nil {
+            if let saveError {
+                StatusBanner(kind: .error, message: saveError, chinese: zh, onDismiss: { self.saveError = nil })
+            } else if !loading && maskImage == nil {
                 StatusBanner(kind: .error,
-                             message: model.language == .simplifiedChinese ? "无法读取蒙版：\(maskURL.lastPathComponent)" : "Could not read mask: \(maskURL.lastPathComponent)",
-                             chinese: model.language == .simplifiedChinese, details: maskURL.path)
+                             message: zh ? "无法读取蒙版或对应图层。请检查文件是否可用。" : "Check that the mask and layer files are available.",
+                             chinese: zh, details: maskURL.path)
             }
             HStack {
                 if loading { ProgressView().controlSize(.small) }
-                Spacer()
-                Button(model.localized(.saveAction)) {
-                    if model.applyMaskBrushEdits(strokeGroups.flatMap { $0 }, to: layerID) {
-                        dismiss()
-                    }
+                else if maskImage == nil {
+                    Button(zh ? "重新读取" : "Reload") { loadRevision += 1 }
+                } else if saving {
+                    ToolTaskStatus(title: zh ? "正在保存蒙版并合成图层…" : "Saving mask and rendering layers…",
+                                   chinese: zh) { saveTask?.cancel() }
+                } else {
+                    Text(zh ? "本次绘制 \(strokeGroups.count) 笔" : "New strokes · \(strokeGroups.count)")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
+                Spacer()
+                Button(saveError == nil ? model.localized(.saveAction) : (zh ? "重试保存" : "Retry save"), action: save)
                 .toolPrimaryAction()
-                .disabled(strokeGroups.isEmpty || maskImage == nil || !model.canModifyWorkspaceProducts)
+                .disabled(saving || strokeGroups.isEmpty || maskImage == nil || !model.canModifyWorkspaceProducts)
+                .accessibilityIdentifier("mask-brush.save")
                 .help(model.language == .simplifiedChinese
-                      ? "保存蒙版（Return）；需先绘制笔划且工作区可编辑"
-                      : "Save mask (Return); draw a stroke and wait until the workspace is editable")
+                      ? "绘制笔迹后按 Return 保存蒙版副本。"
+                      : "Draw a stroke and press Return to save a new mask.")
             }
         }
-        .task(id: maskURL) {
+        .interactiveDismissDisabled(saving || !strokeGroups.isEmpty)
+        .confirmationDialog(zh ? "放弃未保存的笔迹？" : "Discard unsaved strokes?",
+                            isPresented: $confirmDiscard, titleVisibility: .visible) {
+            Button(zh ? "放弃笔迹" : "Discard strokes", role: .destructive) { dismiss() }
+            Button(zh ? "继续编辑" : "Keep editing", role: .cancel) {}
+        }
+        .onDisappear { saveTask?.cancel() }
+        .task(id: loadRevision) {
             loading = true
-            let url = maskURL
-            let decoded = await Task.detached(priority: .userInitiated) { Self.loadImage(url) }.value
+            guard let opened = MaskBrushSession(model: model, layerID: layerID, maskURL: maskURL) else {
+                loading = false
+                return
+            }
+            let (decoded, reference, overlay) = await Task.detached(priority: .userInitiated) {
+                let image = Self.loadImage(opened.maskURL)
+                let layer = opened.canOverlay ? Self.loadImage(opened.referenceURL)?.0 : nil
+                let overlay = layer == nil ? nil : image.flatMap { LayerRenderer.brushOverlay($0.0) }
+                return (image, layer, overlay)
+            }.value
             guard !Task.isCancelled else { return }
-            if let (image, size) = decoded {
+            if let (image, size) = decoded, opened.matches(model) {
+                session = opened
                 maskImage = image
+                referenceImage = overlay == nil ? nil : reference
+                overlayImage = overlay
+                display = overlay == nil ? .mask : .overlay
                 sourceSize = size
                 brushSize = min(max(min(size.width, size.height) * 0.025, 8), 160)
             }
             loading = false
+        }
+    }
+
+    private func save() {
+        guard !saving, let session else { return }
+        saveError = nil
+        let strokes = strokeGroups.flatMap { $0 }
+        saveTask = Task {
+            let saved = await model.saveMaskBrushEdits(strokes, session: session)
+            saveTask = nil
+            if saved { dismiss() }
+            else if !Task.isCancelled {
+                saveError = model.errorMessage ?? (zh ? "蒙版未保存。笔迹已保留，可重试。" : "Mask save failed. Your strokes are available for retry.")
+            }
+        }
+    }
+
+    @ViewBuilder private var displayControls: some View {
+        if let session {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(session.layer.name).font(.headline).lineLimit(1).truncationMode(.middle)
+                Text("\(Int(sourceSize.width)) × \(Int(sourceSize.height)) px")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                if referenceImage != nil {
+                    Picker(zh ? "显示" : "Display", selection: $display) {
+                        Text(zh ? "叠加" : "Overlay").tag(Display.overlay)
+                        Text(zh ? "蒙版" : "Mask").tag(Display.mask)
+                        Text(zh ? "图层" : "Layer").tag(Display.reference)
+                    }.labelsHidden().pickerStyle(.segmented)
+                        .accessibilityIdentifier("mask-brush.display")
+                    if display == .overlay {
+                        ParameterRow(title: zh ? "叠加浓度" : "Overlay opacity", value: $overlayOpacity,
+                                     range: 0.1...1, continuous: true, resetValue: 0.55,
+                                     resetLabel: model.localized(.resetAction))
+                        Text(zh ? "红色标出蒙版白区。仅作绘制参照，反相、羽化与密度在合成时生效。"
+                             : "Red marks white mask areas. Inversion, feathering and density apply during compositing.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    } else if display == .reference {
+                        Text(zh ? "正在查看原图层。切回叠加或蒙版继续绘制。" : "Layer only. Switch to Overlay or Mask to paint.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text(zh ? "未获得能对齐的图层参照。仅显示蒙版。" : "No aligned layer reference available. Showing the mask only.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func brushCanvas(_ geometry: MaskBrushCanvasGeometry) -> some View {
+        let rect = geometry.imageRect
+        return ZStack {
+            if let referenceImage, display != .mask {
+                Image(decorative: referenceImage, scale: 1).resizable()
+                    .frame(width: rect.width, height: rect.height)
+                    .position(x: rect.midX, y: rect.midY)
+            }
+            if let maskImage, display == .mask {
+                ZStack {
+                    Image(decorative: maskImage, scale: 1).resizable()
+                        .frame(width: rect.width, height: rect.height)
+                        .position(x: rect.midX, y: rect.midY)
+                    CommittedBrushStrokes(groups: strokeGroups, geometry: geometry).equatable()
+                    Canvas { context, _ in
+                        draw(strokes: [], activeSegments: activeSampler.visibleSegments,
+                             geometry: geometry, context: &context)
+                    }
+                }
+                .clipShape(Path(rect))
+            } else if let overlayImage, display == .overlay {
+                Canvas { context, _ in
+                    context.clip(to: Path(rect))
+                    context.draw(Image(decorative: overlayImage, scale: 1), in: rect)
+                    for group in strokeGroups {
+                        for stroke in group {
+                            Self.draw(stroke: stroke, geometry: geometry, overlay: true, context: &context)
+                        }
+                    }
+                    for points in activeSampler.visibleSegments {
+                        let stroke = MaskBrushStroke(mode: mode, points: points, diameterFraction: diameterFraction,
+                                                    opacity: brushOpacity)
+                        Self.draw(stroke: stroke, geometry: geometry, overlay: true, context: &context)
+                    }
+                }
+                .opacity(overlayOpacity)
+            }
         }
     }
 
@@ -349,6 +475,7 @@ struct MaskBrushEditorSheet: View {
     fileprivate static func draw(
         stroke: MaskBrushStroke,
         geometry: MaskBrushCanvasGeometry,
+        overlay: Bool = false,
         context: inout GraphicsContext
     ) {
         guard stroke.points.isEmpty == false else {
@@ -356,7 +483,8 @@ struct MaskBrushEditorSheet: View {
         }
         let points = stroke.points.map(geometry.canvasPoint(for:))
         let diameter = geometry.displayDiameter(for: stroke.diameterFraction)
-        let color = stroke.mode == .reveal ? Color.white : Color.black
+        let color = overlay ? Color.red : (stroke.mode == .reveal ? Color.white : Color.black)
+        if overlay { context.blendMode = stroke.mode == .hide ? .destinationOut : .normal }
         if points.count == 1, let point = points.first {
             context.fill(
                 Path(ellipseIn: CGRect(

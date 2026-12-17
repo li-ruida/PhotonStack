@@ -22,7 +22,7 @@ public struct DeepSkyGraph: Sendable {
             switch key {
             case "selection.overrides": stage = .selection
             case "selection.measure-stars", "selection.sample-side": stage = .registration
-            case "develop.align-channels": stage = .channels
+            case "develop.enabled", "develop.align-channels": stage = .channels
             case "output.save-denoise-stages": stage = .output
             case "stack.method", "stack.normalize-background", "stack.median-mad",
                  "stack.sigma-low", "stack.sigma-high", "stack.iterations", "stack.percentile-low",
@@ -78,7 +78,7 @@ public struct DeepSkyGraph: Sendable {
 
     private static func isLegacyDefault(_ row: Substring) -> Bool {
         switch row {
-        case #"calibration.sensor-pattern "off""#, #"denoise.noise-model "scene""#,
+        case #"develop.enabled "on""#, #"calibration.sensor-pattern "off""#, #"denoise.noise-model "scene""#,
              #"develop.sky-percentile "0.5""#, #"develop.lock-denoise-stretch "off""#,
              #"develop.color-transfer "legacy-code""#, #"background.polynomial-degree "2""#:
             return true

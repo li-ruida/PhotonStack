@@ -133,7 +133,20 @@ public struct DeepSkySettings: Codable, Equatable, Sendable {
         values["stack.weights"] = current.map { byAsset[$0] ?? "1" }.joined(separator: ",")
     }
 
-    private static func calibrationPaths(_ text: String) -> [String]? {
+    package static func sourcePaths(inRecipe recipe: String) -> [String] {
+        guard recipe.hasPrefix("PHOTONSTACK_DEEP_SKY_RECIPE 1\n") else { return [] }
+        var paths = [String]()
+        for line in recipe.split(separator: "\n") {
+            guard let i = line.firstIndex(of: " ") else { continue }
+            let field = line[..<i]
+            guard ["input", "calibration.darks", "calibration.flats", "calibration.biases"].contains(String(field)),
+                  let fields = calibrationPaths(String(line[i...])), let value = fields.first else { continue }
+            paths += field == "input" ? [value] : calibrationPaths(value) ?? []
+        }
+        return paths.filter { $0.hasPrefix("/") }
+    }
+
+    package static func calibrationPaths(_ text: String) -> [String]? {
         var paths: [String] = [], path = "", inQuote = false, escaped = false
         for character in text {
             if escaped { path.append(character); escaped = false }
@@ -223,6 +236,11 @@ public struct DeepSkyReport: Codable, Equatable, Sendable {
     public var inputCount, selectedCount, referenceIndex: Int
     public var recipe, errorCode, message: String
     public var master, backgroundMaster, developed, rejectionLow, rejectionHigh: String
+    public var monoMaster: String? = nil
+    public var monoCoverage: String? = nil
+    public var monoPaths: [String] {
+        [monoMaster, monoCoverage].compactMap { $0 }.filter { !$0.isEmpty }
+    }
     public var drizzleWeights: String? = nil
     public var drizzleProvenance: String? = nil
     public var drizzleCoverage: [Double]? = nil
@@ -321,6 +339,12 @@ public struct DeepSkyReport: Codable, Equatable, Sendable {
         if !noiseReferencePaths.isEmpty || independentLuminanceNoise == true {
             guard !analysisOnly, noiseReferencePaths.count == 3,
                   frames.allSatisfy({ !$0.selected || $0.sha256?.count == 64 }) else {
+                throw DeepSkyRecipeError.invalidReport
+            }
+        }
+        if !monoPaths.isEmpty {
+            guard !analysisOnly, monoPaths.count == 2, drizzlePaths.isEmpty,
+                  monoPaths.allSatisfy({ $0.hasPrefix("/") }), monoMaster != monoCoverage else {
                 throw DeepSkyRecipeError.invalidReport
             }
         }

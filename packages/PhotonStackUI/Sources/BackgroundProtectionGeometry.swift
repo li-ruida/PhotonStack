@@ -3,6 +3,11 @@ import Foundation
 /// Recipe coordinates use pixel centers in the uncropped reference canvas.
 struct BackgroundProtectionEllipse: Equatable {
     var x, y, a, b, angle: Double
+
+    static func centered(in crop: CGRect) -> Self? {
+        guard !crop.isEmpty, !crop.isInfinite else { return nil }
+        return .init(x: crop.midX - 0.5, y: crop.midY - 0.5, a: crop.width * 0.15, b: crop.height * 0.15, angle: 0)
+    }
     var valid: Bool { [x, y, a, b, angle].allSatisfy { $0.isFinite && abs($0) < Double(Float.greatestFiniteMagnitude) } && a > 0 && b > 0 }
 
     func contains(_ point: CGPoint) -> Bool {

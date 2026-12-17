@@ -70,6 +70,8 @@ using MosaicProgressCallback = std::function<void(const MosaicProgress&)>;
 
 struct MosaicResidualKnot {
     float position, x, y;
+    // Optional transverse derivative, limited to the overlap and a small guard band.
+    float slopeX = 0, slopeY = 0, crossMin = 0, crossMax = 0;
 };
 
 struct MosaicPlacement {
@@ -106,10 +108,14 @@ struct MosaicOptions {
     bool seamDiagnostics = true;
     std::uint32_t columns = 1;
     std::uint32_t previewWidth = 0;
-    std::uint32_t alignmentWidth = 2000;
+    // Keep 2160-wide camera panels at native resolution; avoid a near-1:1
+    // copy of every panel solely for star detection.
+    std::uint32_t alignmentWidth = 2304;
     FitsDecodeMode fitsDecodeMode = FitsDecodeMode::Scientific;
     RegistrationOptions registration;
     MosaicProgressCallback progress;
+    // Replays of recipes recorded before spatial matching set this to false.
+    bool adaptiveBackground = true;
 };
 
 struct MosaicResult {

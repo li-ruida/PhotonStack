@@ -10,11 +10,6 @@ struct AstroDevelopControl: View {
     var body: some View {
         DisclosureGroup(isExpanded: $presented) {
             VStack(alignment: .leading, spacing: 6) {
-                DisclosureGroup(chinese ? "关于此方法" : "About this method") {
-                    Text(chinese ? "从线性 RGB 图像开始。先去除背景梯度，再显影。" : "Start with linear RGB data after background gradient removal.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }.font(.caption)
-
                 Picker(chinese ? "拉伸方式" : "Tone curve", selection: $settings.toneCurve) {
                     Text(chinese ? "保留高光层次" : "Preserve highlight detail").tag("asinh")
                     Text(chinese ? "增强中间调" : "Emphasize midtones").tag("rational")
@@ -42,9 +37,13 @@ struct AstroDevelopControl: View {
                     TextField(chinese ? "拉伸尺度" : "Tone scale", value: $settings.toneScale, format: .number)
                     TextField(chinese ? "高光参考值" : "Highlight reference", value: $settings.whitePoint, format: .number)
                 }.font(.caption)
+                TonePreviewStatus(preview: model.liveTone, model: model)
                 HStack {
                     Button(chinese ? "重置" : "Reset") { settings = AstroDevelopSettings() }
                     Spacer()
+                    Button(chinese ? "预览" : "Preview") {
+                        model.liveTone.request(.develop(settings), model: model)
+                    }
                     Button(chinese ? "应用" : "Apply") {
                         model.startAstroDevelop(settings: settings)
                     }.buttonStyle(.bordered)
@@ -57,6 +56,12 @@ struct AstroDevelopControl: View {
             Label(chinese ? "深空显影" : "Develop", systemImage: "sparkles.rectangle.stack")
                 .foregroundStyle(PhotonStackTheme.textSecondary)
         }
+        .onChange(of: settings) { _, value in
+            if presented { model.liveTone.request(.develop(value), model: model) }
+        }
+        .onAppear {
+            if case let .tone(.develop(values)) = model.adjustments.current?.values { settings = values }
+        }
         .accessibilityIdentifier("finish.inline.develop")
         .monospacedDigit()
         .help(applyHelp)
@@ -64,7 +69,7 @@ struct AstroDevelopControl: View {
 
 
     private var canApply: Bool {
-        model.canModifyProcessingConfiguration && model.canProcessCurrentInput
+        model.canModifyProcessingConfiguration && model.canProcessCurrentInput && !model.editGraphNeedsReplay
     }
     private var applyHelp: String {
         if !model.canModifyProcessingConfiguration { return chinese ? "任务进行中" : "A task is running" }

@@ -75,6 +75,28 @@ def generate(root, layout='mono', **replace):
 
 
 class NarrowbandProfile(unittest.TestCase):
+    def test_sampled_filter_is_integrated_once_and_cannot_be_stacked(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            p = root/'profile.txt'
+            transmission = ([365, 480, 500, 540, 620, 656, 700], [0, .1, .9, .04, .01, .85, 0])
+            base(p, [transmission]*3)
+            text = p.read_text().replace('"broadband"', '"filtered"')
+            p.write_text(text)
+            result = run('spcc-profile-inspect', '--profile', p)
+            self.assertEqual(result['profile']['mode'], 'filtered')
+            self.assertNotIn('narrowband', result['profile'])
+            self.assertIn('absolute flux', result['limitations'][0])
+            for c, r in enumerate(result['bands']):
+                self.assertAlmostEqual(r['whiteFlux'], 2*integrate([QE[c], transmission], 1), delta=1e-8)
+            generate(root, 'osc-dual', ok=False)
+            self.assertFalse((root/'osc-dual').exists())
+            p.write_text(text.replace('500 0.9', '500 0.8', 1))
+            run('spcc-profile-inspect', '--profile', p, ok=False)
+            base(p)
+            p.write_text(p.read_text().replace('"broadband"', '"filtered"'))
+            run('spcc-profile-inspect', '--profile', p, ok=False)
+
     def test_all_layouts_against_independent_polynomials_and_read_only_sources(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d); base(root/'profile.txt')

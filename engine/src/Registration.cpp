@@ -1101,12 +1101,24 @@ RegistrationResult matchDistortion(const ImageBuffer& reference, const ImageBuff
             if (wide.matches < options.minimumMatches || wide.validation.p90 > 2.5F || wide.validation.edgeP90 > 2.8F)
                 return std::nullopt;
             validateDistortionPatches(reference, moving, catalogs.referenceStars, wide.transform, wide.validation);
+            refinePatches(reference, moving, catalogs.referenceStars, wide);
             if (wide.validation.patchAgreement < .72F || wide.validation.edgePatchAgreement < .65F) return std::nullopt;
             return wide;
         };
         auto wide = verifiedFit(DistortionTransform{.global = seed.transform});
-        if (!wide && std::min(catalogs.referenceStars.size(), catalogs.movingStars.size()) >= 600) {
-            if (auto initial = bootstrapWideField(reference, moving, seed.transform)) wide = verifiedFit(*initial);
+        // A central cluster of good matches can hide an inaccurate edge warp.
+        // Try a field-wide seed for unresolved edges, then compare both fits
+        // on the same reserved patches before replacing an accepted solution.
+        if ((!wide || wide->validation.edgePatchError > .55F) &&
+            std::min(catalogs.referenceStars.size(), catalogs.movingStars.size()) >= 600) {
+            if (auto initial = bootstrapWideField(reference, moving, seed.transform)) {
+                auto trial = verifiedFit(*initial);
+                if (trial && (!wide || (trial->validation.patchError + .02F < wide->validation.patchError &&
+                    trial->validation.edgePatchError < wide->validation.edgePatchError &&
+                    trial->validation.patchAgreement >= wide->validation.patchAgreement - .003F &&
+                    trial->validation.edgePatchAgreement >= wide->validation.edgePatchAgreement - .003F)))
+                    wide = std::move(trial);
+            }
         }
         if (wide) {
             transform = std::move(wide->transform);

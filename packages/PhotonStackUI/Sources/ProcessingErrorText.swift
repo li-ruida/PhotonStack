@@ -28,6 +28,10 @@ extension PhotonStackWorkspaceModel {
                 if chinese, let code = diagnostic?.code {
                     switch code {
                     case "MemoryAllocationFailed": return "可用内存不足。请减少并发数或处理较少的帧后重试。"
+                    case "FitsMetadataUnsupported": return "当前坐标或元数据无法安全写入。若需保留所有文件头和扩展，请用 FITS 原样复制。\n" + (diagnostic?.message ?? "")
+                    case "FitsRangeUnsafe": return "原始数值转换会截断信号或无法显示有效像素。请改用显示范围，或先另存为科学 FITS 后检查原值导出。"
+                    case "FitsSourceChanged": return "输入 FITS 已更改。请重新打开导出面板检查范围。"
+                    case "SpectralExportRequired": return "请打开完整的 SPCC 校准结果再导出，避免丢失校准信息。"
                     case "OutputConflictsWithInput": return "输出位置与输入文件相同，请另选位置。"
                     case "ImageDimensionsMismatch": return "图像尺寸不一致。请检查参与处理的原片和校准帧。"
                     case "AlreadyCalibrated": return "这些亮场已经完成校准。请关闭暗场、偏置、平场及固定纹理校正，直接进行配准和堆栈。"

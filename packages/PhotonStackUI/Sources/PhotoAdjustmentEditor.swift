@@ -10,6 +10,7 @@ final class InteractiveCurvePreview: ObservableObject {
         let input: URL
         let image: CGImage?
         let file: URL?
+        var sourceSize: CGSize? = nil
     }
     @Published var frame: Frame?
 }
@@ -228,7 +229,9 @@ struct PhotoAdjustmentEditor: View {
             }
         }
         .onChange(of: PreviewRequest(input: input, settings: draft.settings, warnings: warnings, picking: draft.picking), initial: true) { _, request in
+            guard request.input == model.currentInputURL, request.settings == draft.settings else { return }
             model.markPhotoDraft(for: request.settings.isNeutral ? nil : request.input)
+            guard request.settings == draft.settings else { return }
             if (request.settings.isNeutral && request.warnings.isEmpty && !request.picking) || !PhotoAdjustments.supports(request.input) {
                 model.photoPreview.clear()
             } else {
@@ -243,7 +246,12 @@ struct PhotoAdjustmentEditor: View {
         .onChange(of: compositionExpanded) { _, expanded in
             if expanded { draft.cancelPicker() }
         }
-        .onDisappear { draft.cancelPicker(); model.photoPreview.clear() }
+        .onDisappear {
+            draft.cancelPicker()
+            if model.hasPendingPhotoEdit, let current = model.currentInputURL {
+                model.photoPreview.schedule(input: current, settings: draft.settings)
+            } else { model.photoPreview.clear() }
+        }
     }
 
     @ViewBuilder

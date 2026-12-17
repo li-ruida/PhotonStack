@@ -19,6 +19,7 @@ struct DeepSkyPreflight {
     std::optional<std::uint64_t> stackBufferBytes, assessmentSampleBytes, availableBytes;
     std::string destination;
     bool additionalSensorStorage = false;
+    bool streaming = false, monoProducts = false;
     std::vector<DeepSkyPreflightIssue> issues;
     std::string json() const;
 };

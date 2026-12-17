@@ -3,6 +3,12 @@ import PhotonStackAppCore
 import PhotonStackProcessing
 
 extension PhotonStackWorkspaceModel {
+    // Use the same transfer as reopening the FITS. Keep the full-size
+    // display copy at 16 bits for non-scientific exports.
+    private func scientificMosaicPreview(input: URL, output: URL) async throws -> ProcessingCommandResult {
+        try await makeDeepSkyReviewPreview(input: input, output: output, mode: fitsMode, fullPrecision: true)
+    }
+
     private func renderMosaicPreview(input: URL, output: URL, width: Int) async throws -> ProcessingCommandResult {
         var displayInput = input
         let isLinear = ["fit", "fits", "fts"].contains(input.pathExtension.lowercased())
@@ -12,7 +18,7 @@ extension PhotonStackWorkspaceModel {
         }
         defer { if isLinear { try? FileManager.default.removeItem(at: displayInput) } }
         if isLinear {
-            _ = try await processingService.develop(input: input, output: displayInput, settings: AstroDevelopSettings())
+            _ = try await scientificMosaicPreview(input: input, output: displayInput)
             try Task.checkCancellation()
         }
         return try await processingService.makePreview(input: displayInput, output: output, width: width,
@@ -113,6 +119,7 @@ extension PhotonStackWorkspaceModel {
                 alignment: self.parameters.mosaicAlignment,
                 blendMode: self.parameters.mosaicBlendMode,
                 exposureMatching: self.parameters.mosaicExposureMatching,
+                adaptiveBackground: self.parameters.mosaicAdaptiveBackground,
                 columns: self.parameters.mosaicColumns,
                 previewWidth: nil
             )
@@ -126,8 +133,7 @@ extension PhotonStackWorkspaceModel {
             progressScope?.update(lowerBound: 1.0 / 3.0, upperBound: 2.0 / 3.0)
             let previewResult: ProcessingCommandResult
             if scientific {
-                previewResult = try await self.processingService.develop(input: mosaicOutput, output: previewOutput,
-                                                                         settings: AstroDevelopSettings())
+                previewResult = try await self.scientificMosaicPreview(input: mosaicOutput, output: previewOutput)
             } else {
                 previewResult = try await self.renderMosaicPreview(input: mosaicOutput, output: previewOutput,
                                                                    width: self.parameters.previewWidth)
@@ -212,6 +218,7 @@ extension PhotonStackWorkspaceModel {
                 alignment: self.parameters.mosaicAlignment,
                 blendMode: self.parameters.mosaicBlendMode,
                 exposureMatching: self.parameters.mosaicExposureMatching,
+                adaptiveBackground: self.parameters.mosaicAdaptiveBackground,
                 columns: self.parameters.mosaicColumns,
                 previewWidth: self.parameters.mosaicPreviewWidth
             )
@@ -260,6 +267,9 @@ extension PhotonStackWorkspaceModel {
             in: operation,
             defaultValue: parameters.mosaicExposureMatching
         )
+        // Older histories predate the additive field. A change to the live
+        // toggle must never alter their replay or share a different cache key.
+        let adaptive = boolParameter("adaptiveBackground", in: operation, defaultValue: false)
         let columns = intParameter("columns", in: operation, defaultValue: parameters.mosaicColumns)
         let cacheURL = panels[0].originalURL
         let output = makeCachedPreviewOutput(
@@ -272,10 +282,12 @@ extension PhotonStackWorkspaceModel {
                 "alignment": alignment.rawValue,
                 "blend": blendMode.rawValue,
                 "exposureMatching": String(exposureMatching),
+                "adaptiveBackground": String(adaptive),
                 "columns": String(columns),
                 "panels": mosaicInputSignature(panels),
                 "width": mode == .preview ? String(parameters.previewWidth) : "full",
                 "replayMode": mode.cacheKey,
+                "display": mode == .preview ? fitsMode.displayCacheKey : "linear",
             ],
             extension: mode.scientificOutputExtension
         )
@@ -300,6 +312,7 @@ extension PhotonStackWorkspaceModel {
                 alignment: alignment,
                 blendMode: blendMode,
                 exposureMatching: exposureMatching,
+                adaptiveBackground: adaptive,
                 columns: columns,
                 previewWidth: mode == .preview ? parameters.previewWidth : nil
             )
@@ -380,6 +393,7 @@ extension PhotonStackWorkspaceModel {
             "alignment": parameters.mosaicAlignment.rawValue,
             "blend": parameters.mosaicBlendMode.rawValue,
             "exposureMatching": String(parameters.mosaicExposureMatching),
+            "adaptiveBackground": String(parameters.mosaicAdaptiveBackground),
             "columns": String(parameters.mosaicColumns)
         ]
     }
@@ -392,7 +406,10 @@ extension PhotonStackWorkspaceModel {
         let preview = mosaicQualityReportSourceURL == makeCachedMosaicPreviewOutput(for: panels, signature: signature).standardizedFileURL
         guard let recorded = operation?.parameters else { return (preview, false) }
         guard recorded["panelIDs"] == panels.map(\.id.uuidString).joined(separator: ","),
-              mosaicStitchParameters.allSatisfy({ recorded[$0.key] == $0.value }) else { return (preview, false) }
+              mosaicStitchParameters.allSatisfy({
+                  let prior = recorded[$0.key] ?? ($0.key == "adaptiveBackground" ? "false" : nil)
+                  return prior == $0.value
+              }) else { return (preview, false) }
         if recorded["panelSignature"] == signature { return (preview, true) }
         // Legacy UI state can recognize its old generation key. New render
         // requests always use the current graph and verify the panel receipt.
@@ -411,6 +428,6 @@ extension PhotonStackWorkspaceModel {
     private func makeCachedMosaicPreviewOutput(for panels: [PhotonStackAsset], signature: String? = nil) -> URL {
         let graph = mosaicGraph(signature: signature ?? mosaicInputSignature(panels))
         return makeCachedPreviewOutput(prefix: "mosaic-preview", input: panels.first?.originalURL ?? previewDirectory,
-                                       parameters: ["node": graph.previewKey])
+                                       parameters: ["node": graph.previewKey, "display": fitsMode.displayCacheKey])
     }
 }

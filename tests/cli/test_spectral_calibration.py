@@ -75,6 +75,168 @@ def calibrate(root, name='result', *options, ok=True):
 
 
 class SpectralCalibration(unittest.TestCase):
+    def test_component_filter_scope_survives_review_and_replay(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            fixture(root)
+            profile = root/'profile.txt'
+            lines = profile.read_text().splitlines()
+            lines[1] = lines[1].replace('"broadband"', '"filtered"')
+            # This curve transmits the complete analytic fixture unchanged.
+            for index in (10, 6, 2):
+                lines[index] = '2'
+                lines[index+4:index+4] = ['4', '350 0', '400 1', '700 1', '750 0']
+            profile.write_text('\n'.join(lines)+'\n')
+            report = calibrate(root)['report']
+            self.assertTrue(report['fit']['valid'])
+            self.assertEqual(report['profile']['mode'], 'filtered')
+            self.assertIn('absolute flux', report['limitations'][-1])
+            result = root/'result'
+            preview = run('review-preview', '--input', result/'calibrated.fits', '--fits-preview', 'spectral',
+                          '--output', root/'filtered.tiff')
+            self.assertEqual(preview['spcc']['mode'], 'filtered')
+            self.assertEqual(preview['spcc']['limitations'], report['limitations'][-1:])
+            run('spcc-replay', '--recipe', result/'recipe.txt', '--output-dir', root/'replay')
+            self.assertEqual(sha(result/'report.json'), sha(root/'replay/report.json'))
+
+    def test_spectral_review_preserves_the_verified_calibration(self):
+        with tempfile.TemporaryDirectory(prefix='spectral review ') as d:
+            root = Path(d)
+            _, bands = fixture(root)
+            report = calibrate(root)['report']
+            master = root/'result/calibrated.fits'
+            original = sha(master)
+            args = ['review-preview', '--input', master, '--fits-preview', 'spectral', '--preview-depth', '16']
+            output = root/'review.tiff'
+            result = run(*args, '--output', output)
+            self.assertEqual(result['appliedMode'], 'spectral')
+            self.assertTrue(result['stretched'] and result['hasIncompleteCoverage'])
+            self.assertGreater(result['skyCells'], 0)
+            self.assertEqual(result['stellarGains'], [1, 1, 1])
+            self.assertEqual(result['redShift'], [0, 0])
+            self.assertEqual(result['blueShift'], [0, 0])
+            self.assertEqual(result['stellarCorrections'], 0)
+            self.assertEqual(result['stellarReferences'], 0)
+            spcc = result['spcc']
+            for key in ['training', 'validation', 'gains']:
+                self.assertEqual(spcc[key], report['fit'][key])
+            self.assertEqual(spcc['profileName'], report['profile']['name'])
+            self.assertEqual(spcc['quality'], report['profile']['quality'])
+            self.assertEqual(spcc['whiteName'], report['profile']['whiteName'])
+            self.assertEqual(spcc['sourceSHA'], report['sourceSHA'])
+            self.assertEqual(spcc['profileSHA'], report['profile']['sha'])
+            self.assertEqual(spcc['catalogSHA'], report['catalog']['sha'])
+            self.assertEqual(spcc['calibratedSHA'], original)
+            for command, name in [('spcc-preview', 'original.tiff'), ('spcc-export', 'linear.fits')]:
+                other = run(command, '--recipe', master.parent/'recipe.txt', '--output', root/name)
+                self.assertEqual(other['spcc'], spcc)
+            w, h, n, pixels = tiff16(output)
+            self.assertEqual((w, h, n), (360, 360, 4))
+            self.assertAlmostEqual(pixels[7] / 65535, .25, delta=1/65535)
+            # A flat spectrum is the fixture's white reference. The
+            # unequal sky pedestals should not tint this calibrated star.
+            center = (160*w+160)*n
+            star = pixels[center:center+3]
+            self.assertGreater(min(star), 16000)
+            self.assertLess(max(star) - min(star), 1200)
+            # Compare red and blue stars with independent band integrals
+            # after inverting the display transfer. A second white balance
+            # or a common desaturation would fail even if white stayed grey.
+            for x, y, a, b in [(40, 320, 1, 1.35), (320, 40, 1.35, 1)]:
+                i = (y*w+x)*n
+                rgb = [((code/65535 + .055)/1.055)**2.4 for code in pixels[i:i+3]]
+                model = [integral(a, b, *band)/integral(2, 2, *band) for band in bands]
+                for channel in (0, 2):
+                    self.assertAlmostEqual(rgb[channel]/rgb[1], model[channel]/model[1], delta=.001)
+            trimmed = run(*args, '--output', root/'trimmed.tiff', '--trim-coverage', 'full')
+            self.assertEqual(trimmed['coverageCrop'], {'x': 0, 'y': 1, 'width': w, 'height': h-1})
+            self.assertEqual(trimmed['spcc'], spcc)
+            self.assertEqual(tiff16(root/'trimmed.tiff')[3], pixels[w*n:])
+            ordinary = run('review-preview', '--input', master, '--fits-preview', 'neutral',
+                           '--output', root/'neutral.tiff')
+            self.assertEqual(ordinary['appliedMode'], 'neutral')
+            self.assertNotIn('spcc', ordinary)
+            self.assertEqual(sha(master), original)
+            intact = sha(output)
+            run(*args, '--output', output, ok=False)
+            self.assertEqual(sha(output), intact)
+
+    def test_structure_keeps_the_bound_response_and_avoids_a_second_fit(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            fixture(root)
+            report = calibrate(root)['report']
+            src = root/'source.fits'
+            master = root/'result/calibrated.fits'
+            original = sha(master)
+            def render(source, mode, ok=True):
+                return run('review-preview', '--input', source, '--fits-preview', mode, '--preview-depth', '16',
+                           '--output', root/(mode+'.tiff'), ok=ok)
+            render(src, 'spectral-structure', ok=False)
+            render(master, 'structure', ok=False)
+            ordinary = render(src, 'structure')
+            self.assertEqual(ordinary['appliedMode'], 'structure')
+            self.assertNotIn('spcc', ordinary)
+            preview = render(master, 'spectral-structure')
+            self.assertEqual(preview['appliedMode'], 'spectral-structure')
+            self.assertEqual(preview['spcc']['gains'], report['fit']['gains'])
+            self.assertEqual(preview['spcc']['calibratedSHA'], original)
+            self.assertEqual(preview['stellarGains'], [1,1,1])
+            self.assertEqual(preview['stellarReferences'], 0)
+            self.assertEqual(preview['redShift'], [0,0])
+            self.assertEqual(preview['blueShift'], [0,0])
+            self.assertEqual(sha(master), original)
+            self.assertEqual(tiff16(root/'spectral-structure.tiff')[:2], (360,360))
+            for mode, source, current in [('structure', src, ordinary), ('spectral-structure', master, preview)]:
+                self.assertEqual(current['renderVersion'], 4)
+                args = ['review-preview', '--input', source, '--fits-preview', mode, '--preview-depth', '16']
+                outputs = {}
+                for version in (2, 3, 4):
+                    path = root/f'{mode}-v{version}.tiff'
+                    result = run(*args, '--render-version', version, '--output', path)
+                    self.assertEqual(result['renderVersion'], version)
+                    self.assertEqual(result.get('spcc'), current.get('spcc'))
+                    outputs[version] = sha(path)
+                self.assertEqual(outputs[4], sha(root/(mode+'.tiff')))
+                self.assertEqual(len(set(outputs.values())), 3, 'A saved transfer rendered with another version')
+                invalid = root/'invalid.tiff'
+                for options in [('--render-version', '5'), ('--render-version', '2', '--render-version', '3'),
+                                ('--render-version', '4', '--render-version', '4')]:
+                    run(*args, *options, '--output', invalid, ok=False)
+                    self.assertFalse(invalid.exists())
+            for version in (2, 3, 4):
+                run('review-preview', '--input', src, '--fits-preview', 'neutral', '--render-version', version,
+                    '--output', root/'invalid.tiff', ok=False)
+                self.assertFalse((root/'invalid.tiff').exists())
+            self.assertEqual(sha(master), original)
+            (root/'spectral-structure.tiff').unlink()
+            (root/'result/catalog.txt').write_bytes(b'damaged')
+            render(master, 'spectral-structure', ok=False)
+            self.assertFalse((root/'spectral-structure.tiff').exists())
+
+    def test_spectral_review_requires_bound_linear_product(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            fixture(root)
+            calibrate(root)
+            master = root/'result/calibrated.fits'
+            copy = root/'calibrated.fits'
+            copy.write_bytes(master.read_bytes())
+            output = root/'invalid.tiff'
+            def reject(source):
+                message = run('review-preview', '--input', source, '--output', output,
+                              '--fits-preview', 'spectral', ok=False)
+                self.assertIn('SpectralInputInvalid', message)
+                self.assertFalse(output.exists())
+            for source in [root/'source.fits', copy, root/'result/after.tiff']:
+                reject(source)
+            for changed in [root/'source.fits', root/'result/profile.txt', root/'result/catalog.txt',
+                            root/'result/report.json', master]:
+                before = changed.read_bytes()
+                changed.write_bytes(before + b'changed')
+                reject(master)
+                changed.write_bytes(before)
+
     def test_optional_response_license_is_preserved_and_bound_to_replay(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d); fixture(root)
@@ -92,6 +254,25 @@ class SpectralCalibration(unittest.TestCase):
             run('spcc-inspect', '--recipe', recipe, ok=False)
             run('spcc-replay', '--recipe', recipe, '--output-dir', root/'bad', ok=False)
             self.assertFalse((root/'bad').exists())
+
+    def test_fresh_fit_rejects_a_saved_product_even_if_review_is_damaged(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            fixture(root)
+            calibrate(root)
+            package = root/'result'
+            product = package/'calibrated.fits'
+            alias = root/'alias.fits'
+            alias.symlink_to(product)
+            args = ['--profile', root/'profile.txt', '--catalog', root/'catalog.txt', '--output-dir', root/'second']
+            run('spcc', '--input', product, *args, ok=False)
+            (package/'report.json').unlink()
+            run('spcc', '--input', alias, *args, ok=False)
+            self.assertFalse((root/'second').exists())
+            # An unrelated program's file name cannot make an ordinary FITS a saved SPCC result.
+            (root/'recipe.txt').write_text('Unrelated recipe\n')
+            (root/'source.fits').rename(root/'calibrated.fits')
+            self.assertTrue(run('spcc', '--input', root/'calibrated.fits', *args)['report']['fit']['valid'])
 
     def test_scientific_pixels_reopen_replay_export_and_shared_display(self):
         with tempfile.TemporaryDirectory(prefix='spectral space ') as d:

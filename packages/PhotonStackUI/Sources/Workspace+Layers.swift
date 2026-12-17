@@ -130,6 +130,7 @@ extension PhotonStackWorkspaceModel {
         let projectSnapshot = project
         let activeLayerSnapshot = activeLayerID
         let previewHistorySnapshot = history.previews
+        let redoSnapshot = history.forward
         let errorMessageSnapshot = errorMessage
 
         mutation()
@@ -139,6 +140,7 @@ extension PhotonStackWorkspaceModel {
             self.project = projectSnapshot
             self.activeLayerID = activeLayerSnapshot
             self.history.previews = previewHistorySnapshot
+            self.history.forward = redoSnapshot
         }
         guard refreshVisibleLayerStackPreview(onFailure: processingService.requiresExistingInputFiles ? rollback : nil) else {
             if processingService.requiresExistingInputFiles == false {
@@ -150,6 +152,7 @@ extension PhotonStackWorkspaceModel {
             project = projectSnapshot
             activeLayerID = activeLayerSnapshot
             history.previews = previewHistorySnapshot
+            history.forward = redoSnapshot
             return false
         }
         triggerAutosave()
@@ -190,8 +193,10 @@ extension PhotonStackWorkspaceModel {
         guard rejectUnavailableWorkspaceURL(url, name: artifact.name) == false else {
             return
         }
+        history.beginBrowsing(from: currentPreviewHistoryState())
         activeLayerID = nil
-        setPreview(url, canvasMode: .sourcePreview)
+        setPreview(url, trackHistory: false, canvasMode: .sourcePreview)
+        synchronizeAdjustmentTarget()
         triggerAutosave()
     }
 
@@ -211,9 +216,11 @@ extension PhotonStackWorkspaceModel {
         guard rejectUnavailableWorkspaceURL(url, name: layer.name) == false else {
             return
         }
+        history.beginBrowsing(from: currentPreviewHistoryState())
         if layer.kind == .mask {
             activeLayerID = layer.id
             setPreview(url, trackHistory: false, canvasMode: .sourcePreview)
+            synchronizeAdjustmentTarget()
             commandOutput = "\(localized(.activeLayerLabel)): \(layer.name)"
             triggerAutosave()
         } else {
@@ -540,6 +547,74 @@ extension PhotonStackWorkspaceModel {
         }
     }
 
+    /// Interactive edits render both products before publishing either. The
+    /// layer, mask and undo history change together in a single main-actor turn.
+    func saveMaskBrushEdits(_ strokes: [MaskBrushStroke], session: MaskBrushSession) async -> Bool {
+        let zh = language == .simplifiedChinese
+        let changed = zh ? "图层或蒙版已更改。请重新打开画笔，核对来源后再编辑。"
+            : "The layer or mask changed. Reopen the brush and check the source before editing."
+        let edits = strokes.filter { !$0.points.isEmpty && $0.opacity > 0 }
+        guard !Task.isCancelled, !edits.isEmpty, canModifyWorkspaceProducts, layerPreviewTask == nil,
+              session.matches(self), let index = project.layers.firstIndex(where: { $0.id == session.layer.id }),
+              let original = layerMaskArtifact(session.layer.id) else {
+            errorMessage = changed
+            return false
+        }
+        guard pendingTool == nil else { errorMessage = pendingAdjustmentMessage; return false }
+        let layers = project.layers
+        let visible = visiblePreviewLayers
+        let masks = previewMasks(visible)
+        let output = makePreviewOutput(prefix: "mask-brush", extension: "png")
+        let composite = makePreviewOutput(prefix: "layer-stack-live", extension: "png")
+        let generation = projectChangeGeneration
+        var saved = false
+        launch {
+            await self.runLocalJob(title: "Preview Layer Stack", kind: .preview) {
+                defer {
+                    if !saved {
+                        try? FileManager.default.removeItem(at: output)
+                        try? FileManager.default.removeItem(at: composite)
+                    }
+                }
+                let worker = Task.detached(priority: .userInitiated) {
+                    try Task.checkCancellation()
+                    guard session.filesMatch else { throw MaskBrushSourceChanged(message: changed) }
+                    let artifact = try MaskBrushSession.render(edits, from: original, input: session.maskURL, output: output)
+                    try Task.checkCancellation()
+                    if visible.isEmpty {
+                        try LayerRenderer.renderEmptyLayerStack(sourceURL: session.referenceURL, output: composite, format: .RGBA8)
+                    } else {
+                        var updated = masks
+                        updated[session.layer.id] = output
+                        try LayerRenderer.renderLayerStack(layers: visible, output: composite, format: .RGBA8, maskInputURLs: updated)
+                    }
+                    return artifact
+                }
+                let artifact = try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: { worker.cancel() }
+                try Task.checkCancellation()
+                guard self.projectChangeGeneration == generation, session.matches(self),
+                      self.project.layers == layers, self.previewMasks(visible) == masks else {
+                    throw MaskBrushSourceChanged(message: changed)
+                }
+                self.appendPreviewHistoryState()
+                self.project.appendArtifact(artifact)
+                self.project.layers[index].maskArtifactID = artifact.id
+                self.project.updatedAt = Date()
+                self.setPreview(composite, trackHistory: false, canvasMode: .layerComposite)
+                saved = true
+                self.triggerAutosave()
+                return zh ? "已保存 \(edits.count) 段蒙版笔迹" : "Saved \(edits.count) mask stroke segments"
+            }
+        }
+        guard let task = activeTask else { return false }
+        await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        return saved
+    }
+
+    /// Synchronous compatibility API for existing callers. The editor uses
+    /// saveMaskBrushEdits(_:session:) to render off the UI actor.
     @discardableResult
     public func applyMaskBrushEdits(_ strokes: [MaskBrushStroke], to layerID: ProcessingLayer.ID) -> Bool {
         let visibleStrokes = strokes.filter { $0.points.isEmpty == false && $0.opacity > 0 }
@@ -562,28 +637,13 @@ extension PhotonStackWorkspaceModel {
             return false
         }
         do {
-            try FileManager.default.createDirectory(at: previewDirectory, withIntermediateDirectories: true)
             let output = makePreviewOutput(prefix: "mask-brush", extension: "png")
-            try LayerRenderer.renderMaskBrushStrokes(visibleStrokes, input: sourceURL, output: output)
-
-            let allStrokes = try LayerRenderer.decodeMaskBrushStrokes(sourceArtifact.parameters) + visibleStrokes
-            var parameters = sourceArtifact.parameters
-            parameters["source"] = "manualBrush"
-            parameters["sourceMaskID"] = sourceArtifact.id.uuidString
-            parameters["brushStrokes"] = try LayerRenderer.encodeMaskBrushStrokes(allStrokes)
-            let artifact = ProcessingArtifact(
-                kind: .mask,
-                name: "\(sourceArtifact.name) · Brush",
-                operationKind: sourceArtifact.operationKind,
-                sourceArtifactIDs: [sourceArtifact.id],
-                outputURLs: [output],
-                parameters: parameters,
-                metrics: sourceArtifact.metrics
-            )
+            let artifact = try MaskBrushSession.render(visibleStrokes, from: sourceArtifact, input: sourceURL, output: output)
 
             let projectSnapshot = project
             let activeLayerSnapshot = activeLayerID
             let previewHistorySnapshot = history.previews
+            let redoSnapshot = history.forward
             appendPreviewHistoryState()
             project.appendArtifact(artifact)
             project.layers[layerIndex].maskArtifactID = artifact.id
@@ -594,12 +654,14 @@ extension PhotonStackWorkspaceModel {
                 self.project = projectSnapshot
                 self.activeLayerID = activeLayerSnapshot
                 self.history.previews = previewHistorySnapshot
+                self.history.forward = redoSnapshot
                 try? FileManager.default.removeItem(at: output)
             }
             guard refreshVisibleLayerStackPreview(onFailure: rollback) else {
                 project = projectSnapshot
                 activeLayerID = activeLayerSnapshot
                 history.previews = previewHistorySnapshot
+                history.forward = redoSnapshot
                 try? FileManager.default.removeItem(at: output)
                 return false
             }

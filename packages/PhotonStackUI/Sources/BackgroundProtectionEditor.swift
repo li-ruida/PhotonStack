@@ -34,6 +34,13 @@ struct BackgroundProtectionEditor: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Toggle(chinese ? "拖动绘制新椭圆" : "Drag to draw an ellipse", isOn: $drawing)
                         .toggleStyle(.button).accessibilityIdentifier("background-protection.draw")
+                    Button(chinese ? "在画面中心添加" : "Add at image center") {
+                        guard let ellipse = BackgroundProtectionEllipse.centered(in: crop) else { return }
+                        ellipses.append(ellipse)
+                        selected = ellipses.count - 1
+                        drawing = false
+                    }
+                    .accessibilityIdentifier("background-protection.add-centered")
                     Text(chinese ? "未开启绘制时，拖动所选椭圆可移动位置。" : "When drawing is off, drag the selected ellipse to move it.")
                         .font(.caption).foregroundStyle(.secondary)
                     List(selection: $selected) {

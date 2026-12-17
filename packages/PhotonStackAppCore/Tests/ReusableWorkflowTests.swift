@@ -92,3 +92,29 @@ import Testing
     try FileManager.default.removeItem(at: darks)
     #expect(throws: (any Error).self) { try WorkflowInputPlan.inspect(folder: root, workflow: workflow) }
 }
+
+@Test func reusableWorkflowFITSReviewStoresOnlyPortableSettingsAndRejectsInvalidBindings() throws {
+    let controls = ["mode": EditOperation.fitsReviewCopyMode, "fitsPreviewMode": "neutral",
+                    "fitsDebayer": "on", "fitsDemosaic": "malvar-guarded", "fitsCFAGains": "1.3,1,1",
+                    "trimCoverage": "full"]
+    let local = ["sourceStackID": UUID().uuidString, "input": "/old/source.fits", "output": "/old/copy.tiff",
+                 "sourceVersion": "9b8a", "copyID": UUID().uuidString, "appliedMode": "auto", "renderVersion": "2",
+                 "coverageCrop": "12,20,40,80"]
+    let step = try WorkflowStep.capture(EditOperation(kind: .stretch, parameters: controls.merging(local) { a, _ in a }))
+    #expect(step.parameters == controls)
+    try ReusableWorkflow(name: "FITS", steps: [step, .init(kind: .curves)]).validate()
+    let stack = try WorkflowStep.deepSky(values: ["develop.enabled": "off"]).step
+    try ReusableWorkflow(name: "Stack", steps: [stack, step]).validate()
+    let developed = try WorkflowStep.deepSky(values: ["develop.enabled": "on"]).step
+    for invalid in [[step, step], [developed, step], [.init(kind: .denoise), step]] {
+        #expect(throws: WorkflowError.self) { try ReusableWorkflow(name: "Invalid", steps: invalid).validate() }
+    }
+    for (key, value) in [("sourceStackID", "abc"), ("input", "file"), ("coverageCrop", "1,2,3,4"),
+                         ("fitsCFAGains", "1,nan,1"), ("fitsCFAGains", "1,1,21"), ("fitsCFAGains", "1,1"),
+                         ("fitsPreviewMode", "saved"), ("fitsDebayer", "yes"), ("fitsDemosaic", "unsupported"),
+                         ("trimCoverage", "0,1,2,3"), ("targetBackground", "0.2")] {
+        var modified = step
+        modified.parameters[key] = value
+        #expect(throws: WorkflowError.self) { try modified.validate() }
+    }
+}

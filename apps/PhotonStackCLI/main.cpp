@@ -1,8 +1,11 @@
+#include "photonstack/ReviewRenderer.hpp"
 #include "SerCommand.hpp"
+#include "FitsExport.hpp"
 #include "XisfCommand.hpp"
 #include "ImagePluginCommand.hpp"
 #include "TimeSeriesCommand.hpp"
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cctype>
@@ -241,7 +244,8 @@ void printUsage() {
               << "  photonstack --version\n"
               << "  photonstack deep-sky --help\n"
               << "  photonstack develop --help\n"
-              << "  photonstack review-preview --input <image> --output <new.tiff> [--fits-debayer on|off] [--fits-demosaic malvar|bilinear|menon|ratio|malvar-guarded] [--fits-cfa-gains r,g,b] [RAW decode options as for convert]\n"
+              << "  photonstack review-preview --input <image> --output <new.tiff> [--fits-preview auto|neutral|linear|structure|spectral|spectral-structure] [--preview-depth 8|16] [--render-version 2|3|4] [--trim-coverage full] [--fits-debayer on|off] [--fits-demosaic malvar|bilinear|menon|ratio|malvar-guarded] [--fits-cfa-gains r,g,b] [RAW decode options as for convert]\n"
+              << "    structure targets diffuse objects in linear RGB FITS. spectral and spectral-structure require calibrated.fits in a verified SPCC result.\n"
               << "  photonstack deep-sky schema\n"
               << "  photonstack deep-sky --recipe <recipe.txt> --output-dir <new-directory> [--analyze-only] [--analysis-workers 0..8] [--stack-workers 0..16] [--compute-backend auto|cpu|metal] [--gpu-acceleration on|off]\n"
               << "  photonstack deep-sky --write-default-recipe <new-recipe.txt> [--input <directory>]\n"
@@ -259,6 +263,10 @@ void printUsage() {
                  "[--raw-temperature kelvin] [--raw-tint value] [--raw-black-value value] "
                  "[--raw-black-level camera|auto|manual] [--raw-demosaic fast|high] "
                  "[--raw-linear on|off]\n"
+              << "  photonstack convert --input <image.fits> --output <new.fits> --fits-original\n"
+              << "  photonstack convert --input <image.fits> --fits-values scientific --preflight tiff|png|jpeg|heif [--bit-depth auto|8|16] [--color-space srgb|linear-srgb]\n"
+              << "    Scientific integer conversion requires --allow-clipping <sourceSHA> when preflight reports clipping or a nearly blank image.\n"
+              << "    Scientific FITS re-encoding retains supported same-grid celestial WCS and BUNIT only. Use --fits-original to keep all HDUs and headers.\n"
               << "  photonstack run <workflow-file>\n"
               << "  photonstack fits inspect <image>\n"
               << "  photonstack fits convert --input <fits> --output <image> "
@@ -385,8 +393,8 @@ void printUsage() {
                  "[--stars-ev 0] [--nebula-ev 0] [--nebula-gamma 1] [--stars-saturation 1] [--nebula-saturation 1]\n"
               << "  photonstack mosaic --output <image> [--overlap-pixels 0] [--projection planar|cylindrical] "
                  "[--layout horizontal|grid] [--columns 2] [--alignment manual|auto|wcs] "
-                 "[--blend average|feather|multiband] [--exposure-match on|off] [--seam-diagnostics on|off] [--preview-width 1200] "
-                 "[--alignment-width 2000] <image>...\n"
+                 "[--blend average|feather|multiband] [--exposure-match on|off] [--background-match adaptive|constant] [--seam-diagnostics on|off] [--preview-width 1200] "
+                 "[--alignment-width 2304] <image>...\n"
               << "  photonstack register --reference <image> --moving <image> --output <image> "
                  "[--mode translation|similarity|affine|distortion] [--minimum-matches 3]\n"
               << "  photonstack register-batch --reference <image> --output-dir <directory> [--input <directory>] "
@@ -1574,7 +1582,12 @@ not output pixels. Inspect the result at native scale before accepting it.
 // Full-resolution screening preview. Keep the previous sRGB/16-bit display
 // transfer in memory, avoiding a TIFF round trip and PNG compression.
 int reviewPreviewImage(const std::vector<std::string>& args) {
+    bool sixteen = false;
+    auto coverage = photonstack::ReviewCoverage::Keep;
+    using photonstack::StructureTransfer;
+    std::optional<StructureTransfer> transfer;
     std::optional<std::filesystem::path> inputPath, outputPath;
+    std::string mode = "auto";
     photonstack::ImageReadOptions readOptions;
     readOptions.fits.debayer = true;
     readOptions.fits.demosaic = photonstack::FitsDemosaic::Malvar;
@@ -1588,13 +1601,38 @@ int reviewPreviewImage(const std::vector<std::string>& args) {
             if (!parseRawDecodeArgument(args, i, readOptions.raw)) return 1;
             continue;
         }
-        if (arg != "--input" && arg != "--output" && arg != "--fits-debayer" && arg != "--fits-demosaic") {
+        if (arg != "--input" && arg != "--output" && arg != "--fits-debayer" && arg != "--fits-demosaic" &&
+            arg != "--fits-preview" && arg != "--preview-depth" && arg != "--render-version" && arg != "--trim-coverage") {
             printError("ArgumentInvalid", "Unknown review-preview argument: " + arg); return 1;
         }
         if (i + 1 >= args.size()) { printError("ArgumentMissing", arg + " requires a value"); return 1; }
         const auto& value = args[++i];
         if (arg == "--input") inputPath = value;
         else if (arg == "--output") outputPath = value;
+        else if (arg == "--render-version") {
+            if (transfer || (value != "2" && value != "3" && value != "4")) {
+                printError("ArgumentInvalid", "--render-version accepts a single structure version, 2, 3 or 4"); return 1;
+            }
+            transfer = value == "2" ? StructureTransfer::Legacy :
+                       value == "3" ? StructureTransfer::Aperture : StructureTransfer::Clarity;
+        }
+        else if (arg == "--trim-coverage") {
+            if (value != "full" || coverage != photonstack::ReviewCoverage::Keep) {
+                printError("ArgumentInvalid", "--trim-coverage accepts only one value, full"); return 1;
+            }
+            coverage = photonstack::ReviewCoverage::TrimFull;
+        }
+        else if (arg == "--preview-depth") {
+            if (value != "8" && value != "16") { printError("ArgumentInvalid", "--preview-depth requires 8 or 16"); return 1; }
+            sixteen = value == "16";
+        }
+        else if (arg == "--fits-preview") {
+            if (value != "auto" && value != "neutral" && value != "linear" && value != "structure" &&
+                value != "spectral" && value != "spectral-structure") {
+                printError("ArgumentInvalid", "--fits-preview requires auto, neutral, linear, structure, spectral or spectral-structure"); return 1;
+            }
+            mode = value;
+        }
         else if (arg == "--fits-debayer") {
             if (value != "on" && value != "off") { printError("ArgumentInvalid", "--fits-debayer requires on or off"); return 1; }
             readOptions.fits.debayer = value == "on";
@@ -1617,47 +1655,83 @@ int reviewPreviewImage(const std::vector<std::string>& args) {
     }
     const auto started = std::chrono::steady_clock::now();
     const photonstack::ImageCodec codec;
-    auto input = codec.read(*inputPath, readOptions);
-    if (!input.ok) { printError(input.errorCode, input.message); return 1; }
-    const auto decoded = std::chrono::steady_clock::now();
-    auto& image = input.image;
-    if (photonstack::isFitsPath(*inputPath) && image.colorEncoding == photonstack::ColorEncoding::SRGB) {
-        // Tagged display FITS already contains the saved appearance. A second
-        // automatic stretch would change the saved appearance on reopening.
-        photonstack::ImageWriteOptions options; options.bitDepth = photonstack::ImageWriteBitDepth::Sixteen;
-        const auto written = codec.write(image, *outputPath, options);
-        if (!written.ok) { printError(written.errorCode, written.message); return 1; }
-        std::cout << "{\"type\":\"complete\",\"command\":\"review-preview\",\"stretched\":false,\"width\":" << image.width
-                  << ",\"height\":" << image.height << ",\"output\":\"" << jsonEscape(outputPath->string()) << "\"}\n";
-        return 0;
-    }
-    photonstack::detail::parallelRanges(image.pixelCount(), 262144, [&](std::size_t begin, std::size_t end) noexcept {
-        for (std::size_t pixel = begin; pixel < end; ++pixel) {
-            const auto offset = pixel * image.channels;
-            for (std::size_t channel = 0; channel < std::min<std::size_t>(3, image.channels); ++channel) {
-                float value = image.pixels[offset + channel];
-                value = std::isfinite(value) ? std::clamp(value, 0.0F, 1.0F) : 0.0F;
-                if (image.colorEncoding == photonstack::ColorEncoding::Linear)
-                    value = value <= 0.0031308F ? 12.92F * value : 1.055F * std::pow(value, 1.0F / 2.4F) - 0.055F;
-                image.pixels[offset + channel] = std::round(std::clamp(value, 0.0F, 1.0F) * 65535.0F) / 65535.0F;
-            }
+    using photonstack::ReviewMode;
+    const bool fits = photonstack::isFitsPath(*inputPath);
+    photonstack::ImageBuffer image;
+    ReviewMode policy;
+    std::string calibration;
+    if (mode == "spectral" || mode == "spectral-structure") {
+        try {
+            auto input = photonstack::cli::readSpectralReviewInput(*inputPath);
+            image = std::move(input.image);
+            calibration = std::move(input.calibrationJSON);
+            policy = mode == "spectral-structure" ? ReviewMode::SpectralStructure : ReviewMode::Spectral;
+        } catch (const std::exception& e) {
+            printError("SpectralInputInvalid", e.what());
+            return 1;
         }
-    });
-    image.colorEncoding = photonstack::ColorEncoding::SRGB;
-    const auto transferred = std::chrono::steady_clock::now();
-    const auto result = photonstack::Stretch().applyAuto(std::move(image), {.targetBackground = 0.18F});
+    } else {
+        if (mode == "structure" && !fits) {
+            printError("StructureInputInvalid", "Structure stretch requires a linear RGB FITS");
+            return 1;
+        }
+        if (mode == "structure" && photonstack::cli::isSavedSpectralProduct(*inputPath)) {
+            printError("SpectralInputInvalid", "Use spectral-structure to verify the saved SPCC calibration");
+            return 1;
+        }
+        if ((mode == "neutral" || mode == "structure") && fits) {
+            readOptions.fits.maskNonFinitePixels = true;
+            readOptions.fits.mode = photonstack::FitsDecodeMode::Scientific;
+        }
+        auto input = codec.read(*inputPath, readOptions);
+        if (!input.ok) { printError(input.errorCode, input.message); return 1; }
+        image = std::move(input.image);
+        policy = !fits ? ReviewMode::Auto :
+            image.colorEncoding == photonstack::ColorEncoding::SRGB ? ReviewMode::Saved :
+            mode == "structure" ? ReviewMode::Structure :
+            mode == "neutral" ? ReviewMode::Neutral : mode == "linear" ? ReviewMode::Unstretched : ReviewMode::Auto;
+    }
+    const auto decoded = std::chrono::steady_clock::now();
+    if (transfer && policy != ReviewMode::Structure && policy != ReviewMode::SpectralStructure) {
+        printError("ArgumentInvalid", "--render-version requires structure or spectral-structure on linear FITS");
+        return 1;
+    }
+    auto result = photonstack::ReviewRenderer().render(std::move(image), policy, coverage,
+                                                       transfer.value_or(photonstack::currentStructureTransfer));
     if (!result.ok) { printError(result.errorCode, result.message); return 1; }
+    const auto& stellar = result.diagnostics;
+    const char* applied = stellar.appliedMode == ReviewMode::Saved ? "saved" :
+        stellar.appliedMode == ReviewMode::Unstretched ? "linear" :
+        stellar.appliedMode == ReviewMode::Spectral ? "spectral" :
+        stellar.appliedMode == ReviewMode::Structure ? "structure" :
+        stellar.appliedMode == ReviewMode::SpectralStructure ? "spectral-structure" :
+        stellar.appliedMode == ReviewMode::Neutral ? "neutral" : "auto";
     const auto stretched = std::chrono::steady_clock::now();
     photonstack::ImageWriteOptions writeOptions;
-    writeOptions.bitDepth = photonstack::ImageWriteBitDepth::Eight;
+    writeOptions.bitDepth = sixteen || !stellar.stretched ? photonstack::ImageWriteBitDepth::Sixteen : photonstack::ImageWriteBitDepth::Eight;
     const auto written = codec.write(result.image, *outputPath, writeOptions);
     if (!written.ok) { printError(written.errorCode, written.message); return 1; }
     const auto writtenAt = std::chrono::steady_clock::now();
     const auto milliseconds = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
     std::cout << "{\"type\":\"complete\",\"command\":\"review-preview\",\"width\":" << result.image.width
+              << ",\"hasIncompleteCoverage\":" << (result.hasIncompleteCoverage ? "true" : "false");
+    if (!calibration.empty())
+        std::cout << ",\"spcc\":" << calibration;
+    if (const auto& crop = result.coverageCrop) {
+        std::cout << ",\"coverageCrop\":{\"x\":" << crop->x << ",\"y\":" << crop->y
+                  << ",\"width\":" << crop->width << ",\"height\":" << crop->height << "}";
+    }
+    std::cout << ",\"appliedMode\":\"" << applied << "\",\"renderVersion\":" << stellar.version
+              << ",\"stretched\":" << (stellar.stretched?"true":"false")
+              << ",\"skyModel\":\"" << (stellar.spatialSky?"spatial":stellar.neutral?"constant":"none") << "\""
+              << ",\"skyCells\":" << stellar.skyCells << ",\"colorConfidence\":" << stellar.confidence
+              << ",\"stellarReferences\":" << stellar.references << ",\"stellarCorrections\":" << stellar.corrected
+              << ",\"stellarGains\":[" << stellar.gain[0] << ",1," << stellar.gain[2] << "]"
+              << ",\"redShift\":[" << stellar.shiftX[0] << "," << stellar.shiftY[0] << "]"
+              << ",\"blueShift\":[" << stellar.shiftX[2] << "," << stellar.shiftY[2] << "]"
               << ",\"height\":" << result.image.height << ",\"output\":\"" << jsonEscape(outputPath->string()) << "\",\"timingsMilliseconds\":{\"decode\":" << milliseconds(started, decoded)
-              << ",\"displayTransfer\":" << milliseconds(decoded, transferred)
-              << ",\"stretch\":" << milliseconds(transferred, stretched)
+              << ",\"displayTransfer\":" << stellar.transferMilliseconds
+              << ",\"stretch\":" << stellar.stretchMilliseconds
               << ",\"write\":" << milliseconds(stretched, writtenAt) << "}}\n";
     return 0;
 }
@@ -2966,6 +3040,12 @@ int buildMosaic(const std::vector<std::string>& args) {
                 printError("ArgumentInvalid", "--blend must be average, feather, or multiband");
                 return 1;
             }
+        } else if (arg == "--background-match") {
+            if (i + 1 >= args.size() || (args[i + 1] != "constant" && args[i + 1] != "adaptive")) {
+                printError("ArgumentInvalid", "--background-match requires constant or adaptive");
+                return 1;
+            }
+            options.adaptiveBackground = args[++i] == "adaptive";
         } else if (arg == "--seam-diagnostics") {
             if (i + 1 >= args.size() || (args[i + 1] != "on" && args[i + 1] != "off")) {
                 printError("ArgumentInvalid", "--seam-diagnostics requires on or off");
@@ -3188,6 +3268,14 @@ int buildMosaic(const std::vector<std::string>& args) {
             const auto& knot = placement.residuals[j];
             if (j > 0) std::cout << ",";
             std::cout << "[" << knot.position << "," << knot.x << "," << knot.y << "]";
+        }
+        if (!placement.residuals.empty() && placement.residuals.front().crossMax > 0) {
+            std::cout << "],\"residualCross\":[";
+            for (std::size_t j = 0; j < placement.residuals.size(); ++j) {
+                const auto& k = placement.residuals[j];
+                if (j) std::cout << ",";
+                std::cout << "[" << k.slopeX << "," << k.slopeY << "," << k.crossMin << "," << k.crossMax << "]";
+            }
         }
         std::cout << "],\"alignmentStars\":[";
         for (std::size_t j = 0; j < placement.alignmentStars.size(); ++j) {
@@ -3551,6 +3639,8 @@ bool parseRawDecodeArgument(
 int convertImage(const std::vector<std::string>& args, const std::string& commandName = "convert") {
     std::optional<std::filesystem::path> inputPath;
     std::optional<std::filesystem::path> outputPath;
+    bool original = false;
+    std::optional<std::string> preflight, approval;
     photonstack::ImageReadOptions readOptions;
     photonstack::ImageWriteOptions writeOptions;
 
@@ -3568,6 +3658,15 @@ int convertImage(const std::vector<std::string>& args, const std::string& comman
                 return 1;
             }
             outputPath = args[++i];
+        } else if (arg == "--fits-original") {
+            original = true;
+        } else if (arg == "--preflight" || arg == "--allow-clipping") {
+            auto& value = arg == "--preflight" ? preflight : approval;
+            if (value || i + 1 >= args.size() || args[i + 1].starts_with("--")) {
+                printError("ArgumentInvalid", arg + " requires one value");
+                return 1;
+            }
+            value = args[++i];
         } else if (arg == "--bit-depth") {
             if (i + 1 >= args.size()) {
                 printError("ArgumentMissing", "--bit-depth requires auto, 8, or 16");
@@ -3645,6 +3744,13 @@ int convertImage(const std::vector<std::string>& args, const std::string& comman
         printError("ArgumentMissing", commandName + " requires --input <image>");
         return 1;
     }
+    if (preflight) {
+        if (outputPath || approval || preflight->find_first_not_of("abcdefghijklmnopqrstuvwxyz") != std::string::npos) {
+            printError("ArgumentInvalid", "--preflight takes a raster extension without --output or --allow-clipping");
+            return 1;
+        }
+        outputPath = "preflight." + *preflight; // Encoder selection only. Never opened.
+    }
     if (!outputPath.has_value()) {
         printError("ArgumentMissing", commandName + " requires --output <image>");
         return 1;
@@ -3653,7 +3759,41 @@ int convertImage(const std::vector<std::string>& args, const std::string& comman
         printError("OutputFormatUnsupported", "Output image extension must be PNG, JPEG, HEIF, TIFF, or FITS");
         return 1;
     }
-    readOptions.fits.maskNonFinitePixels = !photonstack::isFitsPath(*outputPath);
+    const bool fitsOutput = photonstack::isFitsPath(*outputPath);
+    const bool fitsInput = photonstack::isFitsPath(*inputPath);
+    const bool scientific = fitsInput && readOptions.fits.mode == photonstack::FitsDecodeMode::Scientific;
+    if ((preflight || approval) && (!scientific || fitsOutput)) {
+        printError("ArgumentInvalid", "Clipping checks require --fits-values scientific, a FITS source and integer raster format");
+        return 1;
+    }
+    if (original && (args.size() != 5 || !fitsInput || !fitsOutput || preflight)) {
+        printError("ArgumentInvalid", "--fits-original requires only --input <image.fits> and --output <new.fits>");
+        return 1;
+    }
+    if (!preflight && std::filesystem::exists(*outputPath) &&
+        std::filesystem::exists(*inputPath) && std::filesystem::equivalent(*inputPath, *outputPath)) {
+        printError("OutputPathInvalid", "Source and destination must be distinct files");
+        return 1;
+    }
+    const auto version = fitsInput ? photonstack::regularFileVersion(*inputPath) : std::nullopt;
+    if (version && (scientific || original) && photonstack::cli::isSavedSpectralProduct(*inputPath)) {
+        printError("SpectralExportRequired", "Use spcc-export or spectral review to verify the saved SPCC package");
+        return 1;
+    }
+    if (original) {
+        try {
+            auto sha = photonstack::cli::copyOriginalFits(*inputPath, *outputPath);
+            std::cout << "{\"type\":\"complete\",\"command\":\"" << jsonEscape(commandName)
+                      << "\",\"fitsTransfer\":\"original\",\"sourceSHA\":\"" << sha
+                      << "\",\"output\":\"" << jsonEscape(outputPath->string()) << "\"}\n";
+            return 0;
+        } catch (const std::exception& error) {
+            printError("FitsCopyFailed", error.what());
+            return 1;
+        }
+    }
+    readOptions.fits.maskNonFinitePixels = !fitsOutput;
+    readOptions.fits.preferGray = scientific && fitsOutput;
 
     const photonstack::ImageCodec codec;
     const auto readResult = codec.read(*inputPath, readOptions);
@@ -3662,13 +3802,55 @@ int convertImage(const std::vector<std::string>& args, const std::string& comman
         return 1;
     }
 
-    const auto writeResult = codec.write(readResult.image, *outputPath, writeOptions);
-    if (!writeResult.ok) {
-        printError(writeResult.errorCode, writeResult.message);
-        return 1;
+    std::ostringstream diagnostics;
+    if (scientific && !fitsOutput) {
+        const auto range = photonstack::measureIntegerExport(readResult.image, *outputPath, writeOptions);
+        const auto sha = photonstack::fileSHA256(*inputPath);
+        if (!version || version != photonstack::regularFileVersion(*inputPath) || (approval && *approval != sha)) {
+            printError("FitsSourceChanged", "Source changed. Run --preflight again before exporting");
+            return 1;
+        }
+        if (!preflight && (!range.visible || (range.needsConfirmation() && !approval))) {
+            printError("FitsRangeUnsafe", !range.visible ? "No visible pixels remain at this bit depth" :
+                std::to_string(range.clipped) + "/" + std::to_string(range.covered) +
+                " covered pixels clip, " + std::to_string(range.nearWhite) + " near white, " +
+                std::to_string(range.nearBlack) + " near black. Use review-preview, or run --preflight and confirm with --allow-clipping <sourceSHA>");
+            return 1;
+        }
+        diagnostics << "  \"fitsTransfer\":\"direct\",\"sourceSHA\":\"" << sha << "\",\n"
+                    << "  \"range\":" << photonstack::cli::rangeJSON(range) << ",\n"
+                    << "  \"clippingApproved\":" << (approval ? "true" : "false") << ",\n";
+    }
+    if (!preflight) {
+        photonstack::ImageWriteResult writeResult;
+        if (scientific && fitsOutput) {
+            try {
+                photonstack::cli::NewOutputFile publication(*outputPath);
+                const auto exported = photonstack::writeSameGridFits(readResult.image, *inputPath, publication.file(),
+                                                                     readOptions.fits.debayer);
+                writeResult = exported.result;
+                if (writeResult.ok) {
+                    if (!version || version != photonstack::regularFileVersion(*inputPath))
+                        throw std::runtime_error("FITS source changed during conversion");
+                    publication.publish();
+                    diagnostics << "  \"fitsTransfer\":\"same-grid\",\"wcs\":\"" << exported.wcs
+                                << "\",\"unit\":\"" << jsonEscape(exported.unit)
+                                << "\",\"planes\":" << exported.channels << ",\"primaryOnly\":true,\n";
+                }
+            } catch (const std::exception& error) {
+                printError("FitsExportFailed", error.what());
+                return 1;
+            }
+        } else {
+            if (fitsOutput) diagnostics << "  \"fitsTransfer\":\"reencoded\",\"wcs\":\"not-transferred\",\"primaryOnly\":true,\n";
+            writeResult = codec.write(readResult.image, *outputPath, writeOptions);
+        }
+        if (!writeResult.ok) {
+            printError(writeResult.errorCode, writeResult.message);
+            return 1;
+        }
     }
 
-    const bool fitsOutput = photonstack::isFitsPath(*outputPath);
     const auto bitDepthName = [&writeOptions, &outputPath, fitsOutput]() {
         if (fitsOutput) {
             return std::string("32");
@@ -3683,7 +3865,9 @@ int convertImage(const std::vector<std::string>& args, const std::string& comman
         }
         return std::string("auto");
     }();
-    const auto colorSpaceName = fitsOutput || writeOptions.colorSpace == photonstack::ImageWriteColorSpace::LinearSRGB
+    const bool linearOutput = fitsOutput ? !(scientific && readResult.image.colorEncoding == photonstack::ColorEncoding::SRGB)
+                                         : writeOptions.colorSpace == photonstack::ImageWriteColorSpace::LinearSRGB;
+    const auto colorSpaceName = linearOutput
                                     ? "linear-srgb"
                                     : "srgb";
     const auto sampleTypeName = fitsOutput ? "float" : "unsigned-integer";
@@ -3700,6 +3884,7 @@ int convertImage(const std::vector<std::string>& args, const std::string& comman
     std::cout << "{\n"
               << "  \"type\": \"complete\",\n"
               << "  \"command\": \"" << jsonEscape(commandName) << "\",\n"
+              << diagnostics.str()
               << "  \"width\": " << readResult.image.width << ",\n"
               << "  \"height\": " << readResult.image.height << ",\n"
               << "  \"decodeBackend\": \"" << photonstack::imageReadBackendName(readResult.backend) << "\",\n"
@@ -3721,7 +3906,7 @@ int convertImage(const std::vector<std::string>& args, const std::string& comman
               << "  \"rawBlackValue\": " << readOptions.raw.manualBlackLevel << ",\n"
               << "  \"rawDemosaic\": \"" << rawDemosaicName(readOptions.raw.demosaicQuality) << "\",\n"
               << "  \"rawLinear\": " << (readOptions.raw.linearOutput ? "true" : "false") << ",\n"
-              << "  \"output\": \"" << jsonEscape(outputPath->string()) << "\"\n"
+              << (preflight ? "  \"preflight\":true\n" : "  \"output\":\"" + jsonEscape(outputPath->string()) + "\"\n")
               << "}\n";
     return 0;
 }

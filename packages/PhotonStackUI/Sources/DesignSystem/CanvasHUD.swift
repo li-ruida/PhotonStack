@@ -8,6 +8,7 @@ struct CanvasHUDInfo: Equatable {
     var dimensions: String
     var source: String
     var domain: String
+    var fitsReview: DeepSkyReviewPreviewStore.Key?
 }
 
 @MainActor
@@ -62,6 +63,7 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
     let onZoomIn: () -> Void
     var canCompare = true
     var compareUnavailableReason: String? = nil
+    private let comparisonTitle: String?
     private let sourceMenu: AnyView?
     private let onCompareResults: (() -> Void)?
     private let provenanceIdentifier: String?
@@ -82,7 +84,7 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
          onFit: @escaping () -> Void, onActualSize: @escaping () -> Void,
          onZoomOut: @escaping () -> Void, onZoomIn: @escaping () -> Void,
          canCompare: Bool = true, compareUnavailableReason: String? = nil,
-         sourceMenu: AnyView? = nil, onCompareResults: (() -> Void)? = nil,
+         comparisonTitle: String? = nil, sourceMenu: AnyView? = nil, onCompareResults: (() -> Void)? = nil,
          provenanceIdentifier: String? = nil, pixelReadout: AnyView? = nil,
          loadingLabel: String? = nil, progress: Double? = nil,
          @ViewBuilder overlays: () -> Overlays, @ViewBuilder content: () -> Content) {
@@ -99,6 +101,7 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
         self.onZoomIn = onZoomIn
         self.canCompare = canCompare
         self.compareUnavailableReason = compareUnavailableReason
+        self.comparisonTitle = comparisonTitle
         self.sourceMenu = sourceMenu
         self.onCompareResults = onCompareResults
         self.provenanceIdentifier = provenanceIdentifier
@@ -253,7 +256,8 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
                     .accessibilityLabel(chinese ? "显示来源" : "Preview source")
             }
             Menu(chinese ? "对比" : "Compare") {
-                Toggle(chinese ? "查看调整前" : "Show before", isOn: $isComparing)
+                Toggle(comparisonTitle.map { (chinese ? "对照 · " : "Compare · ") + $0 }
+                       ?? (chinese ? "查看调整前" : "Show before"), isOn: $isComparing)
                     .disabled(!canCompare)
                 if let onCompareResults {
                     Divider()
@@ -265,8 +269,7 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
                 .menuStyle(.borderlessButton).fixedSize()
                 .frame(minHeight: 22)
                 .focused($focusedControl, equals: .compare)
-                .help(canCompare ? (chinese ? "前后对比（按住 \\）" : "Before and after (hold \\)")
-                      : compareUnavailableReason ?? (chinese ? "请先生成可比较的预览" : "Generate a preview before comparing"))
+                .help(comparisonHelp)
                 .accessibilityLabel(chinese ? "前后对比" : "Before and after comparison")
             Menu(chinese ? "叠加" : "Overlays") { overlays }
                 .tint(PhotonStackTheme.textPrimary)
@@ -292,6 +295,15 @@ struct CanvasHUD<Content: View, Overlays: View>: View {
             .accessibilityLabel(chinese ? "画布背景" : "Canvas background")
             .accessibilityIdentifier("workspace.canvas-background")
         }
+    }
+
+    private var comparisonHelp: String {
+        if let comparisonTitle {
+            return chinese ? "按住 \\ 临时查看「\(comparisonTitle)」。导出沿用「来源」中的设置。"
+                : "Hold \\ to inspect \(comparisonTitle). Export keeps the setting in Source."
+        }
+        if canCompare { return chinese ? "前后对比（按住 \\）" : "Before and after (hold \\)" }
+        return compareUnavailableReason ?? (chinese ? "请先生成可比较的预览" : "Generate a preview before comparing")
     }
 
     private var separator: some View {

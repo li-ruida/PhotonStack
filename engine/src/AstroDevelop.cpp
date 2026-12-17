@@ -1,3 +1,4 @@
+#include "TonePreview.hpp"
 #include "photonstack/ParallelRanges.hpp"
 #include <atomic>
 #include "photonstack/AstroDevelop.hpp"
@@ -34,15 +35,31 @@ AstroDevelopResult error(const char* code, const char* message) {
     r.message = message;
     return r;
 }
+double positiveTone(double lum, const AstroDevelopOptions& opt, const AstroDevelopResult& result, double asinhNorm) {
+    double mapped = opt.background + (1 - opt.background) *
+        (opt.toneCurve == AstroToneCurve::Asinh ? std::asinh(lum / result.toneScale) / asinhNorm
+                                              : lum / (result.toneScale + lum));
+    if (opt.toneCurve == AstroToneCurve::Asinh && mapped > .85)
+        mapped = .85 + .15 * -std::expm1(-(mapped - .85) / .15);
+    return mapped;
+}
 } // namespace
 
-AstroDevelopResult AstroDevelop::apply(const ImageBuffer& im, const AstroDevelopOptions& opt,
-                                     const ImageBuffer* statisticsReference) const {
+bool detail::ToneRange::resolve(AstroDevelopResult& result, const AstroDevelopOptions& opt) const {
+    result.toneScale = (opt.toneScale > 0 ? opt.toneScale : scale) / opt.brightness;
+    result.whitePoint = opt.whitePoint > 0 ? opt.whitePoint : std::max(result.toneScale, white);
+    return std::isfinite(result.toneScale) && result.toneScale > 0 &&
+           std::isfinite(result.whitePoint) && result.whitePoint > 0;
+}
+
+AstroDevelopResult detail::prepareDevelopment(const ImageBuffer& im, const AstroDevelopOptions& opt,
+                                             const ImageBuffer* statisticsReference, ToneRange* savedRange) {
     if (im.empty() || (im.channels != 3 && im.channels != 4) || im.pixels.size() != im.sampleCount())
         return error("ImageBufferInvalid", "Develop requires a non-empty RGB image");
     if (im.colorEncoding != ColorEncoding::Linear)
         return error("ImageColorEncodingMismatch", "Develop requires linear data, before display stretching");
     if (!std::isfinite(opt.background) || opt.background < 0 || opt.background >= .5F ||
+        !std::isfinite(opt.skyContrast) || opt.skyContrast < 0 || opt.skyContrast > 1 ||
         !std::isfinite(opt.skyPercentile) || opt.skyPercentile < .05F || opt.skyPercentile > .5F ||
         !std::isfinite(opt.brightness) || opt.brightness <= 0 || opt.brightness > 20 || !std::isfinite(opt.toneScale) ||
         opt.toneScale < 0 || !std::isfinite(opt.saturation) || opt.saturation < 0 || opt.saturation > 3 ||
@@ -219,21 +236,11 @@ AstroDevelopResult AstroDevelop::apply(const ImageBuffer& im, const AstroDevelop
     // controls. This is a scene-variation guard, not a detector-noise estimate.
     const double autoScale = std::max({1.e-6, double(white) *
         (opt.toneCurve == AstroToneCurve::Asinh ? .012 : .18), 12 * skyVariation});
-    result.toneScale = (opt.toneScale > 0 ? opt.toneScale : autoScale) / opt.brightness;
-    if (!std::isfinite(result.toneScale) || result.toneScale <= 0)
-        return error("ImageValueInvalid", "Tone scale is outside the supported range");
-    result.whitePoint = opt.whitePoint > 0 ? opt.whitePoint : std::max(result.toneScale, quantile(luminance, .9999F));
+    const ToneRange range{autoScale, quantile(luminance, .9999F)};
+    if (!range.resolve(result, opt))
+        return error("ImageValueInvalid", "Tone range is outside the supported range");
+    if (savedRange) *savedRange = range;
     const double asinhNorm = std::asinh(static_cast<double>(result.whitePoint) / result.toneScale);
-    if (!std::isfinite(asinhNorm) || asinhNorm <= 0)
-        return error("ImageValueInvalid", "Asinh normalization is outside the supported range");
-    const auto mapPositiveLuminance = [&](double lum) {
-        double mapped = opt.background + (1 - opt.background) *
-            (opt.toneCurve == AstroToneCurve::Asinh ? std::asinh(lum / result.toneScale) / asinhNorm
-                                                  : lum / (result.toneScale + lum));
-        if (opt.toneCurve == AstroToneCurve::Asinh && mapped > .85)
-            mapped = .85 + .15 * -std::expm1(-(mapped - .85) / .15);
-        return mapped;
-    };
     // Estimate local stellar background only around compact maxima. Subtracting
     // a local pedestal before scaling preserves the galaxy beneath each star.
     // Broad nuclei fail the radial compactness check; overlapping masks use max,
@@ -326,7 +333,7 @@ AstroDevelopResult AstroDevelop::apply(const ImageBuffer& im, const AstroDevelop
                     double calibratedPeak = 0;
                     for (int c = 0; c < 3; ++c)
                         calibratedPeak += (im.pixels[center + c] - localBg[c]) * result.gains[c] * weights[c];
-                    const double mappedPeak = mapPositiveLuminance(std::max(0.0, calibratedPeak));
+                    const double mappedPeak = positiveTone(std::max(0.0, calibratedPeak), opt, result, asinhNorm);
                     const double t = std::clamp((mappedPeak - opt.starPeakThreshold) /
                                                std::max(1e-6, 1.0 - opt.starPeakThreshold), 0.0, 1.0);
                     attenuation *= t * t * (3 - 2 * t);
@@ -362,7 +369,15 @@ AstroDevelopResult AstroDevelop::apply(const ImageBuffer& im, const AstroDevelop
         edited = std::move(cleaned.image);
         working = &edited;
     }
-    result.image = im;
+    if (working == &edited) result.image = std::move(edited);
+    result.ok = true;
+    return result;
+}
+
+// An empty prepared image means the unmodified input supplies the pixels.
+void detail::renderDevelopment(AstroDevelopResult& result, const ImageBuffer& im, const AstroDevelopOptions& opt) {
+    const double asinhNorm = std::asinh(static_cast<double>(result.whitePoint) / result.toneScale);
+    if (result.image.empty()) result.image = im;
     const bool useAsinh = opt.toneCurve == AstroToneCurve::Asinh;
     const double slope = (1 - opt.background) / (result.toneScale * (useAsinh ? asinhNorm : 1));
     const double skyLight = detail::decodeSRGB(opt.background);
@@ -381,17 +396,17 @@ AstroDevelopResult AstroDevelop::apply(const ImageBuffer& im, const AstroDevelop
             }
             std::array<double, 3> color;
             for (int c = 0; c < 3; ++c)
-                color[c] = (static_cast<double>(working->pixels[o + c]) - result.sky[c]) * result.gains[c];
+                color[c] = (static_cast<double>(result.image.pixels[o + c]) - result.sky[c]) * result.gains[c];
             const double lum = color[0] * .2126 + color[1] * .7152 + color[2] * .0722;
             double mapped;
             if (lum >= 0) {
-                mapped = mapPositiveLuminance(lum);
+                mapped = positiveTone(lum, opt, result, asinhNorm);
             } else {
                 mapped = opt.background > 0 ? opt.background * std::exp(slope * lum / opt.background) : 0;
             }
             // The tone curve always sets neutral brightness in sRGB code values.
             // Older renders applied stellar color ratios directly in that space.
-            const double neutral = opt.linearDisplayColor ? detail::decodeSRGB(mapped) : mapped;
+            double neutral = opt.linearDisplayColor ? detail::decodeSRGB(mapped) : mapped;
             double colorSlope;
             double shadowChroma = 1;
             if (!opt.linearDisplayColor) {
@@ -405,6 +420,17 @@ AstroDevelopResult AstroDevelop::apply(const ImageBuffer& im, const AstroDevelop
                 const double decodeSlope = mapped <= .04045 ? 1 / 12.92 : 2.4 * neutral / (mapped + .055);
                 const double shadow = lum < 0 && opt.background > 0 ? mapped / opt.background : 1;
                 colorSlope = slope * decodeSlope * shadow;
+            }
+            // Reduce the visibility of low-level sky variations while lifting
+            // midtones. The shoulder returns to unity at white. Apply the same
+            // gain to chroma in the working color space to preserve hue.
+            if (opt.skyContrast > 0 && neutral > 0) {
+                const double t = std::clamp((mapped - .095) / .275, 0., 1.);
+                const double blend = t * t * (3 - 2 * t);
+                const double gain = 1 + opt.skyContrast * std::lerp(-.55, .29 * (1 - mapped), blend);
+                const double target = opt.linearDisplayColor ? detail::decodeSRGB(mapped * gain) : mapped * gain;
+                colorSlope *= target / neutral;
+                neutral = target;
             }
             // A gradual highlight chroma rolloff keeps bright cores from turning
             // into flat, saturated color patches while retaining middle-tone color.
@@ -446,7 +472,12 @@ AstroDevelopResult AstroDevelop::apply(const ImageBuffer& im, const AstroDevelop
     result.nearBlackPixels = blackCount.load();
     result.nearWhitePixels = whiteCount.load();
     result.image.colorEncoding = ColorEncoding::SRGB;
-    result.ok = true;
+}
+
+AstroDevelopResult AstroDevelop::apply(const ImageBuffer& im, const AstroDevelopOptions& opt,
+                                      const ImageBuffer* statisticsReference) const {
+    auto result = detail::prepareDevelopment(im, opt, statisticsReference);
+    if (result.ok) detail::renderDevelopment(result, im, opt);
     return result;
 }
 } // namespace photonstack

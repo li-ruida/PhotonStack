@@ -68,7 +68,7 @@ struct WorkspaceWelcomeView: View {
     private var sequenceCard: some View {
         WelcomeEntryCard(
             title: text("深空序列", "Deep-sky sequence"),
-            detail: text("同一天体 · 至少 3 张", "One target · At least 3 frames"),
+            detail: text("同一天体或广角银河 · 至少 3 张", "One target or Milky Way · 3+ frames"),
             symbol: "square.3.layers.3d"
         ) {
             Button(action: onImport) {

@@ -11,6 +11,8 @@ bool invalid(const std::string& text) {
 }
 int main() {
     DeepSkyRecipe recipe;
+    require(!recipe.options.developEnabled);
+    require(DeepSkyRecipe::parse("PHOTONSTACK_DEEP_SKY_RECIPE 1\n", "/tmp").options.developEnabled);
     recipe.inputs = {"/tmp/亮场 one.fit", "/tmp/quote\" and \\slash.fit", "/tmp/three.fit"};
     recipe.options.quality.overrides = {FrameSelectionOverride::Keep, FrameSelectionOverride::Reject, FrameSelectionOverride::Automatic};
     recipe.options.darks = {"/tmp/dark \"quoted\".fit", "/tmp/dark two.fit"};
@@ -19,6 +21,10 @@ int main() {
     recipe.options.develop.skyPercentile = .2F;
     recipe.options.polynomial.degree = 4;
     recipe.options.lockDenoiseStretch = true;
+    const auto legacyStars = DeepSkyRecipe::parse("PHOTONSTACK_DEEP_SKY_RECIPE 1\ndevelop.star-restoration \"0.8\"\n", "/tmp");
+    require(!legacyStars.options.recoverStarWings);
+    require(!DeepSkyRecipe::parse(legacyStars.serialize(), "/tmp").options.recoverStarWings);
+    recipe.options.recoverStarWings = true;
     const auto text = recipe.serialize();
     for (auto method : {StackMethod::Maximum, StackMethod::Minimum}) {
         auto extrema = recipe;
@@ -31,6 +37,7 @@ int main() {
         require(invalid(extrema.serialize()));
     }
     const auto parsed = DeepSkyRecipe::parse(text, "/tmp");
+    require(!parsed.options.developEnabled);
     require(parsed.inputs == recipe.inputs);
     require(parsed.options.quality.overrides == recipe.options.quality.overrides);
     require(parsed.options.darks == recipe.options.darks);
@@ -40,6 +47,7 @@ int main() {
     require(parsed.options.develop.skyPercentile == .2F);
     require(parsed.options.polynomial.degree == 4);
     require(parsed.options.lockDenoiseStretch);
+    require(parsed.options.recoverStarWings);
     require(!parsed.options.sensorPattern);
     require(!parsed.options.saveDenoiseStages);
     require(parsed.options.stack.method == StackMethod::WinsorizedSigmaClip);

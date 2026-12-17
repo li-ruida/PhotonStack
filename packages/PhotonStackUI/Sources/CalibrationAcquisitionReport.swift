@@ -23,9 +23,18 @@ struct CalibrationAcquisition: Codable, Equatable, Sendable {
     }
     func at(_ url: URL) throws -> Self { var copy = self; copy.path = try Self.canonicalPath(url); return copy }
     static func inspect(_ urls: [URL], service: any ProcessingService) async throws -> [Self] {
+        try await inspectFields(urls, service: service).map(\.acquisition)
+    }
+    struct Inspected: Decodable, Sendable {
+        var status: String
+        var acquisition: CalibrationAcquisition
+        var panel: String?
+        var panelConflict: Bool?
+        var pointing: [Double]?
+    }
+    static func inspectFields(_ urls: [URL], service: any ProcessingService) async throws -> [Inspected] {
         struct Report: Decodable {
-            struct Entry: Decodable { var status: String; var acquisition: CalibrationAcquisition }
-            var type, command, scope: String; var schema: Int; var entries: [Entry]
+            var type, command, scope: String; var schema: Int; var entries: [Inspected]
         }
         guard (1...256).contains(urls.count) else { throw failure("Inspect 1–256 FITS images at a time.") }
         let response = try await service.runCLI(arguments: ["calibration-inspect"] + urls.map(\.path))
@@ -39,7 +48,7 @@ struct CalibrationAcquisition: Codable, Equatable, Sendable {
             }
         }
         try Task.checkCancellation()
-        return report.entries.map(\.acquisition)
+        return report.entries
     }
     static func failure(_ message: String) -> NSError {
         NSError(domain: "PhotonStack.Calibration", code: 1, userInfo: [NSLocalizedDescriptionKey: message])

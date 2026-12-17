@@ -116,12 +116,18 @@ struct StackOptions {
     std::array<float, 3> cfaInterpolationGains = {1, 1, 1};
     // Match additive sky offsets before clipping; keep stellar flux and ADU range.
     bool normalizeBackground = false;
+    // Deep-sky integration has no designated photometric reference. Match
+    // the weighted mean sky of selected lights instead of the first file.
+    bool ensembleBackground = false;
     RegistrationOptions registration;
     RegistrationInterpolation interpolation = RegistrationInterpolation::Bilinear;
     // Relative exposure weights in input order; empty means equal weights.
     // These multiply coverage (and automatic quality for WeightedAverage).
     // Maximum/Minimum select unweighted finite samples; explicit weights are invalid.
     std::vector<float> frameWeights;
+    // Optional relative RGB weights at tile centers, in original input order.
+    // Winsorized RGBA integration only. Does not alter geometric coverage.
+    std::vector<FieldConfidence> fieldWeights;
     // Optional coordinate/background reference; not automatically added as an input.
     // Requires alignment. Input weights still correspond only to inputs.
     std::filesystem::path alignmentReference;

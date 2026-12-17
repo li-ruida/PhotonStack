@@ -55,6 +55,21 @@ int main() {
         for (std::size_t i = 0; i < result.image.sampleCount(); ++i)
             require(std::abs(again.image.pixels[i] - result.image.pixels[i]) < 1e-4);
     }
+    auto local = options;
+    local.method = StackMethod::WinsorizedSigmaClip;
+    local.fieldWeights.resize(3);
+    for (int y = 0; y < FieldConfidence::rows; ++y)
+        for (int x = 0; x < FieldConfidence::columns / 2; ++x)
+            local.fieldWeights[2].values[y * FieldConfidence::columns + x] = .25F;
+    const auto spatial = stacker.stack(paths, local);
+    require(spatial.ok);
+    require(std::abs(spatial.image.pixels[0] - 22.5F) < 1.e-4F);
+    require(std::abs(spatial.image.pixels[7 * 4] - 30.F) < 1.e-4F);
+    require(spatial.image.pixels[3] == 1 && std::abs(spatial.image.pixels[11] - 6.F / 7) < 1.e-5F);
+    local.fieldWeights[1].values[0] = std::numeric_limits<float>::quiet_NaN();
+    require(!stacker.stack(paths, local).ok);
+    local.fieldWeights.resize(1);
+    require(!stacker.stack(paths, local).ok);
     options.method = StackMethod::Median;
     const auto median = stacker.stack(paths, options);
     require(median.ok);

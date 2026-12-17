@@ -13,12 +13,13 @@ struct PlateSolveControl: View {
             Button(zh ? "星图定位…" : "Plate solve & review…") { presented = true }
                 .disabled(model.currentInputURL == nil || model.hasActiveProcessing)
                 .help(zh ? "请先选择图像，并等待当前任务结束" : "Select an image and wait for the current task to finish").accessibilityIdentifier("plate-solve.open")
-                .sheet(isPresented: $presented) { if let source = model.currentInputURL { PlateSolveView(model: model, source: source) } }
+                .sheet(isPresented: $presented) { if let source = model.visibleScientificMaster ?? model.currentInputURL { PlateSolveView(model: model, source: source) } }
         }
     }
 }
 struct PlateSolveView: View {
     @ObservedObject var model: PhotonStackWorkspaceModel
+    private let onSolved: ((URL) -> Void)?
     @StateObject private var session: PlateSolveSession
     @Environment(\.dismiss) private var dismiss
     @State private var saving = false
@@ -28,7 +29,11 @@ struct PlateSolveView: View {
     @AppStorage("plateSolve.indices") private var indexPaths = "[]"
     private var zh: Bool { model.language == .simplifiedChinese }
     private var locked: Bool { session.busy || saving || operation != nil }
-    init(model: PhotonStackWorkspaceModel, source: URL) { self.model = model; _session = StateObject(wrappedValue: PlateSolveSession(source: source)) }
+    init(model: PhotonStackWorkspaceModel, source: URL, onSolved: ((URL) -> Void)? = nil) {
+        self.model = model
+        self.onSolved = onSolved
+        _session = StateObject(wrappedValue: PlateSolveSession(source: source))
+    }
     var body: some View {
         ToolSheetShell(id: "plate-solve", title: zh ? "星图定位" : "Plate solving", size: .review, chinese: zh, busy: locked, onClose: { dismiss() }) {
             HStack {
@@ -131,7 +136,9 @@ struct PlateSolveView: View {
                 let file = try await session.save(to: parent.appendingPathComponent("PlateSolve-"+UUID().uuidString.prefix(8)))
                 try Task.checkCancellation()
                 guard model.project.id == projectID else { return }
-                model.showDerivedImage(file); dismiss()
+                if let onSolved { onSolved(file) }
+                else { model.showDerivedImage(file) }
+                dismiss()
             } catch is CancellationError { } catch { if !Task.isCancelled { session.error = error.localizedDescription } }
         }
     }

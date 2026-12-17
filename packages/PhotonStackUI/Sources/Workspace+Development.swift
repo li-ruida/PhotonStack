@@ -4,7 +4,9 @@ import PhotonStackProcessing
 
 extension PhotonStackWorkspaceModel {
     public func astroDevelopPreview(settings: AstroDevelopSettings) async {
-        guard let input = validatedCurrentInputURL() else { return }
+        guard let current = validatedCurrentInputURL() else { return }
+        liveTone.cancel(self)
+        let input = visibleScientificMaster ?? current
         let operationParameters = settings.operationParameters
         let output = makeCachedPreviewOutput(prefix: "astro-develop-v1", input: input, parameters: operationParameters, extension: "tiff")
         await runProcessingJob(title: "Deep Sky Development", kind: .stretch, outputURL: output) {
@@ -22,11 +24,11 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func autoStretchPreview() async {
-        guard let input = validatedCurrentInputURL() else {
-            return
-        }
-
-        let operationParameters = ["targetBackground": String(parameters.stretchTargetBackground)]
+        guard let current = validatedCurrentInputURL() else { return }
+        liveTone.cancel(self)
+        let input = visibleScientificMaster ?? current
+        let target = parameters.stretchTargetBackground
+        let operationParameters = ["targetBackground": String(target)]
         let output = makeCachedPreviewOutput(prefix: "stretch", input: input, parameters: operationParameters)
         await runProcessingJob(title: "Auto Stretch", kind: .stretch, outputURL: output) {
             if let cached = self.cachedResultIfAvailable(output: output, command: "stretch") {
@@ -37,7 +39,7 @@ extension PhotonStackWorkspaceModel {
             let result = try await self.processingService.autoStretch(
                 input: input,
                 output: output,
-                targetBackground: self.parameters.stretchTargetBackground
+                targetBackground: target
             )
             try Task.checkCancellation()
             try await self.commitPreviewAfterHistogramRefresh(output)
@@ -47,7 +49,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func localContrastPreview() async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL() else {
             return
         }
 
@@ -73,7 +75,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func denoisePreview() async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL() else {
             return
         }
 
@@ -104,7 +106,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func sharpenPreview() async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL() else {
             return
         }
 
@@ -130,7 +132,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func reduceStarsPreview() async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL() else {
             return
         }
 
@@ -161,7 +163,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func reduceComaPreview() async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL() else {
             return
         }
 
@@ -194,7 +196,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func detectStars(sigmaThreshold: Double, minPeak: Double, maxStars: Int = 50_000) async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL(allowStandaloneFITS: true) else {
             return
         }
 
@@ -227,7 +229,7 @@ extension PhotonStackWorkspaceModel {
         sigmaThreshold: Double,
         minPeak: Double
     ) async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL(allowStandaloneFITS: true) else {
             return
         }
         let targetLayerID = activeLayer.flatMap { $0.kind == .mask ? nil : $0.id }
@@ -312,7 +314,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func detectArtifactTrails() async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL(allowStandaloneFITS: true) else {
             return
         }
 
@@ -340,8 +342,8 @@ extension PhotonStackWorkspaceModel {
 
     public func refreshArtifactMarkedPreview(selectedIndices: Set<Int>) {
         guard canModifyWorkspaceProducts,
-              let input = validatedCurrentInputURL(),
               let report = artifactTrailReport,
+              let input = validatedDisplayInputURL(allowStandaloneFITS: true),
               report.sourceURL.map({ Self.urlsReferenceSameFile($0, input) }) == true
         else {
             return
@@ -354,7 +356,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func removeArtifactTrails(selectedIndices: [Int]? = nil, removeMeteors: Bool = false) async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL(allowStandaloneFITS: true) else {
             return
         }
 
@@ -513,7 +515,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func extractMeteorLayer() async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL(allowStandaloneFITS: true) else {
             return
         }
 
@@ -538,7 +540,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func restoreMeteorsFromSelectedAsset() async {
-        guard let base = validatedCurrentInputURL(), let sourceAsset = selectedAsset else {
+        guard let base = validatedDisplayInputURL(allowStandaloneFITS: true), let sourceAsset = selectedAsset else {
             return
         }
         guard rejectMissingAsset(in: [sourceAsset]) == false else {
@@ -574,7 +576,7 @@ extension PhotonStackWorkspaceModel {
         preserveBrightness: Bool = true,
         protectBrightTargets: Bool = true
     ) async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL(allowStandaloneFITS: true) else {
             return
         }
 
@@ -612,7 +614,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func detectClouds() async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL(allowStandaloneFITS: true) else {
             return
         }
 
@@ -638,7 +640,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func detectCloudsTemporally() async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL(allowStandaloneFITS: true) else {
             return
         }
         let references = temporalCloudReferenceURLs(for: input)
@@ -669,8 +671,8 @@ extension PhotonStackWorkspaceModel {
 
     public func refreshCloudMarkedPreview(selectedIndices: Set<Int>) {
         guard canModifyWorkspaceProducts,
-              let input = validatedCurrentInputURL(),
               let report = cloudRegionReport,
+              let input = validatedDisplayInputURL(allowStandaloneFITS: true),
               report.sourceURL.map({ Self.urlsReferenceSameFile($0, input) }) == true
         else {
             return
@@ -683,7 +685,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func removeClouds(selectedIndices: [Int]? = nil, strength: Double) async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL(allowStandaloneFITS: true) else {
             return
         }
 
@@ -763,7 +765,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func normalizePreview(targetBackground: Double, targetScale: Double) async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL(allowStandaloneFITS: true) else {
             return
         }
 
@@ -796,11 +798,16 @@ extension PhotonStackWorkspaceModel {
     func startPhotoAdjustment(_ adjustments: PhotoAdjustments, input: URL) {
         guard canProcessCurrentInput, !editGraphNeedsReplay, input == currentInputURL,
               PhotoAdjustments.supports(input), !adjustments.isNeutral else { return }
+        if pendingTool == .photo {
+            markPhotoDraft(for: input)
+            applyPendingAdjustment()
+            return
+        }
         launch { await self.applyPhotoAdjustment(adjustments, input: input) }
     }
 
     func applyPhotoAdjustment(_ adjustments: PhotoAdjustments, input: URL) async {
-        guard input == validatedCurrentInputURL(), PhotoAdjustments.supports(input),
+        guard input == validatedDisplayInputURL(), PhotoAdjustments.supports(input),
               !editGraphNeedsReplay, !adjustments.isNeutral else { return }
         let values = adjustments.operationParameters.merging(rawDecodeParameters()) { value, _ in value }
         let output = photoAdjustmentOutput(input: input, settings: adjustments, rawOptions: parameters.rawProcessingOptions)
@@ -830,7 +837,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func continuumTonePreview(settings: ContinuumToneSettings) async {
-        guard let input = validatedCurrentInputURL() else { return }
+        guard let input = validatedDisplayInputURL() else { return }
         guard settings.isValid else { errorMessage = processingErrorMessage(ContinuumToneError.invalidSettings); return }
         guard AssetKind.detect(from: input) != .fits else {
             errorMessage = processingErrorMessage(ContinuumToneError.displayImageRequired); return
@@ -858,7 +865,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func displayGridPreview(settings: DisplayGridSettings) async {
-        guard let input = validatedCurrentInputURL() else { return }
+        guard let input = validatedDisplayInputURL() else { return }
         guard settings.isValid else { errorMessage = processingErrorMessage(DisplayGridError.invalidSettings); return }
         guard DisplayGridSettings.supports(input) else {
             errorMessage = processingErrorMessage(DisplayGridError.displayImageRequired); return
@@ -886,7 +893,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func greenCastPreview(settings: GreenCastSettings) async {
-        guard let input = validatedCurrentInputURL() else { return }
+        guard let input = validatedDisplayInputURL() else { return }
         var normalized = settings
         normalized.amount = ProcessingLimits.normalizedFinite(settings.amount, in: 0...1, fallback: 0.65)
         normalized.backgroundLimit = ProcessingLimits.normalizedFinite(settings.backgroundLimit, in: 0...1, fallback: 0.32)
@@ -911,7 +918,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func colorNeutralizePreview(strength: Double) async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL() else {
             return
         }
 
@@ -937,7 +944,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func colorSaturatePreview(amount: Double) async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL() else {
             return
         }
 
@@ -963,7 +970,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func deconvolvePreview(iterations: Int, radius: Int, sigma: Double) async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL(allowStandaloneFITS: true) else {
             return
         }
 
@@ -997,7 +1004,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func refreshHistogram() async {
-        guard let input = validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL(allowStandaloneFITS: true) else {
             return
         }
 
@@ -1015,7 +1022,7 @@ extension PhotonStackWorkspaceModel {
         inputOverride: URL? = nil,
         referenceHistogramOverride: HistogramSnapshot? = nil
     ) async {
-        guard let input = inputOverride ?? validatedCurrentInputURL() else {
+        guard let input = validatedDisplayInputURL(), inputOverride == nil || inputOverride == input else {
             return
         }
 

@@ -110,6 +110,7 @@ public struct PhotonStackRootView: View {
     @State private var pendingLayerStackPreview = false
     @State private var inspectorPage: WorkspaceInspectorPage = .processing
     @State private var finishingRequested = false
+    @State private var showStepTitles = false
     @State private var sidebarVisibility: NavigationSplitViewVisibility = .all
     @SceneStorage("workspace.inspector.visible") private var inspectorPresented = true
     @SceneStorage("workspace.inspector.width") private var storedInspectorWidth = 340.0
@@ -118,6 +119,7 @@ public struct PhotonStackRootView: View {
     @State private var comparingFromInspector = false
     @State private var comparisonAvailable = false
     @State private var isExportSettingsPresented = false
+    @State private var choosingExportVersion = false
     @State private var pendingExportFormat: WorkspaceExportFormat?
     @State private var focusMode = false
     @State private var sidebarBeforeFocus: NavigationSplitViewVisibility = .all
@@ -155,8 +157,12 @@ public struct PhotonStackRootView: View {
         } detail: {
             VStack(spacing: 0) {
                 if let error = model.errorMessage, !error.isEmpty {
-                    StatusBanner(kind: .error, message: model.localizedMessage(error),
-                                 chinese: model.language == .simplifiedChinese)
+                    let output = model.incompleteExportURL
+                    StatusBanner(kind: output == nil ? .error : .warning,
+                                 message: output.map { $0.lastPathComponent + " · " + model.localized(.exportSidecarFailed) }
+                                    ?? model.localizedMessage(error),
+                                 chinese: model.language == .simplifiedChinese,
+                                 details: output == nil ? nil : error, revealURL: output)
                         .accessibilityIdentifier("journey.error")
                         .padding(8)
                 }
@@ -164,11 +170,11 @@ public struct PhotonStackRootView: View {
                     WorkspaceWelcomeView(
                         chinese: model.language == .simplifiedChinese,
                         recentProjects: model.recentProjects, busy: model.hasActiveProcessing,
-                        onImport: { selectWorkflow(false); startImportFiles() },
-                        onImportFolder: { selectWorkflow(false); startImportFolder() },
-                        onImportMosaicFolders: { selectWorkflow(true); startImportFolder() },
-                        onImportMosaicMasters: { selectWorkflow(true); startImportFiles() },
-                        onEditMaster: { selectWorkflow(false); startImportMaster() },
+                        onImport: { importWelcomeSelection(mosaic: false, folders: false) },
+                        onImportFolder: { importWelcomeSelection(mosaic: false, folders: true) },
+                        onImportMosaicFolders: { importWelcomeSelection(mosaic: true, folders: true) },
+                        onImportMosaicMasters: { importWelcomeSelection(mosaic: true, folders: false) },
+                        onEditMaster: startImportMaster,
                         onOpenProject: openProject,
                         onOpenRecentProject: { model.openRecentProject($0) })
                 } else {
@@ -208,7 +214,8 @@ public struct PhotonStackRootView: View {
                           }, onDismiss: { self.exportToast = nil })
                         .id(exportToast.id)
                         .accessibilityIdentifier("journey.export-success")
-                        .padding(16)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 88)
                 }
             }
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
@@ -226,11 +233,14 @@ public struct PhotonStackRootView: View {
             }
         }
         .background(PhotonStackTheme.chrome)
+        .onGeometryChange(for: Bool.self) { $0.size.width >= 1400 } action: { wide in
+            showStepTitles = wide
+        }
         .toolbarBackground(PhotonStackTheme.chrome, for: .windowToolbar)
         .toolbarBackground(.visible, for: .windowToolbar)
         .toolbar {
             WorkspaceToolbar(
-                model: model, finishingRequested: finishingRequested, focusMode: focusMode,
+                model: model, finishingRequested: finishingRequested, focusMode: focusMode, showStepTitles: showStepTitles,
                 onNewProject: presentNewProjectSheet,
                 onImportFiles: startImportFiles,
                 onImportFolder: startImportFolder,
@@ -242,7 +252,7 @@ public struct PhotonStackRootView: View {
                 onSelectWorkflow: selectWorkflow,
                 onSelectJourney: navigateJourney,
                 onMosaicImport: startImportMosaicInputs,
-                onMosaicInspect: { finishingRequested = false; inspectorPage = .processing },
+                onMosaicInspect: { showProcessingInspector(finishing: false) },
                 onMosaicFinish: { navigateJourney(.finish) },
                 onMosaicExport: { navigateJourney(.export) }
             )
@@ -261,7 +271,7 @@ public struct PhotonStackRootView: View {
             if let job = jobs.last(where: { $0.title == "Export Image" && $0.status == .succeeded }),
                let prior = previous.first(where: { $0.id == job.id }), prior.status != .succeeded,
                let output = job.outputURL {
-                exportToast = WorkspaceExportToast(id: job.id, url: output)
+                exportToast = model.incompleteExportURL == nil ? WorkspaceExportToast(id: job.id, url: output) : nil
             }
         }
         .onChange(of: inspectorVisible) { _, visible in
@@ -385,6 +395,7 @@ public struct PhotonStackRootView: View {
                     pendingCalibrationStackProject = directory
                     isCalibrationLibraryPresented = false
                 })
+                .environment(\.calibrationWorkspace, model)
         }
         .sheet(isPresented: $isCreatingProject, onDismiss: createPendingProject) {
             NewProjectSheet(
@@ -405,6 +416,8 @@ public struct PhotonStackRootView: View {
 
     private var workspaceDialogs: some View {
         workspaceSheets
+        .modifier(AdjustmentExportDecision(model: model, presented: $choosingExportVersion,
+                                           showSettings: showExportSettings))
         .confirmationDialog(
             model.localized(
                 model.assetsPendingRemoval.count > 1
@@ -466,7 +479,9 @@ public struct PhotonStackRootView: View {
             titleVisibility: .visible,
             presenting: model.pendingProjectTransition
         ) { _ in
-            Button(model.localized(.saveChangesAction)) {
+            Button(model.hasWorkspaceDrafts
+                   ? (model.language == .simplifiedChinese ? "保存已应用步骤并放弃试调" : "Save applied edits and discard drafts")
+                   : model.localized(.saveChangesAction)) {
                 saveChangesAndPerformPendingProjectTransition()
             }
             Button(model.localized(.discardChangesAction), role: .destructive) {
@@ -478,7 +493,7 @@ public struct PhotonStackRootView: View {
                 cancelPendingProjectTransition()
             }
         } message: { _ in
-            Text("\(model.project.name)\n\n\(model.localized(.unsavedChangesMessage))")
+            Text(model.project.name + "\n\n" + model.localized(.unsavedChangesMessage) + model.unsavedDraftWarning)
         }
         .modifier(PreviewCacheCleanupConfirmationModifier(model: model))
         .modifier(
@@ -499,7 +514,7 @@ public struct PhotonStackRootView: View {
                 photonStackUILogger.notice(
                     "Importing \(pendingURLs.count, privacy: .public) queued asset URL(s) after UI startup"
                 )
-                model.importAssets(from: pendingURLs)
+                model.openExternalAssets(pendingURLs)
             }
         }
         .modifier(
@@ -535,7 +550,7 @@ public struct PhotonStackRootView: View {
             guard pendingURLs.isEmpty == false else {
                 return
             }
-            model.importAssets(from: pendingURLs)
+            model.openExternalAssets(pendingURLs)
         }
         .onReceive(NotificationCenter.default.publisher(for: .photonStackOpenDeepSky)) { notification in
             deepSkyReviewFilter = notification.object as? DeepSkyReviewFilter
@@ -544,7 +559,7 @@ public struct PhotonStackRootView: View {
         .onReceive(NotificationCenter.default.publisher(for: .photonStackOpenFinishing)) { _ in
             navigateJourney(.finish)
         }
-        .onChange(of: model.currentInputURL) { _, _ in model.resetPhotoDraft() }
+        .onChange(of: model.adjustmentTarget) { _, _ in model.synchronizeAdjustmentTarget() }
         .onChange(of: model.project.id) { _, _ in
             model.resetPhotoDraft()
             finishingRequested = false
@@ -554,6 +569,7 @@ public struct PhotonStackRootView: View {
             pendingProductManifestExport = false
             pendingLayerStackPreview = false
             pendingExportFormat = nil
+            choosingExportVersion = false
             isExportSettingsPresented = false
             comparingFromInspector = false
         }
@@ -638,9 +654,16 @@ public struct PhotonStackRootView: View {
         .photonStackTheme(appearance: model.appearance, canvasBackground: model.canvasBackground)
     }
 
+    private func showProcessingInspector(finishing: Bool) {
+        exitFocusMode()
+        finishingRequested = finishing
+        inspectorPage = .processing
+        inspectorPresented = true
+    }
+
     private func navigateJourney(_ step: WorkspaceJourneyStep) {
         guard !model.hasActiveProcessing else { return }
-        if model.usesMosaicWorkflow, step == .finish || step == .export,
+        if model.usesMosaicWorkflow, step == .finish,
            !model.isWorkingOnLatestMosaic {
             model.showLatestMosaicResult()
         }
@@ -656,25 +679,36 @@ public struct PhotonStackRootView: View {
             if !model.usesMosaicWorkflow, model.isShowingSelectedOriginal, model.journeyResultIsCurrent {
                 model.showLatestDeepSkyResult()
             }
-            finishingRequested = true
-            inspectorPage = .processing
-            exitFocusMode()
-            inspectorPresented = true
+            showProcessingInspector(finishing: true)
         case .export:
-            if model.canExportCurrentImage {
-                pendingExportFormat = nil
-                isExportSettingsPresented = true
-            }
+            guard model.canRequestImageExport else { return }
+            model.endExportChoice()
+            if model.pendingTool != nil { choosingExportVersion = true }
+            else { showExportSettings() }
         }
     }
 
+    private func showExportSettings() {
+        guard model.canExportCurrentImage, !model.hasActiveProcessing else { model.endExportChoice(); return }
+        pendingExportFormat = nil
+        isExportSettingsPresented = true
+    }
+
     private func chooseExportDestination() {
-        guard let format = pendingExportFormat else { return }
+        guard let format = pendingExportFormat else {
+            model.endExportChoice()
+            model.pendingFITSExportChoice = nil
+            return
+        }
         pendingExportFormat = nil
         #if os(macOS)
         guard model.canExportCurrentImage,
               let output = NativeFilePanels.exportImageURL(message: model.localized(.exportImageMessage), format: format)
-        else { return }
+        else {
+            model.endExportChoice()
+            model.pendingFITSExportChoice = nil
+            return
+        }
         if model.usesMosaicWorkflow {
             finishingRequested = true
             inspectorPage = .processing
@@ -741,13 +775,30 @@ public struct PhotonStackRootView: View {
         #endif
     }
 
+    private func importWelcomeSelection(mosaic: Bool, folders: Bool) {
+        #if os(macOS)
+        let urls: [URL]?
+        if folders && mosaic {
+            urls = NativeFilePanels.mosaicFolders(chinese: model.language == .simplifiedChinese)
+        } else if folders {
+            urls = NativeFilePanels.importAssetFolderURL(message: model.localized(.importFolderMessage)).map { [$0] }
+        } else {
+            urls = NativeFilePanels.importAssetURLs(message: model.localized(.importFilesMessage))
+        }
+        guard let urls, model.importWelcomeAssets(urls, mosaic: mosaic) else { return }
+        showProcessingInspector(finishing: false)
+        #else
+        isImporting = true
+        #endif
+    }
+
     private func startImportMaster() {
         #if os(macOS)
-        if let urls = NativeFilePanels.importAssetURLs(message: model.language == .simplifiedChinese
-            ? "选择已堆栈的 FITS / TIFF 或要调整的单张照片。" : "Choose a FITS / TIFF master or a single image to finish.") {
-            model.importAssets(from: urls)
-            finishingRequested = true
-            inspectorPage = .processing
+        let message = model.language == .simplifiedChinese
+            ? "选择已堆栈的 FITS / TIFF 或要调整的单张照片。" : "Choose a FITS / TIFF master or a single image to finish."
+        if let urls = NativeFilePanels.importAssetURLs(message: message, multiple: false),
+           model.importWelcomeAssets(urls, mosaic: false) {
+            showProcessingInspector(finishing: true)
         }
         #else
         finishingRequested = true

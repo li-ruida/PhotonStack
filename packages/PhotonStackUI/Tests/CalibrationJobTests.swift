@@ -412,7 +412,7 @@ func calibrationBatchResumesCalibrationAndRetainsFailedGroupAttempts() async thr
     await #expect(throws: (any Error).self) { try await f.library.runBatch(target) }
 }
 
-private func starJobFITS(_ url: URL, role: String, sequence: Int) throws {
+private func starJobFITS(_ url: URL, role: String, sequence: Int, monoFilter: String? = nil) throws {
     try jobFITS(url, role: role, value: 0, exposure: role == "Bias" ? 0 : 60, day: sequence < 2 ? 15 : 16, sequence: sequence)
     let data = try Data(contentsOf: url)
     var header = String(decoding: data.prefix(2880), as: UTF8.self)
@@ -420,6 +420,10 @@ private func starJobFITS(_ url: URL, role: String, sequence: Int) throws {
         let start = try #require(header.range(of: key.padding(toLength: 8, withPad: " ", startingAt: 0) + "= ")?.lowerBound)
         let end = header.index(start, offsetBy: 80)
         header.replaceSubrange(start..<end, with: (key.padding(toLength: 8, withPad: " ", startingAt: 0) + "= " + value).padding(toLength: 80, withPad: " ", startingAt: 0))
+    }
+    if let monoFilter {
+        header = header.replacingOccurrences(of: "BAYERPAT= 'RGGB'", with: "PSLAYOUT= 'MONO'")
+        header = header.replacingOccurrences(of: "FILTER  = 'Ha'  ", with: "FILTER  = '\(monoFilter)'".padding(toLength: 16, withPad: " ", startingAt: 0))
     }
     var output = Data(header.utf8)
     var stars: [(Double, Double, Double)] = []
@@ -470,6 +474,8 @@ func calibrationBatchStacksCompatibleDatesAndSkipsVerifiedResults() async throws
     let projectURL = batchURL.appendingPathComponent(attempt + "/project")
     let project = try await ProjectRepository().load(from: projectURL)
     #expect(project.deepSkySettings?.lastReport?.success == true && project.workspaceState?.previewURL != nil)
+    #expect(project.deepSkySettings?.lastReport?.monoPaths.isEmpty == true)
+    #expect(CalibrationChannel.choices(in: batch).isEmpty)
     try await library.verifyStackProject(project)
     let before = try Data(contentsOf: batchURL.appendingPathComponent("batch.json"))
     // A completed queue can be verified without mounted original files.
@@ -523,4 +529,108 @@ func cfaDrizzleAppServiceKeepsCoverageThroughRefinishing() async throws {
     await #expect(throws: (any Error).self) {
         try await service.finishDeepSky(recipe: recipe, master: master, outputDirectory: root.appendingPathComponent("missing-weight"), previous: report)
     }
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"] != nil))
+@MainActor func calibrationBatchMonoThroughRegistrationAndComposition() async throws {
+    let fm = FileManager.default, cli = try #require(ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"])
+    let root = fm.temporaryDirectory.appendingPathComponent("CalibrationMono-\(UUID())")
+    try fm.createDirectory(at: root, withIntermediateDirectories: false); defer { try? fm.removeItem(at: root) }
+    let service = CLIProcessingService(executableURL: URL(fileURLWithPath: cli))
+    let library = CalibrationLibrary(root: root.appendingPathComponent("library"), service: service)
+    let bias = root.appendingPathComponent("bias.fits")
+    try starJobFITS(bias, role: "Bias", sequence: 0, monoFilter: "Ha")
+    _ = try await library.importMaster(bias, label: "Bias", role: "bias", biasState: "included", notes: "Generated")
+    let lights = try ["Ha", "OIII"].flatMap { filter in
+        try (0..<4).map { i in
+            let url = root.appendingPathComponent("\(filter)-\(i).fits")
+            try starJobFITS(url, role: "Light", sequence: i, monoFilter: filter)
+            return url
+        }
+    }
+    let entries = try await library.list(), review = try await library.plan(lights: lights, entries: entries, tolerance: 1)
+    var draft = try CalibrationJobDraft(review: review, entries: entries)
+    draft.fillUniqueCandidates()
+    for role in [1,2] { draft.assign(CalibrationJobDraft.omitted, role: role, frames: Array(lights.indices)) }
+    let preview = try await library.draftPlanner(draft)
+    #expect(preview.preview(.init()).map { $0.rows.count } == [4, 4])
+    let perDate = CalibrationStackGrouping(night: .utc)
+    #expect(preview.preview(perDate).count == 4)
+    let job = root.appendingPathComponent("job"), batchURL = root.appendingPathComponent("batch")
+    let report = try await library.runCalibration(draft, to: job)
+    _ = try await library.createBatch(calibration: job, expected: report, destination: batchURL, backend: .cpu, grouping: .init())
+    let batch = try await library.runBatch(batchURL)
+    #expect(batch.complete, "\(batch.items.map(\.message))")
+    let selections = try await library.channelChoices(in: batchURL)
+    #expect(selections.count == 2)
+    let session = ChannelCompositionSession()
+    let preset = try session.useBatchChannels(selections)
+    #expect(preset == .hoo && !session.aligned && session.masters.map(\.name) == ["Ha", "OIII"])
+    let registered = root.appendingPathComponent("registered")
+    _ = try await session.registration.register(session, output: registered, using: service)
+    #expect(session.canCompose)
+    let composed = root.appendingPathComponent("composed"), replayed = root.appendingPathComponent("replayed")
+    let rgb = try await session.compose(output: composed, using: service)
+    _ = try await service.runCLI(arguments: ["channel-replay", "--recipe", composed.appendingPathComponent("recipe.txt").path, "--output-dir", replayed.path])
+    #expect(try Data(contentsOf: rgb) == Data(contentsOf: replayed.appendingPathComponent("RGB.fits")))
+    // A later job extends only Ha. The OIII attempt and old Ha directory survive.
+    let next = try (4...6).map { i in
+        let url = root.appendingPathComponent("next-Ha-\(i).fits")
+        try starJobFITS(url, role: "Light", sequence: i, monoFilter: "Ha")
+        return url
+    }
+    let review2 = try await library.plan(lights: next, entries: entries, tolerance: 1)
+    var additional = try CalibrationJobDraft(review: review2, entries: entries)
+    additional.fillUniqueCandidates()
+    for role in [1,2] { additional.assign(CalibrationJobDraft.omitted, role: role, frames: Array(next.indices)) }
+    let job2 = root.appendingPathComponent("job2")
+    let report2 = try await library.runCalibration(additional, to: job2)
+    let extra = CalibrationStackSource(directory: job2.path, jobSHA: report2.jobSHA)
+    let extended = try await library.appendBatch(batchURL, expected: batch, additional: [extra], grouping: .init())
+    #expect(extended.items.first { $0.filter == "Ha" }?.count == 7)
+    #expect(extended.items.first { $0.filter == "Ha" }?.attempt == nil)
+    #expect(extended.items.first { $0.filter == "OIII" }?.attempt == batch.items.first { $0.filter == "OIII" }?.attempt)
+    let complete = try await library.runBatch(batchURL)
+    #expect(complete.complete, "\(complete.items.map(\.message))")
+    let verified = try await library.inspectBatch(batchURL)
+    let ha = try #require(verified.items.first { $0.filter == "Ha" }?.attempt)
+    let appended = try await ProjectRepository().load(from: batchURL.appendingPathComponent(ha + "/project"))
+    #expect(appended.assets.count == 7 && appended.artifacts.filter { $0.parameters["mode"] == "calibration-job-copy" }.count == 2)
+    #expect(fm.fileExists(atPath: selections[0].path))
+    try session.useBatchChannels(selections)
+    try Data("changed".utf8).write(to: URL(fileURLWithPath: selections[0].path))
+    await #expect(throws: (any Error).self) { try await ChannelCompositionSession.verifyBatchInputs(session.masters) }
+}
+
+@Test func calibrationStackPlanningBoundariesAndFields() throws {
+    var a = CalibrationAcquisition(path: "/mono.fits", sha: String(repeating: "a", count: 64), bytes: 1024,
+      width: 64, height: 64, channels: 1, bitpix: -32,
+      text: ["timeSystem":"UTC","observedAt":"2026-10-15T22:15:00","object":"M","filter":"Ha","camera":"Camera",
+             "cameraSerial":"1","readoutMode":"standard","sampling":"mono","opticalTrain":"Scope","units":"ADU","domain":"linear"],
+      numeric: ["exposure":60,"gain":100,"offset":20,"binX":1,"binY":1,"originX":0,"originY":0], sourceKeys: [:], issues: [])
+    func field(_ i: Int, panel: String? = nil, ra: Double? = nil, master: String = "A") -> CalibrationStackField {
+        .init(index: i, job: 0, group: 0, evidence: .init(status: "inspected", acquisition: a, panel: panel, pointing: ra.map { [$0, 0, 1] }), masters: [master], ready: true)
+    }
+    let rows = (0..<2001).map { field($0) }
+    for count in [2, 3, 2000, 2001] {
+        let planner = CalibrationStackPlanner(rows: Array(rows.prefix(count)))
+        let result = planner.preview(.init())
+        #expect(result.count == 1 && result[0].valid == (3...2000).contains(count))
+        if count == 2001 {
+            let split = planner.preview(.init(splitLarge: true))
+            #expect(split.map { $0.rows.count } == [1000, 1001])
+            #expect(split.flatMap(\.rows).map(\.index) == Array(0..<count))
+        }
+    }
+    let p = CalibrationStackPlanner(rows: [field(0, panel: "A"), field(1, panel: "B"), field(2, ra: 359.99), field(3, ra: 0.01), field(4, ra: 0.6), field(5)])
+    #expect(p.preview(.init()).map { $0.rows.count } == [1,1,2,1,1])
+    let six = Array(rows.prefix(3)) + [field(3, master: "B"), field(4, master: "B"), field(5, master: "B")]
+    #expect(CalibrationStackPlanner(rows: six).preview(.init(splitMasters: true)).count == 2)
+    a.text["observedAt"] = "2026-10-16T01:15:00"
+    let across = CalibrationStackPlanner(rows: [rows[0], field(1)])
+    #expect(across.preview(.init(night: .observing, utcOffsetMinutes: 0)).count == 1)
+    #expect(across.preview(.init(night: .utc)).count == 2)
+    a.numeric["exposure"] = 90
+    let exposures = CalibrationStackPlanner(rows: [rows[0], field(1)])
+    #expect(exposures.preview(.init()).count == 2)
 }

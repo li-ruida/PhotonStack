@@ -45,11 +45,13 @@ struct AssetSidebar: View {
         let search = SidebarAssetSearch(searchText)
         let groups = model.sidebarAssetGroups.matching(search)
         let selection = visibleSelection(in: groups, search: search)
+        let draftInputs = Set(model.adjustments.parked.keys.map(\.input))
         VStack(spacing: 0) {
             if model.currentResultURL != nil {
                 Button { model.showCurrentResult() } label: {
                     HStack(spacing: 8) {
                         Label(model.language == .simplifiedChinese ? "当前成片" : "Current result", systemImage: "photo.badge.checkmark")
+                        if model.currentResultURL.map(draftInputs.contains) == true { parkedDraftLabel }
                         Spacer()
                         if model.isShowingCurrentResult { Image(systemName: "checkmark").accessibilityHidden(true) }
                     }
@@ -71,6 +73,8 @@ struct AssetSidebar: View {
                 Button { model.showLatestMosaicResult() } label: {
                     HStack {
                         Label(model.language == .simplifiedChinese ? "拼接成片" : "Mosaic result", systemImage: "rectangle.3.group")
+                        if let id = model.latestMosaicOperation?.id,
+                           model.adjustments.parked.keys.contains(where: { $0.operation == id }) { parkedDraftLabel }
                         Spacer()
                         if model.isShowingMosaicResult { Image(systemName: "checkmark") }
                     }
@@ -93,6 +97,7 @@ struct AssetSidebar: View {
                     HStack(spacing: 8) {
                         Image(systemName: "photo.stack")
                         Text(model.language == .simplifiedChinese ? "堆栈成片" : "Stack result")
+                        if model.latestDeepSkyResultURL.map(draftInputs.contains) == true { parkedDraftLabel }
                         Spacer()
                         if model.isShowingLatestDeepSkyResult {
                             Image(systemName: "checkmark").accessibilityHidden(true)
@@ -163,7 +168,8 @@ struct AssetSidebar: View {
                                             .accessibilityLabel(disclosureLabel(expanded: expanded) + " " + asset.displayName)
                                         }
                                         SidebarAssetRow(asset: asset, language: model.language,
-                                                        isSelected: selection == row, isProcessing: model.isProcessing) {
+                                                        isSelected: selection == row, isProcessing: model.isProcessing,
+                                                        hasDraft: draftInputs.contains(asset.originalURL)) {
                                             model.requestAssetRemoval(asset)
                                         }
                                     }
@@ -242,6 +248,12 @@ struct AssetSidebar: View {
         }
         .navigationTitle(model.project.name)
         .navigationSplitViewColumnWidth(min: 220, ideal: 280, max: 360)
+    }
+
+    private var parkedDraftLabel: some View {
+        Text(model.language == .simplifiedChinese ? "试调" : "Draft")
+            .font(.caption).foregroundStyle(.secondary)
+            .help(model.language == .simplifiedChinese ? "返回继续未应用的调整" : "Return to resume unapplied edits")
     }
 
     private func visibleSelection(in groups: [SidebarAssetGroup], search: SidebarAssetSearch) -> SidebarSelection? {
@@ -573,6 +585,7 @@ private struct SidebarAssetRow: View {
     let language: AppLanguage
     let isSelected: Bool
     let isProcessing: Bool
+    let hasDraft: Bool
     let remove: () -> Void
     @State private var isHovered = false
     @State private var missing = false
@@ -627,7 +640,8 @@ private struct SidebarAssetRow: View {
             return language == .simplifiedChinese ? "\(group.frames.count) 帧 · \(asset.kind.rawValue.uppercased())"
                 : "\(group.frames.count) frames · \(asset.kind.rawValue.uppercased())"
         }
-        var parts = [asset.kind.rawValue.uppercased()]
+        var parts = hasDraft ? [language == .simplifiedChinese ? "试调" : "Draft"] : []
+        parts.append(asset.kind.rawValue.uppercased())
         if let width = asset.metadata?.width, let height = asset.metadata?.height {
             parts.append("\(width) x \(height)")
         } else {

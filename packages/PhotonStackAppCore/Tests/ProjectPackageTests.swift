@@ -141,3 +141,80 @@ func packageAutosaveRejectsDamagedProducts(_ damage: String) async throws {
     #expect(copy != archived)
     #expect(try Data(contentsOf: copy) == Data([1, 2, 3]))
 }
+
+@Test(arguments: [false, true])
+func packageDetectsSameSizeSameDateRewrite(atomic: Bool) async throws {
+    let root = try fixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let folder = root.appendingPathComponent("versions.photonstack")
+    let product = root.appendingPathComponent("version.tiff")
+    let stamp = Date(timeIntervalSince1970: 1_700_000_100)
+    let repository = ProjectRepository()
+    var project = PhotonStackProject(name: "A")
+    project.artifacts = [ProcessingArtifact(kind: .editedImage, name: "Edit", outputURLs: [product])]
+    for byte in [UInt8(1), 2] {
+        try Data(repeating: byte, count: 4096).write(to: product, options: atomic ? .atomic : [])
+        try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: product.path)
+        try await repository.autosave(project, to: folder)
+    }
+    let revisions = try await repository.history(in: folder)
+    try #require(revisions.count == 2)
+    for (index, rev) in revisions.reversed().enumerated() {
+        let read = try await repository.load(from: folder, revision: rev.id)
+        let file = try #require(read.artifacts.first?.outputURLs.first)
+        #expect(try Data(contentsOf: file) == Data(repeating: UInt8(index+1), count: 4096))
+    }
+}
+
+@Test func packageInventoryPreservesManualAndAutomaticHistoryInCompactCopy() async throws {
+    let root = try fixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let repository = ProjectRepository()
+    var project = PhotonStackProject(name: "Sequence")
+    let source = root.appendingPathComponent("A.photonstack")
+    let target = root.appendingPathComponent("B.photonstack")
+    for i in 0...20 {
+        let output = root.appendingPathComponent("image\(i).tiff")
+        try Data([UInt8(i)]).write(to: output)
+        project.artifacts = [ProcessingArtifact(kind: .editedImage, name: "\(i)", outputURLs: [output])]
+        if i == 0 { try await repository.save(project, to: source) }
+        else { try await repository.autosave(project, to: source) }
+    }
+    let before = try await repository.inventory(in: source, projectID: project.id)
+    #expect(before.liveCount == 13 && before.liveBytes == 13 && before.historicalBytes == 12)
+    #expect(before.unreferencedBytes == 8 && before.missing.isEmpty)
+    try await repository.copySavedRevisions(from: source, projectID: project.id, to: target)
+    let after = try await repository.inventory(in: target, projectID: project.id)
+    #expect(after.revisionCount == 13 && after.liveCount == 13 && after.unreferencedBytes == 0)
+    #expect(before.unreferenced.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+    for revision in try await repository.history(in: target) {
+        let saved = try await repository.load(from: target, revision: revision.id)
+        let file = try #require(saved.artifacts.first?.outputURLs.first)
+        #expect(try Data(contentsOf: file) == Data([UInt8(revision.id - 1)]))
+    }
+    let latest = try await repository.load(from: target)
+    let file = try #require(latest.artifacts.first?.outputURLs.first)
+    try FileManager.default.removeItem(at: file)
+    #expect(try await repository.inventory(in: target, projectID: project.id).missing.map(\.path) == [file.path])
+    let failedCopy = root.appendingPathComponent("C.photonstack")
+    await #expect(throws: (any Error).self) {
+        try await repository.copySavedRevisions(from: target, projectID: project.id, to: failedCopy)
+    }
+    #expect(!FileManager.default.fileExists(atPath: failedCopy.path))
+}
+
+@Test func packageIndependentSiblingsStayLinear() async throws {
+    let root = try fixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let repository = ProjectRepository()
+    let folder = root.appendingPathComponent("siblings.photonstack")
+    var project = PhotonStackProject(name: "Independent edits")
+    for i in 1...8 {
+        let file = root.appendingPathComponent("edit-\(i).tiff")
+        try Data([UInt8(i)]).write(to: file)
+        project.artifacts.append(ProcessingArtifact(kind: .editedImage, name: "v\(i)", outputURLs: [file]))
+        try await repository.autosave(project, to: folder)
+    }
+    let inventory = try await repository.inventory(in: folder, projectID: project.id)
+    #expect(inventory.liveCount == 8 && inventory.liveBytes == 8 && inventory.historicalBytes == 0)
+}

@@ -4,8 +4,10 @@
 #include "SpectralData.hpp"
 #include "photonstack/FitsCodec.hpp"
 #include <algorithm>
+#include <charconv>
 #include <iostream>
 #include <optional>
+#include <string_view>
 namespace {
 using namespace photonstack;
 using namespace photonstack::cli;
@@ -80,7 +82,8 @@ void writeRecipe(const fs::path& path, const Recipe& r) {
         out << "product " << name << ' ' << sha << '\n';
     save(path, out.str());
 }
-Recipe readRecipe(const fs::path& path, bool inspectDependencies) {
+std::string calibrationSummary(const Recipe& recipe, const SpectralProfile& profile, std::string_view saved);
+Recipe readRecipe(const fs::path& path, bool inspectDependencies, std::string* summary = nullptr) {
     if (fs::file_size(path) > 2 * 1024 * 1024)
         throw std::invalid_argument("Spectral recipe too large");
     Recipe r;
@@ -124,18 +127,44 @@ Recipe readRecipe(const fs::path& path, bool inspectDependencies) {
     for (const auto& name : expected)
         if (!r.products.contains(name))
             throw std::invalid_argument("Missing spectral product");
-    verifySource(r);
-    verify(path.parent_path(), r.dependencies);
-    verify(path.parent_path(), r.products);
-    if (fs::file_size(path.parent_path() / "report.json") > 64 * 1024 * 1024 ||
-        !bytes(path.parent_path() / "report.json")
-             .starts_with("{\"configuration\":" + channelJSON(configuration(r)) + ","))
+    const auto directory = path.parent_path();
+    // A portable evidence directory can contain a byte-identical solved
+    // master. Verify the original configuration verbatim before substituting
+    // this local read path. Never accept a renamed file on trust.
+    Recipe input = r;
+    const auto portable = directory / "source-master.fits";
+    if (r.source.is_absolute() && fs::is_regular_file(fs::symlink_status(portable)))
+        input.source = fs::absolute(portable);
+    // The source, rendered products, and spectral samples have independent
+    // digests. Keep at most three readers active and join before consuming
+    // the report. Replaying still reads the catalog only once (in run).
+    std::optional<SpectralProfile> profile;
+    auto check = [&](size_t job) {
+        if (job == 0) {
+            verifySource(input);
+        } else if (job == 1) {
+            verify(directory, r.dependencies);
+            if (inspectDependencies) {
+                profile = readSpectralProfile(directory / "profile.txt");
+                (void)readSpectralCatalog(directory / "catalog.txt");
+            }
+        } else {
+            verify(directory, r.products);
+        }
+    };
+    if (summary && r.valid && detail::rangeWorkerLimit >= 3)
+        detail::runWorkers(3, check);
+    else
+        for (size_t job = 0; job < 3; ++job)
+            check(job);
+    if (fs::file_size(path.parent_path() / "report.json") > 64 * 1024 * 1024)
+        throw std::runtime_error("Spectral report too large");
+    auto saved = bytes(path.parent_path() / "report.json");
+    if (!saved.starts_with("{\"configuration\":" + channelJSON(configuration(r)) + ","))
         throw std::runtime_error("Spectral report does not match saved source, options and dependencies");
-    if (inspectDependencies) {
-        (void)readSpectralProfile(path.parent_path() / "profile.txt");
-        (void)readSpectralCatalog(path.parent_path() / "catalog.txt");
-    }
-    return r;
+    if (summary && r.valid)
+        *summary = calibrationSummary(r, profile.value(), saved);
+    return input;
 }
 void number(std::ostream& out, double value) {
     if (std::isfinite(value))
@@ -267,6 +296,7 @@ std::string report(const Recipe& recipe, const SpectralProfile& p, const Spectra
         << "\"Catalog coordinates are supplied at the stated epoch; verify compatibility with the image.\","
         << "\"Background noise excludes source shot noise and resampling covariance; undetected companions and "
            "variability may remain.\"";
+    if (p.mode == "filtered") out << ',' << channelJSON(filteredLimit);
     if (p.narrowband) out << ",\"Nominal passbands are approximate. Sample spacing is not spectral resolving power; unresolved spectral features and filter/QE errors are not included in the quoted errors.\",\"Narrowband stellar balance does not recover broadband star colors, physical emission-line fluxes or an artistic SHO/HOO palette.\"";
     out << "]}\n";
     return out.str();
@@ -417,7 +447,93 @@ void run(Recipe r, const fs::path& profile, const fs::path& catalog, const fs::p
         throw;
     }
 }
+// Read only the fixed fit record that report() writes in the SHA-verified
+// SPCC-1 product. Re-fitting to obtain these counts would derive a second
+// calibration and could disagree with the gains baked into the master.
+std::pair<unsigned, unsigned> savedFitCounts(std::string_view saved, const Recipe& recipe) {
+    constexpr std::string_view prefix = R"(,"fit":{"valid":true,"reason":"","training":)";
+    const auto start = saved.find(prefix);
+    if (start == std::string_view::npos)
+        throw std::runtime_error("Missing validated spectral fit");
+    saved.remove_prefix(start + prefix.size());
+    auto count = [&](std::string_view delimiter) {
+        unsigned value = 0;
+        const auto parsed = std::from_chars(saved.data(), saved.data() + saved.size(), value);
+        saved.remove_prefix(parsed.ptr - saved.data());
+        if (parsed.ec != std::errc{} || !saved.starts_with(delimiter))
+            throw std::runtime_error("Invalid spectral fit record");
+        saved.remove_prefix(delimiter.size());
+        return value;
+    };
+    const auto training = count(R"(,"validation":)");
+    const auto validation = count(R"(,"rejected":)");
+    count(R"(,"regions":)");
+    const auto regions = count(R"(,"gains":)");
+    std::ostringstream gains;
+    gains << std::setprecision(17);
+    array(gains, recipe.gains);
+    if (training < 12 || validation < 6 || regions < 4 || regions > 16 || !saved.starts_with(gains.str() + ","))
+        throw std::runtime_error("Spectral fit does not match the validated recipe");
+    return {training, validation};
+}
+std::string calibrationSummary(const Recipe& recipe, const SpectralProfile& profile, std::string_view saved) {
+    const auto [training, validation] = savedFitCounts(saved, recipe);
+    std::ostringstream out;
+    out << std::setprecision(17)
+        << "{\"profileName\":" << channelJSON(profile.name) << ",\"mode\":" << channelJSON(profile.mode)
+        << ",\"quality\":" << channelJSON(profile.quality) << ",\"whiteName\":" << channelJSON(profile.whiteName)
+        << ",\"sourceSHA\":" << channelJSON(recipe.sha)
+        << ",\"profileSHA\":" << channelJSON(recipe.dependencies.at("profile.txt"))
+        << ",\"catalogSHA\":" << channelJSON(recipe.dependencies.at("catalog.txt"))
+        << ",\"calibratedSHA\":" << channelJSON(recipe.products.at("calibrated.fits"))
+        << ",\"training\":" << training << ",\"validation\":" << validation << ",\"gains\":";
+    array(out, recipe.gains);
+    if (profile.mode == "filtered")
+        out << ",\"limitations\":[" << channelJSON(filteredLimit) << ']';
+    out << '}';
+    return out.str();
+}
 } // namespace
+
+// Match the app's bounded signature check, even if a damaged dependency
+// prevents reopening the review. The filename alone is not evidence.
+bool photonstack::cli::isSavedSpectralProduct(const std::filesystem::path& input) {
+    const auto source = std::filesystem::canonical(input);
+    if (source.filename() != "calibrated.fits")
+        return false;
+    const auto adjacent = source.parent_path() / "recipe.txt";
+    if (!std::filesystem::is_regular_file(adjacent))
+        return false;
+    constexpr std::string_view magic = "PhotonStack-SPCC-1\n";
+    std::array<char, magic.size()> prefix{};
+    return std::ifstream(adjacent, std::ios::binary).read(prefix.data(), prefix.size()) &&
+           std::string_view(prefix.data(), prefix.size()) == magic;
+}
+
+photonstack::cli::SpectralReviewInput
+photonstack::cli::readSpectralReviewInput(const std::filesystem::path& input) {
+    // PSCOLOR alone cannot distinguish an ordinary linear stack from an
+    // SPCC result. Require the complete, verified saved calibration.
+    const auto path = fs::canonical(input);
+    const auto directory = path.parent_path();
+    const auto version = regularFileVersion(path);
+    if (!isFitsPath(input) || path.filename() != "calibrated.fits" || !version ||
+        !fs::is_regular_file(directory / "recipe.txt"))
+        throw std::invalid_argument("Select calibrated.fits in a saved PhotonStack SPCC result");
+    std::string summary;
+    const auto recipe = readRecipe(directory / "recipe.txt", true, &summary);
+    if (!recipe.valid)
+        throw std::invalid_argument("Spectral review requires a validated SPCC result");
+    const auto metadata = FitsCodec().inspect(path);
+    if (!metadata.ok || (metadata.metadata.channels != 3 && metadata.metadata.channels != 4))
+        throw std::invalid_argument("Spectral review requires native RGB FITS");
+    auto calibrated = readLinearScienceImage(path);
+    if (!calibrated.sky || regularFileVersion(path) != version || fs::canonical(input) != path)
+        throw std::runtime_error("Spectral master changed or has no sky solution");
+
+    return {std::move(calibrated.image), std::move(summary)};
+}
+
 int runSpectralCalibration(const std::vector<std::string>& args) {
     const bool fresh = args[0] == "spcc", inspect = args[0] == "spcc-inspect", replay = args[0] == "spcc-replay",
                exporting = args[0] == "spcc-export", display = args[0] == "spcc-preview";
@@ -443,6 +559,8 @@ int runSpectralCalibration(const std::vector<std::string>& args) {
                 throw std::invalid_argument("Specify spectral --input, --profile, --catalog and --output-dir");
         Recipe r;
         r.source = fs::canonical(values.at("--input"));
+        if (isSavedSpectralProduct(r.source))
+            throw std::invalid_argument("Already calibrated. Open the SPCC recipe or select the original linear master");
         r.sha = fileSHA256(r.source);
         if (values.contains("--expected-sha") && r.sha != values.at("--expected-sha"))
             throw std::runtime_error("Spectral source changed");
@@ -482,7 +600,8 @@ int runSpectralCalibration(const std::vector<std::string>& args) {
     if (!values.contains("--recipe"))
         throw std::invalid_argument("Specify spectral --recipe");
     const fs::path path = fs::canonical(values.at("--recipe"));
-    const auto r = readRecipe(path, !replay);
+    std::string summary;
+    const auto r = readRecipe(path, !replay, display || exporting ? &summary : nullptr);
     if (values.contains("--expected-sha") && r.sha != values.at("--expected-sha"))
         throw std::runtime_error("Spectral recipe belongs to another source");
     if (values.contains("--full-resolution") && values.at("--full-resolution") != "0" && values.at("--full-resolution") != "1")
@@ -528,7 +647,7 @@ int runSpectralCalibration(const std::vector<std::string>& args) {
     verify(path.parent_path(), r.dependencies);
     verify(path.parent_path(), r.products);
     publication.publish();
-    std::cout << "{\"type\":\"complete\",\"command\":" << channelJSON(args[0]) << ",\"output\":"
+    std::cout << "{\"type\":\"complete\",\"command\":" << channelJSON(args[0]) << ",\"spcc\":" << summary << ",\"output\":"
               << channelJSON(fs::absolute(output).string()) << "}\n";
     return 0;
 }

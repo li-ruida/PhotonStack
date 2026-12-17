@@ -43,7 +43,17 @@ public struct ReusableWorkflow: Identifiable, Codable, Equatable, Sendable {
         guard sequenceIndices.isEmpty || sequenceIndices == [0] else {
             throw WorkflowError("堆栈必须是工作流的第一步，且只能出现一次 / Stack must be the first and only sequence step")
         }
-        for step in steps { try step.validate() }
+        for (index, step) in steps.enumerated() {
+            try step.validate()
+            if step.isFITSReviewCopy, index != 0 {
+                if ["spectral", "spectral-structure", "spcc"].contains(step.parameters["fitsPreviewMode"] ?? "") {
+                    throw WorkflowError("请从独立校准的 SPCC 母片开始工作流 / Start the workflow with an independently calibrated SPCC master.")
+                }
+                guard index == 1, let stack = steps[0].deepSkyValues, stack["develop.enabled"] != "on" else {
+                    throw WorkflowError("FITS 显示副本只能来自原片或未显影的深空堆栈 / A FITS display copy requires an original or undeveloped deep-sky stack")
+                }
+            }
+        }
     }
 }
 
@@ -74,6 +84,13 @@ public struct WorkflowStep: Codable, Equatable, Sendable {
     }
 
     public var isSequence: Bool { kind == .stack || kind == .drizzle }
+    public var isFITSReviewCopy: Bool { kind == .stretch && parameters["mode"] == EditOperation.fitsReviewCopyMode }
+
+    // Keep the requested policy. Fallback, coverage rectangle and calibration
+    // are determined by each new image, and all file identities stay local.
+    private static let reviewKeys: Set<String> = [
+        "mode", "fitsPreviewMode", "fitsDebayer", "fitsDemosaic", "fitsCFAGains", "trimCoverage",
+    ]
     public static let targetSpecificRecipeKeys: Set<String> = [
         "calibration.darks", "calibration.biases", "calibration.flats",
         "selection.overrides", "registration.reference", "stack.weights", "background.exclusions",
@@ -105,7 +122,7 @@ public struct WorkflowStep: Codable, Equatable, Sendable {
         if operation.parameters["mode"] == "cleanSequence" {
             throw WorkflowError("逐帧清理步骤需保留序列语义，不能保存为单图后期 / Sequence cleanup is not a single-image step")
         }
-        guard let keys = portableKeys[operation.kind] else {
+        guard let keys = operation.isFITSReviewCopy ? reviewKeys : portableKeys[operation.kind] else {
             throw WorkflowError("此步骤需要目标专属输入，暂不能自动复用 / Step requires target-specific inputs\n\(operation.kind.rawValue)")
         }
         var roles: [WorkflowCalibrationRole] = []
@@ -135,6 +152,21 @@ public struct WorkflowStep: Codable, Equatable, Sendable {
                 throw WorkflowError("工作流含旧目标的配方绑定 / Workflow contains target-specific recipe bindings")
             }
             try Self.validateScalarValues(values)
+        } else if isFITSReviewCopy {
+            let gains = parameters["fitsCFAGains", default: ""].split(separator: ",", omittingEmptySubsequences: false)
+            guard Set(parameters.keys).isSubset(of: Self.reviewKeys),
+                  ["neutral", "structure", "auto", "linear", "spectral", "spectral-structure", "spcc"].contains(parameters["fitsPreviewMode", default: ""]),
+                  parameters["fitsPreviewMode"] != "spcc" || parameters["trimCoverage"] == nil,
+                  ["on", "off"].contains(parameters["fitsDebayer", default: ""]),
+                  ["bilinear", "malvar", "malvar-guarded", "menon", "ratio"].contains(parameters["fitsDemosaic", default: ""]),
+                  parameters["trimCoverage"] == nil || parameters["trimCoverage"] == "full",
+                  gains.count == 3, gains.allSatisfy({ token in
+                      guard let value = Double(token) else { return false }
+                      return value > 0 && value <= 20
+                  }) else {
+                throw WorkflowError("FITS 显示副本参数无效 / Invalid FITS display copy parameters")
+            }
+            try Self.validateScalarValues(parameters)
         } else {
             guard let keys = Self.portableKeys[kind], Set(parameters.keys).isSubset(of: keys) else {
                 throw WorkflowError("工作流包含不支持的步骤或参数 / Unsupported workflow step or parameter")

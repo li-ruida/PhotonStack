@@ -9,7 +9,7 @@ struct DeepSkyAnalysisData {
     std::vector<SequenceFrameSample> samples;
     std::size_t reference = 0;
 };
-std::string analysisFingerprint(const DeepSkyWorkflowOptions&, ComputeBackend,
+std::string analysisFingerprint(const DeepSkyWorkflowOptions&, ComputeBackend, const RawDecodeOptions& effectiveRaw,
     const std::vector<DeepSkyFrameReport>& lights, const std::vector<DeepSkyFrameReport>& calibration);
 DeepSkyAnalysisData readAnalysisCache(const std::filesystem::path&, const std::string& fingerprint,
     std::size_t frameCount);

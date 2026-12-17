@@ -30,6 +30,7 @@ public protocol ProcessingService: Sendable {
         alignment: MosaicAlignmentMode,
         blendMode: MosaicBlendMode,
         exposureMatching: Bool,
+        adaptiveBackground: Bool,
         columns: Int,
         previewWidth: Int?
     ) async throws -> ProcessingCommandResult
@@ -350,10 +351,11 @@ public struct UnavailableProcessingService: ProcessingService {
         alignment: MosaicAlignmentMode,
         blendMode: MosaicBlendMode,
         exposureMatching: Bool,
+        adaptiveBackground: Bool,
         columns: Int,
         previewWidth: Int?
     ) async throws -> ProcessingCommandResult {
-        _ = (inputs, output, overlapPixels, projection, layout, alignment, blendMode, exposureMatching, columns, previewWidth)
+        _ = (inputs, output, overlapPixels, projection, layout, alignment, blendMode, exposureMatching, adaptiveBackground, columns, previewWidth)
         throw error
     }
 

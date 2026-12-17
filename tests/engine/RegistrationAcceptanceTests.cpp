@@ -1,4 +1,5 @@
 #include "photonstack/Registration.hpp"
+#include "../../engine/src/Registration/WideFieldFit.hpp"
 #include <algorithm>
 #include <cmath>
 #include <future>
@@ -119,10 +120,12 @@ void testWideFieldWarp() {
             image.pixels[std::size_t(iy) * image.width + ix] += peak * std::exp(-(dx * dx + dy * dy) / 3.F);
         }
     };
+    std::vector<Star> stars;
     for (int y = 39; y < 1040; y += 26) for (int x = 39; x < 1510; x += 26) {
         const float rx = x + jitter(random), ry = y + jitter(random);
         const float u = (rx - 780) / 780, v = (ry - 540) / 540;
         const float peak = brightness(random);
+        stars.push_back({.x = rx, .y = ry});
         addStar(reference, rx, ry, peak);
         addStar(moving, rx - 8 + 11 * u * u + 2 * v * v * v, ry + 4 - 6 * u * v + 4 * u * u * u, peak);
     }
@@ -134,6 +137,39 @@ void testWideFieldWarp() {
             "distorted field did not produce a validated fit");
     require(result.distortionValidation.edgeP90 < .8F && result.distortionValidation.edgePatchAgreement > .95F,
             "distortion fit failed to align held-out edge stars");
+
+    // Supply a known subpixel bias. Re-measure the final warp on stars that
+    // were not used to place control points, and reject a second needless fit.
+    registration::WideFieldFit biased;
+    biased.transform.usePolynomial = true;
+    biased.transform.polynomialDx[0] = .75F;
+    biased.transform.polynomialDy[0] = -.4F;
+    for (std::size_t i = 0; i < stars.size(); i += 4)
+        biased.heldOut.push_back({stars[i], stars[i], i});
+    biased.validation.stars = biased.heldOut.size();
+    registration::validateDistortionPatches(reference, reference, stars, biased.transform, biased.validation);
+    const auto before = biased.validation.patchError;
+    registration::refinePatches(reference, reference, stars, biased);
+    require(before > .6F && biased.validation.refined && biased.validation.patchError < .15F &&
+            biased.validation.edgeP90 < .15F, "subpixel patch refinement failed");
+    biased.validation.refined = false;
+    registration::refinePatches(reference, reference, stars, biased);
+    require(!biased.validation.refined, "unchanged patch error must not trigger refinement");
+
+    // A poor seed leaves a displacement larger than the four-pixel local
+    // search. Consensus on training patches can recover it, while validation
+    // must still use the original short radius on the reserved stars.
+    registration::WideFieldFit displaced;
+    displaced.transform.usePolynomial = true;
+    displaced.transform.polynomialDx[0] = 7.F;
+    displaced.heldOut = biased.heldOut;
+    displaced.validation.stars = displaced.heldOut.size();
+    registration::validateDistortionPatches(reference, reference, stars, displaced.transform, displaced.validation);
+    require(displaced.validation.patchAgreement < .1F, "wide search leaked into validation");
+    registration::refinePatches(reference, reference, stars, displaced);
+    require(displaced.validation.refined && displaced.validation.edgePatchError < .1F &&
+            displaced.validation.patchAgreement > .99F && displaced.validation.edgeP90 < .1F,
+            "coherent motion beyond the local search was not recovered");
 }
 
 void testTiedOffsetModes() {

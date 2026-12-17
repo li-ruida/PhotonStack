@@ -1,52 +1,81 @@
+import PhotonStackAppCore
 import SwiftUI
 
-/// Render scientific frames through the same CFA-aware path as frame review.
 /// The display TIFF stays in a bounded temporary cache, never in the edit graph.
+/// Switching transfers on a single image keeps the native scroll view mounted.
+/// Changing the file or its decoder immediately retires the previous pixels.
 struct WorkspaceFITSPreview: View {
     @Environment(\.canvasInteraction) private var interaction
+    @Environment(\.canvasProvenance) private var provenance
     @ObservedObject var model: PhotonStackWorkspaceModel
     @ObservedObject var previews: DeepSkyReviewPreviewStore
     @ObservedObject var curves: InteractiveCurvePreview
     let input: URL
+    var mode: FITSPreviewMode = .neutral
     var allowsCurve = true
-    var isMosaic = false
+    var matchedReference: CGImage? = nil
     var alignmentStars: [CGPoint] = []
     @Binding var magnification: Double
     @Binding var fitToWindow: Bool
-    @State private var loadedKey: String?
-    @State private var preview: URL?
-    @State private var failure: String?
+
+    private struct Request: Equatable {
+        let key: DeepSkyReviewPreviewStore.Key?
+        let retry: Int
+    }
+    private struct Loaded {
+        let key: DeepSkyReviewPreviewStore.Key
+        let preview: DeepSkyReviewPreviewStore.Preview
+        let info: CanvasHUDInfo?
+    }
+    @State private var loaded: Loaded?
+    @State private var failure: (request: Request, message: String)?
     @State private var retry = 0
     private var chinese: Bool { model.language == .simplifiedChinese }
-    private var requestKey: String { input.path + "|" + model.deepSkyReviewDecodeKey(for: input) }
     private var curve: InteractiveCurvePreview.Frame? {
         allowsCurve && curves.frame?.input == model.currentInputURL ? curves.frame : nil
     }
+
+    private func reviewInfo(_ preview: DeepSkyReviewPreviewStore.Preview, key: DeepSkyReviewPreviewStore.Key) -> CanvasHUDInfo? {
+        var info = provenance
+        info?.domain = preview.appearance.title(chinese: chinese)
+        info?.fitsReview = key
+        return info
+    }
+
     var body: some View {
-        let request = requestKey
-        let currentPreview = loadedKey == request ? preview : nil
-        let renderURL = curve?.file ?? (curve?.image != nil ? curve?.input : currentPreview)
+        let key = AssetKind.detect(from: input) == .fits ? previews.key(input.path, model: model, mode: mode) : nil
+        let request = Request(key: key, retry: retry)
+        let sameSource = key.flatMap { key in loaded.flatMap { $0.key.sameSource(as: key) ? $0 : nil } }
+        let switching = sameSource != nil && sameSource?.key != key
+        let currentPreview = key == nil ? input : sameSource?.preview.url
+        let renderURL = currentPreview ?? curve?.file ?? (curve?.image != nil ? curve?.input : nil)
         ZStack {
-                Color.clear.photonStackCanvas()
-                if let renderURL {
-                    NativeImagePreview(url: renderURL, magnification: $magnification, fitToWindow: $fitToWindow,
-                                       decodedImage: curve?.image, alignmentStars: alignmentStars)
+            Color.clear.photonStackCanvas()
+            if let renderURL {
+                WorkspaceDisplayImage(url: renderURL, preview: model.photoPreview, curves: curves,
+                                      edits: model.photoDraft, input: model.currentInputURL,
+                                      allowsDraft: allowsCurve, matchedReference: matchedReference, alignmentStars: alignmentStars,
+                                      magnification: $magnification, fitToWindow: $fitToWindow)
+                    .environment(\.canvasProvenance, curve != nil ? provenance :
+                        (switching ? sameSource?.info : sameSource.flatMap { reviewInfo($0.preview, key: $0.key) } ?? provenance))
+            }
+            if curve == nil, let failure, failure.request == request {
+                WorkspaceLoadFailure(model: model, input: input, reason: failure.message,
+                                     retryIdentifier: "workspace.fits.retry") {
+                    retry += 1
                 }
-                if curve == nil, loadedKey == request, let failure {
-                    VStack(spacing: 10) {
-                        Text(failure).font(.callout).multilineTextAlignment(.center).textSelection(.enabled)
-                        Button(chinese ? "重试" : "Retry") { retry += 1 }
-                            .buttonStyle(.borderedProminent)
-                            .accessibilityIdentifier("workspace.fits.retry")
-                    }
+            } else if curve == nil && switching {
+                ProgressView((chinese ? "正在切换到" : "Switching to ") + mode.title(chinese: chinese))
+                    .controlSize(.small).padding(8).photonStackHUDSurface()
+                    .allowsHitTesting(false)
+            } else if renderURL == nil && interaction == nil {
+                ProgressView(chinese ? "读取原片…" : "Loading original…")
                     .padding().background(PhotonStackTheme.raised, in: RoundedRectangle(cornerRadius: 8))
-                } else if renderURL == nil && interaction == nil {
-                    ProgressView(chinese ? "读取原片…" : "Loading original…")
-                        .padding().background(PhotonStackTheme.raised, in: RoundedRectangle(cornerRadius: 8))
-                }
+            }
         }
-        .task(id: [request, String(retry)]) {
+        .task(id: request) {
             failure = nil
+            guard let key else { loaded = nil; return }
             if renderURL == nil, let interaction {
                 interaction.loading = true
                 interaction.pixel = nil
@@ -55,17 +84,13 @@ struct WorkspaceFITSPreview: View {
                 interaction.loadFailure = nil
             }
             do {
-                let output = try await previews.load(input.path, model: model, browsing: true)
+                let output = try await previews.loadPreview(input.path, model: model, browsing: !switching, mode: mode)
                 try Task.checkCancellation()
-                preview = output
-                failure = nil
-                loadedKey = request
+                loaded = Loaded(key: key, preview: output, info: reviewInfo(output, key: key))
             } catch is CancellationError { }
             catch {
                 guard !Task.isCancelled else { return }
-                preview = nil
-                failure = model.processingErrorMessage(error)
-                loadedKey = request
+                failure = (request, model.processingErrorMessage(error))
                 interaction?.loading = false
             }
         }

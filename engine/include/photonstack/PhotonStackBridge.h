@@ -134,6 +134,20 @@ typedef struct PhotonStackPreviewPixels {
 PhotonStackCurvePreviewRunResult photonstack_curve_preview_pixels(
     const char* input, PhotonStackCurvePreviewRequest request, PhotonStackPreviewPixels* pixels,
     char* errorBuffer, size_t errorBufferSize);
+typedef struct PhotonStackToneRequest {
+    uint8_t develop, stellarBalance, linearDisplayColor, asinhCurve;
+    uint8_t correctBackground, grid, divide, preserveBrightness, protectBrightTargets, normalize;
+    float strength, targetScale;
+    float background, brightness, skyPercentile, saturation, shadowNeutralization;
+    float starColorCleanup, starExposure, starPeakThreshold, toneScale, whitePoint, redGain, blueGain;
+} PhotonStackToneRequest;
+// One serial caller per session. Storage is scoped to the active inspector.
+typedef struct PhotonStackToneSession PhotonStackToneSession;
+PhotonStackToneSession* photonstack_create_tone_session(void);
+void photonstack_free_tone_session(PhotonStackToneSession*);
+PhotonStackCurvePreviewRunResult photonstack_tone_preview_pixels(
+    PhotonStackToneSession*, const char* input, PhotonStackToneRequest request, PhotonStackPreviewPixels* pixels,
+    char* errorBuffer, size_t errorBufferSize);
 void photonstack_free_preview_pixels(void* storage);
 #endif
 PhotonStackCurvePreviewRunResult photonstack_curve_preview_path(

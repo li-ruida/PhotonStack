@@ -44,6 +44,24 @@ public struct MosaicSeamPair: Codable, Equatable, Sendable, Identifiable {
 public struct MosaicExposureCorrection: Codable, Equatable, Sendable {
     public var gains, offsets: [Double]
 }
+public struct MosaicBackgroundMatch: Codable, Equatable, Sendable {
+    public var degree, cells: Int
+    public var bounds, constantRms, heldOutRms, coefficients: [Double]
+    public var limit: Double
+
+    func isValid(width: Int, height: Int) -> Bool {
+        (1...2).contains(degree) && (64...144).contains(cells) && limit.isFinite && limit > 0 &&
+        coefficients.count == 6 && coefficients.allSatisfy(\.isFinite) &&
+        bounds.count == 4 && bounds.allSatisfy(\.isFinite) &&
+        bounds[0] >= 0 && bounds[1] >= 0 && bounds[2] <= Double(width) && bounds[3] <= Double(height) &&
+        bounds[2] - bounds[0] >= 192 && bounds[3] - bounds[1] >= 192 &&
+        constantRms.count == 3 && heldOutRms.count == 3 &&
+        zip(constantRms, heldOutRms).allSatisfy { old, new in
+            old.isFinite && new.isFinite && new >= 0 && new < old
+        }
+    }
+}
+
 public struct MosaicSeamReport: Codable, Equatable, Sendable {
     public var version, width, height, channels, gridLimit, patchRadius: Int
     public var preview: Bool
@@ -52,12 +70,18 @@ public struct MosaicSeamReport: Codable, Equatable, Sendable {
     public var inputs: [String]
     public var corrections: [MosaicExposureCorrection]
     public var pairs: [MosaicSeamPair]
+    public var backgroundMatch: MosaicBackgroundMatch? = nil
 
     func isValid(panelCount: Int) -> Bool {
         guard version == 1, width > 0, height > 0, (1...3).contains(channels), gridLimit == 48,
               patchRadius == 1, minimumCoverage == 0.99, ["linear", "srgb", "unknown"].contains(encoding),
               inputs.count == panelCount, inputs.allSatisfy({ !$0.isEmpty }),
               corrections.count == panelCount, Set(pairs.map(\.id)).count == pairs.count else { return false }
+        if let match = backgroundMatch {
+            guard panelCount == 2, channels == 3, encoding == "linear", pairs.count == 1,
+                  pairs.first?.summary.bounds == match.bounds, match.isValid(width: width, height: height)
+            else { return false }
+        }
         guard corrections.allSatisfy({ c in
             c.gains.count == 3 && c.offsets.count == 3 && c.gains.allSatisfy { $0.isFinite && $0 > 0 } && c.offsets.allSatisfy(\.isFinite)
         }) else { return false }

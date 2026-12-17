@@ -11,15 +11,26 @@ struct CalibrationBatch: Codable, Sendable {
         var groups: [Int]
         var title: String
         var count: Int
+        var filter: String?
+        var target: String?
+        var frameIndices: [Int]?
+        var panel: String?
         var status = "queued"
         var message = ""
         var attempt: String?
         var products: [String: String] = [:]
+        func matches(_ other: Self) -> Bool {
+            groups == other.groups && count == other.count && frameIndices == other.frameIndices &&
+                (frameIndices == nil || (filter == other.filter && target == other.target && panel == other.panel))
+        }
     }
     var schema = 1
     var directory, calibrationDirectory, jobSHA: String
     var settings: DeepSkySettings
     var backend: DeepSkyComputeBackend
+    var grouping: CalibrationStackGrouping?
+    var additional: [CalibrationStackSource]?
+    var sources: [CalibrationStackSource] { [.init(directory: calibrationDirectory, jobSHA: jobSHA)] + (additional ?? []) }
     var calibrated = false
     var items: [Item] = []
     static func failureMessage(_ error: Error) -> String {
@@ -33,7 +44,15 @@ struct CalibrationBatch: Codable, Sendable {
     }
     var complete: Bool { calibrated && !items.isEmpty && items.allSatisfy { $0.status == "complete" } }
     var isValid: Bool {
-        schema == 1 && directory.hasPrefix("/") && calibrationDirectory.hasPrefix("/") &&
+        guard (schema == 1 && grouping == nil && additional == nil) ||
+              (schema == 2 && grouping?.isValid == true && sources.count <= 64 &&
+               sources.allSatisfy(\.isValid) && Set(sources.map(\.jobSHA)).count == sources.count &&
+               !items.isEmpty && items.allSatisfy({ item in
+                   guard let ids = item.frameIndices else { return false }
+                   return ids.count == item.count && (3...2000).contains(item.count) &&
+                       ids.allSatisfy { (0..<4096).contains($0) } && Set(ids).count == ids.count
+               })) else { return false }
+        return directory.hasPrefix("/") && calibrationDirectory.hasPrefix("/") &&
         SpectralCalibrationReport.digest(jobSHA) && settings.lastReport == nil && items.count <= 4096 &&
         Set(items.map(\.id)).count == items.count && items.enumerated().allSatisfy { i, item in
             item.id == i && (1...4096).contains(item.count) && !item.groups.isEmpty && item.groups.count <= 4096 &&
@@ -48,7 +67,7 @@ struct CalibrationBatch: Codable, Sendable {
     }
 }
 
-private final class CalibrationBatchLock {
+final class CalibrationBatchLock {
     let fd: Int32
     init(_ directory: URL) throws {
         fd = open(directory.appendingPathComponent(".batch.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
@@ -62,7 +81,8 @@ private final class CalibrationBatchLock {
 
 extension CalibrationLibrary {
     func createBatch(calibration: URL, expected: CalibrationJobReport, destination: URL,
-                     settings: DeepSkySettings = .init(), backend: DeepSkyComputeBackend = .automatic) async throws -> CalibrationBatch {
+                     settings: DeepSkySettings = .init(), backend: DeepSkyComputeBackend = .automatic,
+                     grouping: CalibrationStackGrouping? = nil, additional: [CalibrationStackSource] = []) async throws -> CalibrationBatch {
         let report = try await inspectCalibration(calibration)
         guard report.jobSHA == expected.jobSHA else { throw fail("Calibration task changed.") }
         let target = URL(fileURLWithPath: try CalibrationAcquisition.canonicalPath(destination.deletingLastPathComponent()), isDirectory: true).appendingPathComponent(destination.lastPathComponent)
@@ -71,8 +91,14 @@ extension CalibrationLibrary {
         for key in ["calibration.darks", "calibration.biases", "calibration.flats"] { settings.values[key] = "" }
         settings.values["calibration.sensor-pattern"] = "off"; settings.values["decode.debayer"] = "on"
         _ = try settings.recipe(schema: await service.deepSkySchema(), inputs: [])
-        let batch = CalibrationBatch(directory: target.path, calibrationDirectory: try CalibrationAcquisition.canonicalPath(calibration),
+        var batch = CalibrationBatch(directory: target.path, calibrationDirectory: try CalibrationAcquisition.canonicalPath(calibration),
                                      jobSHA: report.jobSHA, settings: settings, backend: backend)
+        if let grouping {
+            batch.schema = 2; batch.grouping = grouping; batch.additional = additional
+            let plans = try await stackPlans(batch.sources)
+            let planner = try CalibrationStackPlanner(plans: plans)
+            batch.items = try CalibrationStackPlanner.items(planner.preview(grouping), settings: grouping)
+        } else if !additional.isEmpty { throw fail("Review the stack plan before combining jobs.") }
         let stage = target.deletingLastPathComponent().appendingPathComponent(".calibration-batch-" + UUID().uuidString)
         try fm.createDirectory(at: stage, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: stage) }
@@ -119,24 +145,65 @@ extension CalibrationLibrary {
         }
         return buckets.enumerated().map { i, groups in
             let a = groups[0].acquisition
-            return .init(id: i, groups: groups.map(\.id), title: (a.text["object"] ?? "?") + " · " + (a.text["filter"] ?? "?"), count: groups.reduce(0) { $0 + $1.frames.count })
+            return .init(id: i, groups: groups.map(\.id), title: (a.text["object"] ?? "?") + " · " + (a.text["filter"] ?? "?"), count: groups.reduce(0) { $0 + $1.frames.count }, filter: a.text["filter"], target: a.text["object"])
         }
+    }
+    /// Extend a reviewed plan without rewriting previous projects. A prior attempt
+    /// remains valid only for exactly the same immutable input set.
+    func appendBatch(_ root: URL, expected: CalibrationBatch, additional: [CalibrationStackSource],
+                     grouping: CalibrationStackGrouping) async throws -> CalibrationBatch {
+        try directory(root)
+        let lock = try CalibrationBatchLock(root); defer { withExtendedLifetime(lock) {} }
+        var batch = try await inspectBatch(root)
+        guard batch.schema == 2, batch.sources == expected.sources, batch.grouping == expected.grouping,
+              batch.items.map(\.attempt) == expected.items.map(\.attempt), !additional.isEmpty else {
+            throw fail("Reopen the batch before appending another observing session.")
+        }
+        batch.additional = (batch.additional ?? []) + additional
+        batch.grouping = grouping
+        let plans = try await stackPlans(batch.sources)
+        let planner = try CalibrationStackPlanner(plans: plans)
+        let items = try CalibrationStackPlanner.items(planner.preview(grouping), settings: grouping)
+        let verified = batch.items.filter { $0.status == "complete" }
+        batch.items = items.map { new in
+            guard let previous = verified.first(where: { $0.matches(new) }) else { return new }
+            var kept = previous; kept.id = new.id
+            return kept
+        }
+        batch.calibrated = false
+        try Task.checkCancellation()
+        try fm.copyItem(at: root.appendingPathComponent("batch.json"),
+                        to: root.appendingPathComponent("previous-" + UUID().uuidString + ".json"))
+        try persistBatch(batch, at: root)
+        return batch
     }
     func runBatch(_ root: URL, update: @Sendable (CalibrationBatch) async -> Void = { _ in }) async throws -> CalibrationBatch {
         try directory(root)
         let lock = try CalibrationBatchLock(root); defer { withExtendedLifetime(lock) {} }
         var batch = try await inspectBatch(root)
         if batch.complete { await update(batch); return batch }
-        let source = URL(fileURLWithPath: batch.calibrationDirectory)
-        var report = try await inspectCalibration(source)
-        guard report.jobSHA == batch.jobSHA else { throw fail("Calibration task identity changed.") }
-        if report.status != "complete" { report = try await resumeCalibration(source, expected: report) }
-        guard report.status == "complete" else { throw fail("Calibration must finish before stacking.") }
-        let plan = try await stackPlan(directory: source, expected: report)
-        let expected = Self.batchItems(plan)
-        if batch.calibrated {
-            guard batch.items.count == expected.count, zip(batch.items, expected).allSatisfy({ $0.groups == $1.groups && $0.count == $1.count }) else { throw fail("Batch grouping changed.") }
-        } else { batch.items = expected; batch.calibrated = true }
+        let plans: [CalibrationStackPlan]
+        let expected: [CalibrationBatch.Item]
+        if let grouping = batch.grouping {
+            // A partial job must still map to the approved groups before any
+            // pending calibration work is started.
+            let preview = try await stackPlans(batch.sources)
+            let before = try CalibrationStackPlanner(plans: preview)
+            let approved = try CalibrationStackPlanner.items(before.preview(grouping), settings: grouping)
+            guard batch.items.count == approved.count, zip(batch.items, approved).allSatisfy({ $0.matches($1) }) else {
+                throw fail("The planned input groups changed before calibration.")
+            }
+            plans = preview.allSatisfy { $0.report.status == "complete" } ? preview : try await stackPlans(batch.sources, resume: true)
+            let planner = try CalibrationStackPlanner(plans: plans)
+            expected = try CalibrationStackPlanner.items(planner.preview(grouping), settings: grouping)
+        } else {
+            plans = try await stackPlans(batch.sources, resume: true)
+            expected = Self.batchItems(plans[0])
+        }
+        if batch.calibrated || batch.grouping != nil {
+            guard batch.items.count == expected.count, zip(batch.items, expected).allSatisfy({ $0.matches($1) }) else { throw fail("Batch grouping changed.") }
+        } else { batch.items = expected }
+        batch.calibrated = true
         try persistBatch(batch, at: root); await update(batch)
         let schema = try await service.deepSkySchema()
         for i in batch.items.indices where batch.items[i].status != "complete" {
@@ -148,7 +215,21 @@ extension CalibrationLibrary {
             do {
                 let folder = root.appendingPathComponent(attempt)
                 try fm.createDirectory(at: folder, withIntermediateDirectories: false)
-                let projectURL = try await createStackProject(plan, groups: Set(batch.items[i].groups), name: batch.items[i].title, destination: folder.appendingPathComponent("project"))
+                let item = batch.items[i]
+                let projectURL: URL
+                if let ids = item.frameIndices {
+                    var parts: [(CalibrationStackPlan, [Int])] = []
+                    var offset = 0
+                    for plan in plans {
+                        let end = offset + plan.report.total
+                        let local = ids.filter { (offset..<end).contains($0) }.map { $0 - offset }
+                        if !local.isEmpty { parts.append((plan, local)) }
+                        offset = end
+                    }
+                    projectURL = try await createStackProject(parts: parts, name: item.title, destination: folder.appendingPathComponent("project"))
+                } else {
+                    projectURL = try await createStackProject(plans[0], groups: Set(item.groups), name: item.title, destination: folder.appendingPathComponent("project"))
+                }
                 var project = try await ProjectRepository().load(from: projectURL)
                 try verifyStackProject(project)
                 let initialSHA = try Self.fileDigest(projectURL.appendingPathComponent("project.json"))
@@ -161,7 +242,7 @@ extension CalibrationLibrary {
                 try Task.checkCancellation(); try verifyStackProject(project)
                 guard try Self.fileDigest(projectURL.appendingPathComponent("project.json")) == initialSHA else { throw fail("Project was edited during the batch; it has been preserved.") }
                 var settings = batch.settings; settings.lastReport = report; project.deepSkySettings = settings
-                let masters = ([report.master, report.backgroundMaster, report.rejectionLow, report.rejectionHigh] + report.noiseReferencePaths + report.drizzlePaths).filter { !$0.isEmpty }.map { URL(fileURLWithPath: $0) }
+                let masters = ([report.master, report.backgroundMaster, report.rejectionLow, report.rejectionHigh] + report.noiseReferencePaths + report.drizzlePaths + report.monoPaths).filter { !$0.isEmpty }.map { URL(fileURLWithPath: $0) }
                 project.appendArtifact(.init(kind: .stackMaster, name: "Deep Sky Linear Masters", operationKind: .stack,
                     outputDirectory: result, outputURLs: masters, parameters: ["recipe": report.recipe], metrics: ["frames": String(report.selectedCount)]))
                 var parameters = ["mode": "deepSkyRecipe", "recipe": report.recipe, "report": result.appendingPathComponent("app-report.json").path,

@@ -1,5 +1,7 @@
 import AppKit
+import ImageIO
 import PhotonStackAppCore
+import PhotonStackProcessing
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -20,8 +22,16 @@ struct ResultComparisonControl: View {
         .help(chinese ? "在同一位置和缩放下切换成片，检查细节与噪点。" : "Compare detail and noise at the same position and zoom.")
         .disabled(model.isProcessing)
         .sheet(isPresented: $presented) {
-            ResultComparisonView(currentURL: currentResult,
-                                 referenceURL: previousResult, chinese: chinese, historySources: historySources)
+            if let master = model.fitsReviewSource, currentResult == model.previewURL, previousResult == nil,
+               model.visibleScientificMaster != nil || model.hasAlternateFITSReview(master) {
+                ResultComparisonView(currentURL: master, referenceURL: master, chinese: chinese,
+                                     review: .init(model: model, mode: model.fitsReviewMode(for: master)),
+                                     excludesDraft: model.pendingTool != nil)
+            } else {
+                ResultComparisonView(currentURL: currentResult,
+                                     referenceURL: previousResult, chinese: chinese, historySources: historySources,
+                                     excludesDraft: model.pendingTool != nil)
+            }
         }
     }
 
@@ -58,23 +68,88 @@ struct ResultComparisonControl: View {
 /// Suggest the actual input of a known, geometry-preserving display adjustment.
 /// Matching the output matters: the last history entry may belong to another branch.
 enum ResultComparisonHistory {
+    private static let displayExtensions: Set<String> = ["tif", "tiff", "png", "jpg", "jpeg", "heic", "heif"]
     static func finishingInput(current: URL?, operations: [EditOperation]) -> URL? {
         guard let current,
               let operation = operations.last(where: { $0.parameters["output"] == current.path }),
               operation.isEnabled else { return nil }
         let mode = operation.parameters["mode"]
-        let supported = (operation.kind == .localContrast && mode == "continuum-v1")
+        let displayFinishing = (operation.kind == .localContrast && mode == "continuum-v1")
             || (operation.kind == .denoise && mode == "display-grid-v1")
             || (operation.kind == .colorNeutralize && mode == "removeGreen")
-        guard supported, let path = operation.parameters["input"], !path.isEmpty else { return nil }
+        guard displayFinishing || preservesGeometry(operation),
+              let path = operation.parameters["input"], !path.isEmpty else { return nil }
         let input = URL(fileURLWithPath: path)
-        let displayExtensions: Set<String> = ["tif", "tiff", "png", "jpg", "jpeg", "heic", "heif"]
         guard input.standardizedFileURL != current.standardizedFileURL,
               displayExtensions.contains(input.pathExtension.lowercased()),
               displayExtensions.contains(current.pathExtension.lowercased()),
               FileManager.default.fileExists(atPath: input.path),
               FileManager.default.fileExists(atPath: current.path) else { return nil }
+        if !displayFinishing {
+            // The curves tool may commit a smaller proxy and replay it for
+            // export. Never swap a proxy and a full-size image at 1:1.
+            guard let source = RasterGeometry(input), source == RasterGeometry(current) else { return nil }
+        }
         return input
+    }
+
+    /// A committed curve may contain only an engine preview. Request the
+    /// identity curve from that same decoder at precisely the same width,
+    /// never a geometrically similar but differently sampled original.
+    static func curvePreviewReference(current: URL?, operations: [EditOperation],
+                                      service: any ProcessingService) async -> (URL, CGImage)? {
+        guard let current, let node = operations.last(where: { $0.parameters["output"] == current.path }),
+              node.isEnabled, node.kind == .curves, preservesGeometry(node),
+              let path = node.parameters["input"], !path.isEmpty else { return nil }
+        let input = URL(fileURLWithPath: path)
+        guard input.standardizedFileURL != current.standardizedFileURL,
+              displayExtensions.contains(input.pathExtension.lowercased()),
+              displayExtensions.contains(current.pathExtension.lowercased()),
+              let originalStamp = PreviewFileVersion(path), let currentStamp = PreviewFileVersion(current.path),
+              let source = RasterGeometry(input), let proxy = RasterGeometry(current),
+              source.orientation == 1, proxy.orientation == 1, source.width > proxy.width,
+              (512...1600).contains(proxy.width), proxy.height <= 8_192,
+              abs(Double(source.height) * Double(proxy.width) / Double(source.width) - Double(proxy.height)) <= 1,
+              !Task.isCancelled else { return nil }
+        guard let image = try? await EngineCurvePreview.interactiveImage(
+            using: service, input: input, width: proxy.width, rawOptions: RawProcessingOptions(),
+            points: [(0, 0), (0.5, 0.5), (1, 1)], channel: .rgb),
+            !Task.isCancelled, image.width == proxy.width, image.height == proxy.height,
+            PreviewFileVersion(path) == originalStamp, PreviewFileVersion(current.path) == currentStamp else { return nil }
+        return (input, image)
+    }
+
+    private static func preservesGeometry(_ operation: EditOperation) -> Bool {
+        let parameters = operation.parameters
+        guard parameters["mode"] == nil else { return false }
+        switch operation.kind {
+        case .photoAdjust:
+            guard let edits = PhotoAdjustments(operationParameters: parameters) else { return false }
+            return edits.aspect == .original && edits.quarterTurns == 0 && edits.cropScale == 1 &&
+                !edits.mirror && !edits.flipVertical
+        case .curves: return parameters["points"]?.isEmpty == false
+        case .denoise, .sharpen: return parameters["amount"] != nil
+        case .stretch: return parameters["targetBackground"] != nil
+        default: return false
+        }
+    }
+}
+
+/// Header-only alignment check. Never decode a full frame to decide whether
+/// to offer the Before button or to load a mask reference.
+struct RasterGeometry: Equatable, Sendable {
+    let width: Int
+    let height: Int
+    let orientation: Int
+    init?(_ url: URL) {
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let image = CGImageSourceCreateWithURL(url as CFURL, options),
+              let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, options) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int, width > 0,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int, height > 0 else { return nil }
+        self.width = width
+        self.height = height
+        orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
     }
 }
 
@@ -86,12 +161,30 @@ struct ResultComparisonPair {
     }
 }
 
+/// The comparison sheet's native loader reads display files. Scientific inputs
+/// use the same cache and transfer as the canvas, even when the reference is
+/// an external TIFF selected later.
+@MainActor
+struct ResultComparisonReview {
+    let model: PhotonStackWorkspaceModel
+    let mode: FITSPreviewMode
+
+    func preview(_ url: URL, reference: Bool) async throws -> DeepSkyReviewPreviewStore.Preview? {
+        guard AssetKind.detect(from: url) == .fits else { return nil }
+        return try await model.canvas.reviews.loadPreview(url.path, model: model, mode: reference ? mode.comparison : mode)
+    }
+}
+
 struct ResultComparisonView: View {
     @Environment(\.dismiss) private var dismiss
     @State var currentURL: URL?
     @State var referenceURL: URL?
     let chinese: Bool
     @State var historySources: ResultComparisonSources? = nil
+    var review: ResultComparisonReview? = nil
+    var excludesDraft = false
+    @State private var currentAppearance: FITSReviewAppearance?
+    @State private var referenceAppearance: FITSReviewAppearance?
     @State private var pair: ResultComparisonPair?
     @State private var error: String?
     @State private var loading = false
@@ -104,6 +197,12 @@ struct ResultComparisonView: View {
     var body: some View {
         ToolSheetShell(id: "result-comparison", title: chinese ? "成片对比" : "Compare results",
                        size: .standard, chinese: chinese, onClose: { dismiss() }) {
+            if excludesDraft {
+                Label(chinese ? "这里只比较已应用版本。返回画布，按住「对比」可检查正在试调的效果。"
+                      : "Applied images only. Hold Compare on the canvas to inspect your pending adjustment.",
+                      systemImage: "info.circle")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             HStack {
                 chooseButton(reference: true)
                 chooseButton(reference: false)
@@ -130,10 +229,10 @@ struct ResultComparisonView: View {
             }.disabled(pair == nil || loading)
                 .help(loading ? (chinese ? "正在读取图像" : "Loading images") : pair == nil ? (chinese ? "请选择两张构图和尺寸相同的成片" : "Choose two results with matching framing and dimensions") : (chinese ? "切换成片（Space）" : "Toggle results (Space)"))
             HStack {
-                Text((chinese ? "参考：" : "Reference: ") + (referenceURL?.lastPathComponent ?? "—"))
+                Text((chinese ? "参考图 · " : "Reference · ") + name(referenceURL, appearance: referenceAppearance))
                     .help(referenceURL?.path ?? "")
                 Spacer()
-                Text((chinese ? "当前：" : "Current: ") + (currentURL?.lastPathComponent ?? "—"))
+                Text((chinese ? "当前图 · " : "Current · ") + name(currentURL, appearance: currentAppearance))
                     .help(currentURL?.path ?? "")
             }.font(.caption).foregroundStyle(.secondary).lineLimit(1)
             if let region = commonRegion {
@@ -167,6 +266,11 @@ struct ResultComparisonView: View {
             .task(id: loadRevision) { await loadPair() }
     }
 
+    private func name(_ url: URL?, appearance: FITSReviewAppearance?) -> String {
+        let prefix = appearance.map { $0.title(chinese: chinese) + " · " } ?? ""
+        return prefix + (url?.lastPathComponent ?? "—")
+    }
+
     private func chooseButton(reference: Bool) -> some View {
         let url = reference ? referenceURL : currentURL
         let label = reference ? (chinese ? "选择参考图…" : "Choose reference…") : (chinese ? "选择当前图…" : "Choose current…")
@@ -178,6 +282,8 @@ struct ResultComparisonView: View {
             if panel.runModal() == .OK, let chosen = panel.url {
                 // Clear both decoded images before any new file can be labelled.
                 pair = nil; error = nil; commonRegion = nil; historySources = nil
+                currentAppearance = nil
+                referenceAppearance = nil
                 if reference { referenceURL = chosen } else { currentURL = chosen }
                 loadRevision += 1
             }
@@ -188,13 +294,26 @@ struct ResultComparisonView: View {
     @MainActor private func loadPair() async {
         pair = nil; error = nil; loading = false; commonRegion = nil
         guard let currentURL, let referenceURL else { return }
-        guard currentURL.standardizedFileURL != referenceURL.standardizedFileURL else {
+        let sameFile = currentURL.standardizedFileURL == referenceURL.standardizedFileURL
+        guard !sameFile || (review != nil && AssetKind.detect(from: currentURL) == .fits) else {
             error = chinese ? "请选择两张不同的成片。" : "Choose two different image files."; return
         }
         loading = true
         do {
+            let a = try await review?.preview(currentURL, reference: false)
+            let b = try await review?.preview(referenceURL, reference: true)
+            try Task.checkCancellation()
+            currentAppearance = a?.appearance
+            referenceAppearance = b?.appearance
+            if sameFile && a?.appearance == b?.appearance {
+                error = chinese ? "两种设置使用了相同的显示效果。可另选参考图。"
+                    : "Both settings produced the same appearance. Choose a different reference."
+                loading = false
+                return
+            }
             let loader = NativePreviewImageLoader()
-            guard let current = try await loader.load(currentURL), let reference = try await loader.load(referenceURL) else {
+            guard let current = try await loader.load(a?.url ?? currentURL),
+                  let reference = try await loader.load(b?.url ?? referenceURL) else {
                 throw CocoaError(.fileReadCorruptFile)
             }
             try Task.checkCancellation()

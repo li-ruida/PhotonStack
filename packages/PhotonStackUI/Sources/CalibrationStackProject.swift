@@ -14,6 +14,8 @@ struct CalibrationStackPlan: Sendable {
     let groups: [Group]
     let acquisitions: [Int: CalibrationAcquisition]
 
+    var fields: [Int: CalibrationAcquisition.Inspected] = [:]
+
     func frames(in selected: Set<Int>) throws -> [Int] {
         let included = groups.filter { selected.contains($0.id) }
         guard !selected.isEmpty, included.count == selected.count, included.allSatisfy(\.complete) else {
@@ -24,36 +26,37 @@ struct CalibrationStackPlan: Sendable {
             throw CalibrationAcquisition.failure("A stack requires 3–2000 completed frames.")
         }
         for index in frames {
-            guard let other = acquisitions[index], Self.compatible(first, other) else {
-                throw CalibrationAcquisition.failure("Keep different targets, filters, exposures, sensor layouts and acquisition settings in separate stacks.")
+            guard let other = acquisitions[index], Self.compatible(first, other),
+                  CalibrationStackField.overlap(fields[frames[0]], fields[index]) else {
+                throw CalibrationAcquisition.failure("Keep different targets, panels, pointings, filters, exposures, sensor layouts and acquisition settings in separate stacks.")
             }
         }
         return frames
     }
     static func compatible(_ a: CalibrationAcquisition, _ b: CalibrationAcquisition) -> Bool {
-        guard a.width == b.width, a.height == b.height, a.channels == 1, b.channels == 1 else { return false }
-        // UTC dates and temperatures may differ after per-frame calibration;
-        // exposure is kept equal because this handoff does not rescale flux.
-        for key in ["object", "filter", "camera", "cameraSerial", "readoutMode", "sampling", "opticalTrain", "units", "domain"] {
-            guard let value = a.text[key], !value.isEmpty, value == b.text[key] else { return false }
-        }
-        for key in ["exposure", "gain", "offset", "binX", "binY", "originX", "originY"] {
-            guard let value = a.numeric[key], value == b.numeric[key] else { return false }
-        }
-        return true
+        guard let criteria = CalibrationStackField.Criteria(a) else { return false }
+        return criteria == CalibrationStackField.Criteria(b)
     }
 }
 
 extension CalibrationLibrary {
-    func stackPlan(directory: URL, expected: CalibrationJobReport) async throws -> CalibrationStackPlan {
+    func stackPlan(directory: URL, expected: CalibrationJobReport, includePending: Bool = false) async throws -> CalibrationStackPlan {
         let report = try await inspectCalibration(directory)
         guard report.jobSHA == expected.jobSHA else { throw fail("Calibration task changed; reopen it before preparing a stack.") }
-        let frames = report.frames.filter(\.complete)
+        let frames = includePending ? report.frames : report.frames.filter(\.complete)
+        var fields: [Int: CalibrationAcquisition.Inspected] = [:]
         var acquisitions: [Int: CalibrationAcquisition] = [:]
         for start in stride(from: 0, to: frames.count, by: 256) {
             let batch = Array(frames[start..<min(start + 256, frames.count)])
-            let urls = batch.map { directory.appendingPathComponent($0.directory).appendingPathComponent("calibrated.fits") }
-            for (frame, acquisition) in zip(batch, try await CalibrationAcquisition.inspect(urls, service: service)) {
+            let urls = batch.map { $0.complete ? directory.appendingPathComponent($0.directory).appendingPathComponent("calibrated.fits") : URL(fileURLWithPath: $0.source) }
+            for (frame, checked) in zip(batch, try await CalibrationAcquisition.inspectFields(urls, service: service)) {
+                let acquisition = checked.acquisition
+                fields[frame.index] = checked
+                if !frame.complete {
+                    guard acquisition.sha == frame.sourceSHA, acquisition.issues.isEmpty else { throw fail("A pending calibration source changed.") }
+                    acquisitions[frame.index] = acquisition
+                    continue
+                }
                 guard acquisition.issues.isEmpty, acquisition.channels == 1, acquisition.text["calibration"] == "sensor-v1",
                       acquisition.text["biasState"] == "removed", acquisition.text["domain"] == "linear",
                       acquisition.sha == frame.products["calibrated.fits"] else { throw fail("Invalid or changed calibrated sensor output.") }
@@ -65,7 +68,7 @@ extension CalibrationLibrary {
             guard let first = members.compactMap({ acquisitions[$0.index] }).first else { return nil }
             return .init(id: group, frames: members.map(\.index), acquisition: first, complete: members.allSatisfy(\.complete))
         }
-        return CalibrationStackPlan(directory: directory, report: report, groups: groups, acquisitions: acquisitions)
+        return CalibrationStackPlan(directory: directory, report: report, groups: groups, acquisitions: acquisitions, fields: fields)
     }
     static func fileDigest(_ url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url); defer { try? handle.close() }
@@ -78,12 +81,13 @@ extension CalibrationLibrary {
     func createStackProject(_ plan: CalibrationStackPlan, groups: Set<Int>, name: String, destination: URL) async throws -> URL {
         guard Self.validLabel(name) else { throw fail("Choose a project name.") }
         let indices = try plan.frames(in: groups)
-        let current = try await inspectCalibration(plan.directory)
-        guard current.jobSHA == plan.report.jobSHA else { throw fail("Calibration task changed before project creation.") }
-        for i in indices {
-            guard current.frames[i].complete, current.frames[i].products == plan.report.frames[i].products else {
-                throw fail("Selected calibrated products changed; reopen the task.")
-            }
+        return try await createStackProject(parts: [(plan, indices)], name: name, destination: destination)
+    }
+
+    /// Each source job keeps its own immutable configuration, report and local frame indices.
+    func createStackProject(parts: [(CalibrationStackPlan, [Int])], name: String, destination: URL) async throws -> URL {
+        guard Self.validLabel(name), (3...2000).contains(parts.reduce(0) { $0 + $1.1.count }) else {
+            throw fail("A stack requires a project name and 3–2000 completed frames.")
         }
         let target = destination.standardizedFileURL.resolvingSymlinksInPath()
         guard !fm.fileExists(atPath: target.path) else { throw fail("Choose a new stack project folder.") }
@@ -97,38 +101,63 @@ extension CalibrationLibrary {
         settings.values["calibration.sensor-pattern"] = "off"
         settings.values["decode.debayer"] = "on"
         project.deepSkySettings = settings
-        var records: [ProcessingArtifactFrame] = []
-        for i in indices {
-            try Task.checkCancellation()
-            let frame = current.frames[i], source = plan.directory.appendingPathComponent(frame.directory)
-            let originalName = URL(fileURLWithPath: frame.source).deletingPathExtension().lastPathComponent
-            let filename = String(format: "%06d-", i + 1) + String(decoding: originalName.utf8.prefix(180), as: UTF8.self) + ".fits"
-            let relative = "sources/" + filename
-            try fm.copyItem(at: source.appendingPathComponent("calibrated.fits"), to: stage.appendingPathComponent(relative))
-            guard try Self.fileDigest(stage.appendingPathComponent(relative)) == frame.products["calibrated.fits"] else { throw fail("Calibrated science changed while copying.") }
-            let recordDir = stage.appendingPathComponent("calibration-record/" + frame.directory)
-            try fm.createDirectory(at: recordDir, withIntermediateDirectories: false)
-            for name in ["valid.fits", "report.json"] {
-                try fm.copyItem(at: source.appendingPathComponent(name), to: recordDir.appendingPathComponent(name))
-                guard try Self.fileDigest(recordDir.appendingPathComponent(name)) == frame.products[name] else { throw fail("Calibration diagnostics changed while copying.") }
+        var allSources = Set<String>()
+        var reference: CalibrationAcquisition.Inspected?
+        for (ordinal, part) in parts.enumerated() {
+            let (plan, indices) = part
+            let filenamePrefix = parts.count == 1 ? "" : "job-\(ordinal + 1)-"
+            let prefix = parts.count == 1 ? "" : "job-\(ordinal + 1)/"
+            for i in indices {
+                guard let evidence = plan.fields[i], allSources.insert(plan.report.frames[i].sourceSHA).inserted,
+                      CalibrationStackPlan.compatible((reference ?? evidence).acquisition, evidence.acquisition),
+                      CalibrationStackField.overlap(reference ?? evidence, evidence) else {
+                    throw fail("Duplicate source, incompatible calibration or different sky field.")
+                }
+                if reference == nil { reference = evidence }
             }
-            let output = target.appendingPathComponent(relative)
-            project.addAssets(from: [output], role: .light)
-            records.append(.init(sourceURL: URL(fileURLWithPath: frame.source), outputURL: output,
-                metrics: ["frame": String(i), "sourceSHA": frame.sourceSHA, "scienceSHA": frame.products["calibrated.fits"]!, "group": String(frame.group),
-                          "mask": target.appendingPathComponent("calibration-record/\(frame.directory)/valid.fits").path,
-                          "maskSHA": frame.products["valid.fits"]!, "reportSHA": frame.products["report.json"]!]))
+            let current = try await inspectCalibration(plan.directory)
+            guard current.jobSHA == plan.report.jobSHA else { throw fail("Calibration task changed before project creation.") }
+            for i in indices {
+                guard current.frames.indices.contains(i), current.frames[i].complete, current.frames[i].products == plan.report.frames[i].products else {
+                    throw fail("Selected calibrated products changed; reopen the task.")
+                }
+            }
+            if !prefix.isEmpty {
+                try fm.createDirectory(at: stage.appendingPathComponent("calibration-record/" + prefix), withIntermediateDirectories: false)
+            }
+            var records: [ProcessingArtifactFrame] = []
+            for i in indices {
+                try Task.checkCancellation()
+                let frame = current.frames[i], source = plan.directory.appendingPathComponent(frame.directory)
+                let originalName = URL(fileURLWithPath: frame.source).deletingPathExtension().lastPathComponent
+                let filename = filenamePrefix + String(format: "%06d-", i + 1) + String(decoding: originalName.utf8.prefix(180), as: UTF8.self) + ".fits"
+                let relative = "sources/" + filename
+                try fm.copyItem(at: source.appendingPathComponent("calibrated.fits"), to: stage.appendingPathComponent(relative))
+                guard try Self.fileDigest(stage.appendingPathComponent(relative)) == frame.products["calibrated.fits"] else { throw fail("Calibrated science changed while copying.") }
+                let recordDir = stage.appendingPathComponent("calibration-record/\(prefix)" + frame.directory)
+                try fm.createDirectory(at: recordDir, withIntermediateDirectories: false)
+                for name in ["valid.fits", "report.json"] {
+                    try fm.copyItem(at: source.appendingPathComponent(name), to: recordDir.appendingPathComponent(name))
+                    guard try Self.fileDigest(recordDir.appendingPathComponent(name)) == frame.products[name] else { throw fail("Calibration diagnostics changed while copying.") }
+                }
+                let output = target.appendingPathComponent(relative)
+                project.addAssets(from: [output], role: .light)
+                records.append(.init(sourceURL: URL(fileURLWithPath: frame.source), outputURL: output,
+                    metrics: ["frame": String(i), "sourceSHA": frame.sourceSHA, "scienceSHA": frame.products["calibrated.fits"]!, "group": String(frame.group),
+                              "mask": target.appendingPathComponent("calibration-record/\(prefix)\(frame.directory)/valid.fits").path,
+                              "maskSHA": frame.products["valid.fits"]!, "reportSHA": frame.products["report.json"]!]))
+            }
+            for name in ["job.txt", "job.sha256"] { try fm.copyItem(at: plan.directory.appendingPathComponent(name), to: stage.appendingPathComponent("calibration-record/\(prefix)" + name)) }
+            guard try Self.fileDigest(stage.appendingPathComponent("calibration-record/\(prefix)job.txt")) == current.jobSHA else { throw fail("Calibration configuration changed while copying.") }
+            let provenance = stage.appendingPathComponent("calibration-record/\(prefix)source-task.json")
+            let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(current).write(to: provenance, options: .atomic)
+            project.appendArtifact(.init(kind: .calibratedSequence, name: "Calibrated sensor inputs", operationKind: .calibrate,
+                outputDirectory: target.appendingPathComponent("sources"), outputURLs: records.compactMap(\.outputURL), frames: records,
+                parameters: ["mode": "calibration-job-copy", "jobSHA": current.jobSHA, "originJobDirectory": plan.directory.path,
+                             "sourceTaskReport": target.appendingPathComponent("calibration-record/\(prefix)source-task.json").path,
+                             "sourceTaskReportSHA": try Self.fileDigest(provenance)], metrics: ["frames": String(indices.count)]))
         }
-        for name in ["job.txt", "job.sha256"] { try fm.copyItem(at: plan.directory.appendingPathComponent(name), to: stage.appendingPathComponent("calibration-record/" + name)) }
-        guard try Self.fileDigest(stage.appendingPathComponent("calibration-record/job.txt")) == current.jobSHA else { throw fail("Calibration configuration changed while copying.") }
-        let provenance = stage.appendingPathComponent("calibration-record/source-task.json")
-        let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(current).write(to: provenance, options: .atomic)
-        project.appendArtifact(.init(kind: .calibratedSequence, name: "Calibrated sensor inputs", operationKind: .calibrate,
-            outputDirectory: target.appendingPathComponent("sources"), outputURLs: records.compactMap(\.outputURL), frames: records,
-            parameters: ["mode": "calibration-job-copy", "jobSHA": current.jobSHA, "originJobDirectory": plan.directory.path,
-                         "sourceTaskReport": target.appendingPathComponent("calibration-record/source-task.json").path,
-                         "sourceTaskReportSHA": try Self.fileDigest(provenance)], metrics: ["frames": String(indices.count)]))
         // Store final paths, but publish the complete project only after every
         // copied science/mask/report has matched its verified receipt digest.
         try await ProjectRepository().save(project, to: stage)

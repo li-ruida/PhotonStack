@@ -1,4 +1,6 @@
 import Foundation
+import Darwin
+import PhotonStackAppCore
 
 /// Inventory of the current preview directory. Unknown files are retained, never
 /// treated as reclaimable just because they share a directory with app outputs.
@@ -15,7 +17,7 @@ public struct WorkspaceStorageSnapshot: Sendable {
 
 struct WorkspaceStorageScan: Sendable {
     let snapshot: WorkspaceStorageSnapshot
-    let reclaimableURLs: [URL]
+    let plan: PreviewCacheCleanupPlan
 }
 
 enum WorkspaceStorageScanner {
@@ -31,10 +33,34 @@ enum WorkspaceStorageScanner {
     }
 
     static func scan(root: URL, protectedPaths: Set<String>, includeUnknownFiles: Bool = true) throws -> WorkspaceStorageScan {
+        try Task.checkCancellation()
+        var protectedPaths = protectedPaths
+        // A calibrated input depends on adjacent signed evidence and its
+        // original or portable solved master. Retain surviving sidecars even
+        // if the recipe is temporarily unreadable or incomplete.
+        var bundles = Set<URL>()
+        for path in Array(protectedPaths) {
+            try Task.checkCancellation()
+            let alias = PhotonStackProject.assetIdentityPath(for: URL(fileURLWithPath: path))
+            protectedPaths.insert(alias)
+            if alias != path { protectedPaths.insert(alias + ".photonstack-cache-receipt") }
+            if alias.hasSuffix("/calibrated.fits") || path.hasSuffix("/calibrated.fits") {
+                bundles.insert(URL(fileURLWithPath: alias).deletingLastPathComponent())
+            }
+        }
+        for directory in bundles {
+            try Task.checkCancellation()
+            let recipe = directory.appendingPathComponent("recipe.txt")
+            let dependencies = SpectralCalibrationDisplayPreview.dependencies(for: recipe)
+            for item in dependencies + [directory.appendingPathComponent("source-master.fits")] {
+                protectedPaths.insert(item.path)
+                protectedPaths.insert(PhotonStackProject.assetIdentityPath(for: item))
+            }
+        }
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
         var allCount = 0, retainedCount = 0
         var allBytes: Int64 = 0, retainedBytes: Int64 = 0, reclaimableBytes: Int64 = 0
-        var reclaimable: [URL] = []
+        var reclaimable: [URL: FileVersionStamp] = [:]
         func collect(_ directory: URL, owned: Bool, topLevel: Bool = false) throws {
             for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys)) {
                 try Task.checkCancellation()
@@ -50,8 +76,10 @@ enum WorkspaceStorageScanner {
                     let bytes = Int64(max(0, values.fileSize ?? 0))
                     allCount += 1; allBytes += bytes
                     let eligible = owned || (topLevel && isManagedFileName(url.lastPathComponent))
-                    if eligible && !protectedPaths.contains(url.path) && !protectedPaths.contains(url.resolvingSymlinksInPath().path) {
-                        reclaimable.append(url); reclaimableBytes += bytes
+                    if eligible, !protectedPaths.contains(url.path), !protectedPaths.contains(url.resolvingSymlinksInPath().path),
+                       let version = FileVersionStamp(url.path, followSymlinks: false) {
+                        reclaimable[url] = version
+                        reclaimableBytes += bytes
                     } else {
                         retainedCount += 1; retainedBytes += bytes
                     }
@@ -70,6 +98,32 @@ enum WorkspaceStorageScanner {
             protectedFileCount: retainedCount, protectedBytes: retainedBytes,
             reclaimableFileCount: reclaimable.count, reclaimableBytes: reclaimableBytes,
             availableCapacityBytes: available
-        ), reclaimableURLs: reclaimable.sorted { $0.path < $1.path })
+        ), plan: PreviewCacheCleanupPlan(totalBytes: reclaimableBytes, versions: reclaimable))
+    }
+
+    // Only unlink individual files reviewed by the user that are still orphans
+    // and still the same generation. rmdir cannot recursively remove new files.
+    static func clear(_ requested: PreviewCacheCleanupPlan, matching current: PreviewCacheCleanupPlan, root: URL) throws {
+        let directory = root.standardizedFileURL
+        let resolved = directory.resolvingSymlinksInPath().path + "/"
+        var parents = Set<URL>()
+        for (url, version) in current.versions {
+            try Task.checkCancellation()
+            guard requested.versions[url] == version, url.resolvingSymlinksInPath().path.hasPrefix(resolved),
+                  FileVersionStamp(url.path, followSymlinks: false) == version else { continue }
+            guard unlink(url.path) == 0 || errno == ENOENT else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            var parent = url.deletingLastPathComponent()
+            while parent.path != directory.path && parent.path.hasPrefix(directory.path + "/") {
+                parents.insert(parent)
+                parent.deleteLastPathComponent()
+            }
+        }
+        for url in parents.sorted(by: { $0.path.count > $1.path.count })
+        where url.resolvingSymlinksInPath().path.hasPrefix(resolved) {
+            try Task.checkCancellation()
+            _ = rmdir(url.path)
+        }
     }
 }

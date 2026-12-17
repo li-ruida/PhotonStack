@@ -21,6 +21,15 @@ struct ApplicationStateSynchronizationModifier: ViewModifier {
             .onChange(of: model.hasActiveProcessing) { _, hasActiveProcessing in
                 PhotonStackApplicationActivity.update(hasActiveProcessing: hasActiveProcessing)
             }
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
+                model.invalidateAssetAvailability()
+            }
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in
+                model.invalidateAssetAvailability()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                model.invalidateAssetAvailability()
+            }
             .onChange(of: model.applicationCommandSnapshot) { _, snapshot in
                 commandState.update(snapshot)
             }
@@ -83,7 +92,7 @@ struct PreviewCacheCleanupConfirmationModifier: ViewModifier {
             presenting: model.pendingPreviewCacheCleanupPlan
         ) { plan in
             Button(model.localized(.clearPreviewCache), role: .destructive) {
-                model.confirmPreviewCacheCleanup(plan)
+                Task { await model.confirmPreviewCacheCleanup(plan) }
             }
             Button(model.localized(.cancelAction), role: .cancel) {
                 model.cancelPreviewCacheCleanup()

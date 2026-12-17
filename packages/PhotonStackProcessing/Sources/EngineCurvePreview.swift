@@ -315,6 +315,71 @@ public enum EngineCurvePreview {
     }
 }
 
+public enum TonePreviewSettings: Equatable, Sendable {
+    case stretch(Double)
+    case develop(AstroDevelopSettings)
+    case background(grid: Bool, divide: Bool, strength: Double, preserve: Bool, protect: Bool)
+    case normalize(target: Double, scale: Double)
+
+    public func source(input: URL, master: URL?) -> URL {
+        switch self {
+        case .develop, .stretch: master ?? input
+        case .background, .normalize: input
+        }
+    }
+}
+
+public actor EngineTonePreview {
+    private final class Session {
+        let handle = photonstack_create_tone_session()
+        deinit { photonstack_free_tone_session(handle) }
+    }
+    private let session = Session()
+    public init() {}
+
+    public func frame(input: URL, settings: TonePreviewSettings) throws -> (image: CGImage, size: CGSize) {
+        try Task.checkCancellation()
+        var request = PhotonStackToneRequest()
+        switch settings {
+        case .background(let grid, let divide, let strength, let preserve, let protect):
+            request.correctBackground = 1
+            request.grid = grid ? 1 : 0
+            request.divide = divide ? 1 : 0
+            request.strength = Float(strength)
+            request.preserveBrightness = preserve ? 1 : 0
+            request.protectBrightTargets = protect ? 1 : 0
+        case .normalize(let target, let scale):
+            request.normalize = 1
+            request.background = Float(target)
+            request.targetScale = Float(scale)
+        case .stretch(let target):
+            request.background = Float(target)
+        case .develop(let s):
+            request.develop = 1
+            request.stellarBalance = s.stellarBalance ? 1 : 0
+            request.linearDisplayColor = s.linearDisplayColor ? 1 : 0
+            request.asinhCurve = s.toneCurve == "asinh" ? 1 : 0
+            request.background = Float(s.background)
+            request.brightness = Float(s.brightness)
+            request.skyPercentile = Float(s.skyPercentile)
+            request.saturation = Float(s.saturation)
+            request.shadowNeutralization = Float(s.shadowNeutralization)
+            request.starColorCleanup = Float(s.starColorCleanup)
+            request.starExposure = Float(s.starExposure)
+            request.starPeakThreshold = Float(s.starPeakThreshold)
+            request.toneScale = Float(s.toneScale)
+            request.whitePoint = Float(s.whitePoint)
+            request.redGain = Float(s.redGain)
+            request.blueGain = Float(s.blueGain)
+        }
+        var pixels = PhotonStackPreviewPixels()
+        var message = [CChar](repeating: 0, count: 1024)
+        let result = photonstack_tone_preview_pixels(session.handle, input.path, request, &pixels, &message, 1024)
+        let image = try EngineCurvePreviewWorker.previewImage(result, pixels, message)
+        return (image, CGSize(width: Int(result.decodedWidth), height: Int(result.decodedHeight)))
+    }
+}
+
 private actor EngineCurvePreviewWorker {
     static let shared = EngineCurvePreviewWorker()
 
@@ -330,14 +395,19 @@ private actor EngineCurvePreviewWorker {
             request.curvePointCount = buffer.count
             return photonstack_curve_preview_pixels(input.path, request, &pixels, &message, 1024)
         }
+        return try Self.previewImage(result, pixels, message)
+    }
+
+    fileprivate nonisolated static func previewImage(_ result: PhotonStackCurvePreviewRunResult,
+        _ pixels: PhotonStackPreviewPixels, _ message: [CChar]) throws -> CGImage {
         guard result.ok != 0, let storage = pixels.storage, let data = pixels.data else {
-            throw ProcessingServiceError.commandFailed(exitCode: 1, stderr: String(cString: message))
+            throw ProcessingServiceError.commandFailed(exitCode: 1, stderr: String(decoding: message.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self))
         }
         let w = Int(result.width), h = Int(result.height)
         guard let provider = CGDataProvider(dataInfo: storage, data: data, size: w * h * 4,
                                             releaseData: { info, _, _ in photonstack_free_preview_pixels(info) }) else {
             photonstack_free_preview_pixels(storage)
-            throw ProcessingServiceError.invalidArguments("Could not create curve preview provider.")
+            throw ProcessingServiceError.invalidArguments("Could not create preview provider.")
         }
         try Task.checkCancellation()
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -345,7 +415,7 @@ private actor EngineCurvePreviewWorker {
                                   space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
                                     .union(.byteOrder32Big), provider: provider, decode: nil,
                                   shouldInterpolate: false, intent: .defaultIntent) else {
-            throw ProcessingServiceError.invalidArguments("Could not create curve preview image.")
+            throw ProcessingServiceError.invalidArguments("Could not create preview image.")
         }
         return image
     }

@@ -41,7 +41,18 @@ inline void writeMosaicSeams(std::ostream& out, const std::optional<MosaicSeamDi
         out << "{\"gains\":"; seamArray(out, seams->corrections[i].gains);
         out << ",\"offsets\":"; seamArray(out, seams->corrections[i].offsets); out << '}';
     }
-    out << "],\"pairs\":[";
+    out << ']';
+    if (seams->backgroundMatch) {
+        const auto& fit = *seams->backgroundMatch;
+        out << ",\"backgroundMatch\":{\"degree\":" << fit.degree << ",\"cells\":" << fit.cells;
+        out << ",\"bounds\":"; seamArray(out, fit.bounds);
+        out << ",\"constantRms\":"; seamArray(out, fit.constantRms);
+        out << ",\"heldOutRms\":"; seamArray(out, fit.heldOutRms);
+        out << ",\"limit\":" << fit.limit << ",\"coefficients\":";
+        seamArray(out, fit.coefficients);
+        out << '}';
+    }
+    out << ",\"pairs\":[";
     for (std::size_t i = 0; i < seams->pairs.size(); ++i) {
         if (i) out << ',';
         const auto& pair = seams->pairs[i];

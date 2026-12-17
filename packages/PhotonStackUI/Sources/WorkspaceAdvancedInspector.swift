@@ -183,6 +183,18 @@ struct AdvancedProcessingSection: View {
 
     @ViewBuilder
     private var selectedToolContent: some View {
+        if let source = model.fitsReviewSource, settings.tool == .color {
+            SpectralCalibrationControl(model: model)
+            FITSReviewEditingControl(model: model, source: source)
+        } else if let source = model.visibleScientificMaster,
+                  [.background, .clouds, .normalize, .trails, .stars, .deconvolve].contains(settings.tool) {
+            FITSReviewEditingControl(model: model, source: source)
+        } else {
+            toolControls
+        }
+    }
+
+    private var toolControls: some View {
         VStack(alignment: .leading, spacing: 12) {
             switch settings.tool {
             case .photometry:
@@ -202,10 +214,14 @@ struct AdvancedProcessingSection: View {
                 NarrowbandControl(model: model, session: settings.narrowband)
             case .finishing:
                 VStack(alignment: .leading, spacing: 10) {
-                    AstroDevelopControl(model: model)
+                    AstroDevelopControl(model: model).id(model.adjustmentTarget)
                     GeneralizedStretchControl(model: model)
-                    ContinuumToneControl(model: model)
-                    DisplayGridControl(model: model)
+                    if let source = model.fitsReviewSource {
+                        FITSReviewEditingControl(model: model, source: source)
+                    } else {
+                        ContinuumToneControl(model: model)
+                        DisplayGridControl(model: model)
+                    }
                 }
                 .buttonStyle(.bordered)
 
@@ -231,7 +247,7 @@ struct AdvancedProcessingSection: View {
                 }
                 .pickerStyle(.segmented)
 
-                ParameterSlider(title: model.localized(.backgroundStrength), value: $settings.backgroundStrength, range: 0.0...1.0, resetValue: 0.35, resetLabel: chinese ? "重置" : "Reset")
+                ParameterSlider(title: model.localized(.backgroundStrength), value: $settings.backgroundStrength, range: 0.0...1.0, continuous: true, resetValue: 0.35, resetLabel: chinese ? "重置" : "Reset")
 
                 if settings.backgroundMode == "divide" {
                     Toggle(
@@ -251,6 +267,12 @@ struct AdvancedProcessingSection: View {
                     .help(model.localized(.protectBrightBackgroundTargetsHelp))
                 }
 
+                TonePreviewStatus(preview: model.liveTone, model: model)
+                    .onChange(of: TonePreviewSettings.background(grid: settings.backgroundModel == "grid",
+                        divide: settings.backgroundMode == "divide", strength: settings.backgroundStrength,
+                        preserve: settings.preserveBackgroundBrightness, protect: settings.protectBrightBackgroundTargets)) { _, value in
+                        model.liveTone.request(value, model: model)
+                    }
                 Button {
                     model.startBackgroundPreview(
                         model: settings.backgroundModel,
@@ -390,9 +412,13 @@ struct AdvancedProcessingSection: View {
                     }
                 }
             case .normalize:
-                ParameterSlider(title: model.localized(.targetBackground), value: $settings.targetBackground, range: 0.02...0.6, resetValue: 0.25, resetLabel: chinese ? "重置" : "Reset")
-                ParameterSlider(title: model.localized(.targetScale), value: $settings.targetScale, range: 0.5...2.0, resetValue: 1.0, resetLabel: chinese ? "重置" : "Reset")
+                ParameterSlider(title: model.localized(.targetBackground), value: $settings.targetBackground, range: 0.02...0.6, continuous: true, resetValue: 0.25, resetLabel: chinese ? "重置" : "Reset")
+                ParameterSlider(title: model.localized(.targetScale), value: $settings.targetScale, range: 0.5...2.0, continuous: true, resetValue: 1.0, resetLabel: chinese ? "重置" : "Reset")
 
+                TonePreviewStatus(preview: model.liveTone, model: model)
+                    .onChange(of: TonePreviewSettings.normalize(target: settings.targetBackground, scale: settings.targetScale)) { _, value in
+                        model.liveTone.request(value, model: model)
+                    }
                 Button {
                     model.startNormalizePreview(targetBackground: settings.targetBackground, targetScale: settings.targetScale)
                 } label: {

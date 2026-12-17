@@ -58,6 +58,7 @@ add_library(photonstack_engine STATIC
   src/Registration.cpp
   src/Registration/TransformFit.cpp
   src/Registration/WideFieldFit.cpp
+  src/WideFieldRestoration.cpp
   src/Registration/WideFieldBootstrap.cpp
   src/Registration/Resampler.cpp
   src/ReconstructionProtection.cpp
@@ -75,10 +76,12 @@ add_library(photonstack_engine STATIC
   src/StarMask.cpp
   src/StarReducer.cpp
   src/Stretch.cpp
+  src/ReviewRenderer.cpp
   src/MasterFrameBuilder.cpp
   src/MeteorLayerComposer.cpp
   src/MosaicBuilder.cpp
   src/MosaicDiagnostics.cpp
+  src/MosaicBackgroundMatch.cpp
   src/SkyProjection.cpp
   src/NoiseReducer.cpp
   src/NonlocalDenoiser.cpp
@@ -107,13 +110,11 @@ target_compile_features(photonstack_engine PUBLIC cxx_std_20)
 find_package(Threads REQUIRED)
 target_link_libraries(photonstack_engine PUBLIC Threads::Threads)
 
-target_compile_definitions(photonstack_engine
-  PUBLIC
-    PHOTONSTACK_VERSION="${PROJECT_VERSION}"
-    PHOTONSTACK_ENGINE_VERSION="${PROJECT_VERSION}"
-    PHOTONSTACK_GIT_COMMIT="${PHOTONSTACK_GIT_COMMIT}"
-    PHOTONSTACK_BUILD_DATE="${PHOTONSTACK_BUILD_DATE}"
-)
+# Reconfiguring updates provenance, but only Version.hpp consumers need to
+# recompile. Keep the analysis cache fingerprint independent of this header.
+configure_file(BuildInfo.hpp.in generated/photonstack/BuildInfo.hpp @ONLY)
+target_include_directories(photonstack_engine PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_compile_definitions(photonstack_engine PUBLIC PHOTONSTACK_CMAKE_BUILD=1)
 
 if(APPLE)
   target_link_libraries(photonstack_engine
@@ -145,5 +146,6 @@ foreach(PHOTONSTACK_ANALYSIS_SOURCE IN LISTS PHOTONSTACK_ANALYSIS_SOURCES)
   string(APPEND PHOTONSTACK_ANALYSIS_ID "${PHOTONSTACK_ANALYSIS_SHA}")
 endforeach()
 string(SHA256 PHOTONSTACK_ANALYSIS_ID "${PHOTONSTACK_ANALYSIS_ID}")
-set_source_files_properties(src/DeepSkyAnalysisCache.cpp PROPERTIES COMPILE_DEFINITIONS
-  "PHOTONSTACK_ANALYSIS_ID=\"${PHOTONSTACK_ANALYSIS_ID}\"")
+# With the Makefiles generator even source-specific definitions are emitted
+# in the target-wide flags.make. Keep this changing hash out of that file.
+configure_file(AnalysisIdentity.hpp.in generated/photonstack/AnalysisIdentity.hpp @ONLY)

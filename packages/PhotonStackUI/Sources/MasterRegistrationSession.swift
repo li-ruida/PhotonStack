@@ -61,9 +61,13 @@ struct MasterRegistrationReport: Decodable {
     func register(_ composition: ChannelCompositionSession, output: URL, using service: any ProcessingService) async throws -> URL {
         let masters = composition.masters
         guard canRegister(masters) else { throw ProcessingServiceError.invalidArguments("Choose named mono masters before registration.") }
+        try await ChannelCompositionSession.verifyBatchInputs(masters)
+        guard composition.masters == masters else { throw CancellationError() }
         var args = ["channel-register", "--mode", mode.rawValue, "--reference", referenceName(in: masters), "--output-dir", output.path]
         for master in masters { args += ["--input", master.name + "=" + master.path] }
         _ = try await service.runCLI(arguments: args)
+        try await ChannelCompositionSession.verifyBatchInputs(masters)
+        guard composition.masters == masters else { throw CancellationError() }
         try Task.checkCancellation()
         return try await open(output, into: composition, using: service)
     }

@@ -52,6 +52,18 @@ public struct PhotonStackSheetQAHarness: View {
                 await model.loadUserSettings()
                 let value = try await SheetQAFixture.prepare(root: root, tool: tool, display: model.project.assets.first!.originalURL)
                 if tool == "photometry" { await photometry.choose(value.lights, using: value.service) }
+                if tool == "mask-brush" {
+                    let mask = value.root.appendingPathComponent("synthetic-mask.png")
+                    try LayerRenderer.renderMaskBrushStrokes([
+                        .init(mode: .hide, points: [.init(x: 0.5, y: 0.5)], diameterFraction: 2),
+                        .init(mode: .reveal, points: [.init(x: 0.32, y: 0.6), .init(x: 0.52, y: 0.39)],
+                              diameterFraction: 0.18)
+                    ], input: value.display, output: mask)
+                    let artifact = ProcessingArtifact(kind: .mask, name: "QA", outputURLs: [mask])
+                    model.project.appendArtifact(artifact)
+                    model.project.appendLayer(.init(id: value.layerID, name: "QA · " + value.display.lastPathComponent,
+                                                    kind: .adjustment, inputURL: value.display, maskArtifactID: artifact.id))
+                }
                 fixture = value
             } catch { self.error = error.localizedDescription }
         }
@@ -73,7 +85,7 @@ public struct PhotonStackSheetQAHarness: View {
         case "result-comparison":
             ResultComparisonView(currentURL: f.display, referenceURL: f.display, chinese: chinese)
         case "mask-brush":
-            MaskBrushEditorSheet(model: model, layerID: f.layerID, maskURL: f.display)
+            MaskBrushEditorSheet(model: model, layerID: f.layerID, maskURL: f.root.appendingPathComponent("synthetic-mask.png"))
         case "mosaic-seams":
             MosaicSeamReportView(report: f.seams, chinese: chinese)
         case "background-protection":

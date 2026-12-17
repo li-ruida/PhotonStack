@@ -4,7 +4,8 @@ import PhotonStackProcessing
 struct ChannelMaster: Identifiable, Equatable {
     var id = UUID()
     var name: String
-    var path = ""
+    var path = "" { didSet { if oldValue != path { batchDigest = nil } } }
+    var batchDigest: String? = nil
 }
 enum ChannelPreset: String, CaseIterable {
     case hoo = "HOO", sho = "SHO", rgb = "RGB", lrgb = "LRGB", custom = "Custom"
@@ -92,7 +93,11 @@ struct ChannelCompositionReport: Decodable {
         if let report {
             _ = try await inspect(URL(fileURLWithPath: report.directory), using: service)
         }
+        let input = masters
+        try await Self.verifyBatchInputs(input)
+        guard input == masters, canCompose else { throw CancellationError() }
         let result = try await service.runCLI(arguments: arguments(output: output))
+        try await Self.verifyBatchInputs(input)
         try Task.checkCancellation()
         let run = try decode(result.standardOutput, directory: output)
         let image = try await open(output, using: service)

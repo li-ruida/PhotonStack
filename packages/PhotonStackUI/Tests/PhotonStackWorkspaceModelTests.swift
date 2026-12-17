@@ -3181,6 +3181,13 @@ import Testing
 
     let snapshot = await service.snapshot()
     #expect(snapshot.mosaicInputGroups == [inputs, inputs])
+    #expect(operation.parameters["adaptiveBackground"] == "true")
+    #expect(await service.mosaicBackgroundModes == [true, true])
+
+    var legacy = operation
+    legacy.parameters.removeValue(forKey: "adaptiveBackground")
+    _ = try await model.replayMosaicMacro(legacy, mode: .preview)
+    #expect(await service.mosaicBackgroundModes == [true, true, false])
 }
 
 @Test @MainActor func meteorExtractionCreatesSmartObjectAndScreenLayer() async throws {
@@ -7310,6 +7317,14 @@ import Testing
     #expect(isDirectory.boolValue)
 
     try FileManager.default.removeItem(at: sidecar)
+    let separate = directory.appendingPathComponent("separate.tiff")
+    let metadata = separate.appendingPathExtension("photonstack.json")
+    let independent = Data("unrelated metadata".utf8)
+    try independent.write(to: metadata)
+    await model.exportCurrentImage(to: separate)
+    #expect(try Data(contentsOf: metadata) == independent)
+    #expect(try Data(contentsOf: separate) == sourceData)
+    #expect(model.errorMessage?.hasPrefix(model.localized(.exportSidecarFailed)) == true)
     await model.exportCurrentImage(to: output)
 
     #expect(model.latestJob?.status == .succeeded)
@@ -10527,7 +10542,7 @@ import Testing
     #expect(FileManager.default.fileExists(atPath: currentPreview.path))
     #expect(FileManager.default.fileExists(atPath: currentReceipt.path))
 
-    model.requestPreviewCacheCleanup()
+    await model.requestPreviewCacheCleanup()
     let plan = try #require(model.pendingPreviewCacheCleanupPlan)
 
     #expect(plan.fileCount == 1)
@@ -10538,8 +10553,8 @@ import Testing
     #expect(model.pendingPreviewCacheCleanupPlan == nil)
     #expect(FileManager.default.fileExists(atPath: orphan.path))
 
-    model.requestPreviewCacheCleanup()
-    model.confirmPreviewCacheCleanup(try #require(model.pendingPreviewCacheCleanupPlan))
+    await model.requestPreviewCacheCleanup()
+    await model.confirmPreviewCacheCleanup(try #require(model.pendingPreviewCacheCleanupPlan))
 
     #expect(FileManager.default.fileExists(atPath: currentPreview.path))
     #expect(FileManager.default.fileExists(atPath: currentReceipt.path))
@@ -10551,7 +10566,7 @@ import Testing
     #expect(model.errorMessage == nil)
 }
 
-@Test @MainActor func clearingMissingPreviewCacheIsSuccessfulNoOp() {
+@Test @MainActor func clearingMissingPreviewCacheIsSuccessfulNoOp() async {
     let previewDirectory = FileManager.default.temporaryDirectory
         .appendingPathComponent("PhotonStackMissingCacheTest-\(UUID().uuidString)", isDirectory: true)
     let model = PhotonStackWorkspaceModel(
@@ -10559,13 +10574,13 @@ import Testing
         previewDirectory: previewDirectory
     )
 
-    model.clearPreviewCache()
+    await model.clearPreviewCache()
 
     #expect(model.errorMessage == nil)
     #expect(model.commandOutput == model.localized(.previewCacheCleared))
 }
 
-@Test @MainActor func previewCacheCleanupProtectsFilesReferencedThroughSymbolicLinks() throws {
+@Test @MainActor func previewCacheCleanupProtectsFilesReferencedThroughSymbolicLinks() async throws {
     let directory = FileManager.default.temporaryDirectory
         .appendingPathComponent("PhotonStackAliasedCacheProtection-\(UUID().uuidString)", isDirectory: true)
     let previewDirectory = directory.appendingPathComponent("previews", isDirectory: true)
@@ -10591,11 +10606,11 @@ import Testing
         previewDirectory: previewDirectory
     )
 
-    let plan = try #require(model.makePreviewCacheCleanupPlan())
+    let plan = try #require(await model.makePreviewCacheCleanupPlan())
     #expect(plan.fileCount == 1)
     #expect(plan.totalBytes == 6)
 
-    model.clearPreviewCache(plan)
+    await model.clearPreviewCache(plan)
 
     #expect(FileManager.default.fileExists(atPath: protectedOutput.path))
     #expect(FileManager.default.fileExists(atPath: protectedReceipt.path))
@@ -10651,9 +10666,9 @@ import Testing
 
     let orphan = previewDirectory.appendingPathComponent("replay-orphan.png")
     try Data("orphan".utf8).write(to: orphan)
-    let plan = try #require(model.makePreviewCacheCleanupPlan())
+    let plan = try #require(await model.makePreviewCacheCleanupPlan())
     #expect(plan.fileCount == 1)
-    model.clearPreviewCache(plan)
+    await model.clearPreviewCache(plan)
 
     #expect(FileManager.default.fileExists(atPath: orphan.path) == false)
     #expect(FileManager.default.fileExists(atPath: historyOnlyLayerInput.path))
@@ -10665,9 +10680,9 @@ import Testing
 
     let redoOrphan = previewDirectory.appendingPathComponent("replay-redo-orphan.png")
     try Data("redo-orphan".utf8).write(to: redoOrphan)
-    let redoPlan = try #require(model.makePreviewCacheCleanupPlan())
+    let redoPlan = try #require(await model.makePreviewCacheCleanupPlan())
     #expect(redoPlan.fileCount == 1)
-    model.clearPreviewCache(redoPlan)
+    await model.clearPreviewCache(redoPlan)
 
     #expect(FileManager.default.fileExists(atPath: redoOrphan.path) == false)
     #expect(FileManager.default.fileExists(atPath: currentLayerInput.path))
@@ -10677,7 +10692,7 @@ import Testing
     })?.inputURL == currentLayerInput)
 }
 
-@Test @MainActor func previewCacheCleanupRecoversUnreferencedManagedWorkflowFiles() throws {
+@Test @MainActor func previewCacheCleanupRecoversUnreferencedManagedWorkflowFiles() async throws {
     let previewDirectory = FileManager.default.temporaryDirectory
         .appendingPathComponent("PhotonStackNestedCacheCleanup-\(UUID().uuidString)", isDirectory: true)
     let staleWorkflow = previewDirectory.appendingPathComponent("workflow-stale", isDirectory: true)
@@ -10709,11 +10724,11 @@ import Testing
         previewDirectory: previewDirectory
     )
 
-    let plan = try #require(model.makePreviewCacheCleanupPlan())
+    let plan = try #require(await model.makePreviewCacheCleanupPlan())
     #expect(plan.fileCount == 2)
     #expect(plan.totalBytes == 17)
 
-    model.clearPreviewCache(plan)
+    await model.clearPreviewCache(plan)
 
     #expect(FileManager.default.fileExists(atPath: staleFile.path) == false)
     #expect(FileManager.default.fileExists(atPath: staleWorkflow.path) == false)
@@ -10757,7 +10772,7 @@ import Testing
     #expect(firstOutput.deletingLastPathComponent().lastPathComponent == firstProject.id.uuidString)
     #expect(secondOutput.deletingLastPathComponent().lastPathComponent == secondProject.id.uuidString)
 
-    firstModel.clearPreviewCache()
+    await firstModel.clearPreviewCache()
 
     #expect(FileManager.default.fileExists(atPath: firstOutput.path))
     #expect(FileManager.default.fileExists(atPath: secondOutput.path))
@@ -11756,6 +11771,33 @@ import Testing
     try await waitForBatchCompletion(in: model)
 }
 
+@Test @MainActor func batchQueueRefillsReleasedSlotsAndKeepsLatePublications() async throws {
+    let service = RecordingProcessingService(autoStretchDelayNanoseconds: 1_200_000_000,
+                                              subsequentAutoStretchDelayNanoseconds: 30_000_000,
+                                              ignoreAutoStretchCancellation: true)
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("RollingBatch-\(UUID())")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    var project = PhotonStackProject(name: "Rolling batch")
+    let urls = (1...3).map { dir.appendingPathComponent("\($0).png") }
+    for url in urls { try writeSolidPNG(to: url, red: 0.2, green: 0.3, blue: 0.4, width: 8, height: 8) }
+    project.addAssets(from: urls)
+    project.setBatchMaxConcurrentTasks(2)
+    let model = PhotonStackWorkspaceModel(project: project, processingService: service, previewDirectory: dir)
+    model.enqueueAllAssets(.stretch)
+    model.startBatchQueue()
+    let deadline = ContinuousClock.now + .seconds(3)
+    while ContinuousClock.now < deadline && model.batchQueue.filter({ $0.status == .succeeded }).count < 2 {
+        try await Task.sleep(for: .milliseconds(8))
+    }
+    #expect(model.batchQueue.filter { $0.status == .running }.count == 1)
+    #expect(await service.snapshot().autoStretchCalls == 3)
+    model.cancelCurrentTask()
+    try await waitForBatchCompletion(in: model)
+    #expect(model.batchQueue.allSatisfy { $0.status == .succeeded })
+    #expect(model.batchQueue.compactMap(\.outputURL).allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+}
+
 @Test @MainActor func pausedBatchFinishesRunningItemBeforeSchedulingNext() async throws {
     let service = RecordingProcessingService(autoStretchDelayNanoseconds: 180_000_000)
     let firstInput = URL(fileURLWithPath: "/tmp/photonstack-paused-batch-first.tiff")
@@ -12720,6 +12762,20 @@ import Testing
     #expect(rawSequence.frames.first?.sourceURL == original)
     #expect(model.importAssets(from: [symlink]) == false)
     #expect(model.project.assets.count == 1)
+}
+
+@Test @MainActor func cancelledBatchDoesNotClaimAnUnchangedEarlierOutput() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("BatchStale-\(UUID())")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let file = directory.appendingPathComponent("result.png")
+    try writeSolidPNG(to: file, red: 0.2, green: 0.3, blue: 0.4, width: 8, height: 8)
+    let old = try #require(FileVersionStamp(file.path))
+    #expect(!PhotonStackWorkspaceModel.verifiedBatchPublication(at: file, replacing: old))
+    try Data("incomplete".utf8).write(to: file, options: .atomic)
+    #expect(!PhotonStackWorkspaceModel.verifiedBatchPublication(at: file, replacing: old))
+    try writeSolidPNG(to: file, red: 0.4, green: 0.5, blue: 0.6, width: 8, height: 8)
+    #expect(PhotonStackWorkspaceModel.verifiedBatchPublication(at: file, replacing: old))
 }
 
 @Test @MainActor func cancelledBatchCompletionCannotBeMarkedSucceeded() async throws {
@@ -14392,6 +14448,7 @@ private actor RecordingProcessingService: ProcessingService {
     private var lastDrizzleAlignment: AlignmentMethod?
     private var drizzleInputGroups: [[URL]] = []
     private var mosaicInputGroups: [[URL]] = []
+    private(set) var mosaicBackgroundModes: [Bool] = []
 
     init(
         autoStretchDelayNanoseconds: UInt64 = 0,
@@ -14720,10 +14777,12 @@ private actor RecordingProcessingService: ProcessingService {
         alignment: MosaicAlignmentMode,
         blendMode: MosaicBlendMode,
         exposureMatching: Bool,
+        adaptiveBackground: Bool,
         columns: Int,
         previewWidth: Int?
     ) async throws -> ProcessingCommandResult {
         mosaicInputGroups.append(inputs)
+        mosaicBackgroundModes.append(adaptiveBackground)
         if let firstInput = inputs.first {
             materializeCopyIfPossible(input: firstInput, output: output)
         }
@@ -15362,4 +15421,34 @@ private actor RecordingProcessingService: ProcessingService {
     settings.horizontalPosition = 1
     let right = try #require(try await renderer.neutralSample(input: input, adjustments: settings, at: CGPoint(x: 0.5, y: 0.5)))
     #expect(left.red > left.blue && right.blue > right.red)
+}
+
+@Test @MainActor func finderOpenSelectsNewAndExistingFilesWithoutChangingOrdinaryImport() {
+    let model = PhotonStackWorkspaceModel(processingService: RecordingProcessingService())
+    let first = URL(fileURLWithPath: "/tmp/first.fit")
+    let second = URL(fileURLWithPath: "/tmp/second.fits")
+    let third = URL(fileURLWithPath: "/tmp/third.fits")
+    model.openExternalAssets([first])
+    #expect(model.previewURL == first)
+    model.importAssets(from: [second])
+    #expect(model.previewURL == first)
+    model.openExternalAssets([third])
+    #expect(model.previewURL == third)
+    model.openExternalAssets([second])
+    #expect(model.previewURL == second)
+    #expect(model.project.assets.count == 3)
+}
+
+@Test @MainActor func finderOpenSelectsQueuedImageWhenProcessingFinishes() {
+    let model = PhotonStackWorkspaceModel(processingService: RecordingProcessingService())
+    let first = URL(fileURLWithPath: "/tmp/first.fit")
+    let second = URL(fileURLWithPath: "/tmp/second.fits")
+    model.openExternalAssets([first])
+    model.jobStore.isProcessing = true
+    model.openExternalAssets([second])
+    #expect(model.previewURL == first)
+    model.jobStore.isProcessing = false
+    model.importPendingAssetsIfPossible()
+    #expect(model.previewURL == second)
+    #expect(model.pendingAssetImportCount == 0)
 }

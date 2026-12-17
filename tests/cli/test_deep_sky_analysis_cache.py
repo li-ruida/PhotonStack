@@ -53,6 +53,10 @@ with tempfile.TemporaryDirectory(prefix="PhotonStack 缓存契约 空格 ") as t
     cold, _ = invoke(recipe, root / "冷启动堆栈")
     assert not cold["analysisReused"] and cold["selectedCount"] == 4
     assert Path(stacked["master"]).read_bytes() == Path(cold["master"]).read_bytes()
+    finished, _ = invoke(recipe, root / "母片显影", "--from-master", stacked["master"])
+    assert finished["masterReused"] and finished["inputCount"] == len(finished["frames"]) == 0
+    assert finished["selectedCount"] == 0 and finished["recipe"] == stacked["recipe"]
+    assert json.loads((root / "母片显影" / "performance.json").read_text())["inputCount"] == 0
     Path(str(cache) + ".sha256").unlink()
     fallback, events = invoke(recipe, root / "丢失校验", "--analyze-only", "--analysis-cache", cache)
     assert not fallback["analysisReused"] and fallback["analysisCacheStatus"] == "miss"

@@ -33,7 +33,12 @@ public struct WorkflowInputPlan: Identifiable, Codable, Equatable, Sendable {
         let lightDirectory = folder.appendingPathComponent("lights", isDirectory: true)
         var isDirectory: ObjCBool = false
         let hasLights = FileManager.default.fileExists(atPath: lightDirectory.path, isDirectory: &isDirectory) && isDirectory.boolValue
-        let lights = try images(in: hasLights ? lightDirectory : folder)
+        var lights = try images(in: hasLights ? lightDirectory : folder)
+        if workflow.steps.first?.isFITSReviewCopy == true {
+            // A master folder may also contain proxy TIFFs and exports.
+            lights = lights.filter { AssetKind.detect(from: $0) == .fits }
+            guard !lights.isEmpty else { throw WorkflowError("没有可处理的 FITS 图像 / No FITS images") }
+        }
         guard !lights.isEmpty else { throw WorkflowError("没有可处理照片 / No images\n\(folder.lastPathComponent)") }
         let minimumFrames = workflow.steps.first?.deepSkyValues == nil ? 2 : 3
         guard !workflow.combinesFrames || lights.count >= minimumFrames else {

@@ -1,8 +1,10 @@
 #include "photonstack/DeepSkyWorkflow.hpp"
 #include "photonstack/FitsCodec.hpp"
 #include "photonstack/FileDigest.hpp"
+#include "photonstack/MonoStack.hpp"
 #include "../../engine/src/DeepSkyAnalysisScheduling.hpp"
 
+#include "../../engine/src/WideFieldRestoration.hpp"
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -17,10 +19,108 @@ void require(bool ok, const std::source_location where = std::source_location::c
     if (!ok) throw std::runtime_error("Deep-sky workflow check at line " + std::to_string(where.line()));
 }
 int main() {
+    {
+        ImageBuffer img;
+        img.width = img.height = 512;
+        img.channels = 4;
+        img.colorEncoding = ColorEncoding::Linear;
+        img.pixels.assign(img.sampleCount(), 1.F);
+        require(detail::restoreWideFieldStars(img, 1, .001F) == 0);
+        for (int y = 0; y < 512; ++y) for (int x = 0; x < 512; ++x) {
+            const int dx = x % 32 - 16, dy = y % 32 - 16;
+            const float star = .6F * std::exp(-.5F * (.25F * dx * dx + dy * dy));
+            for (int c = 0; c < 3; ++c) img.pixels[(y * 512 + x) * 4 + c] = .01F + star;
+        }
+        const auto center = (208 * 512 + 208) * 4;
+        const auto original = img.pixels[center];
+        require(detail::restoreWideFieldStars(img, 0, .001F) == 0 && img.pixels[center] == original);
+        // Two separated horizontal trails share only their outermost wing
+        // samples. The first-pass bright core must retain its exact pixels.
+        for (bool companion : {false, true}) {
+            auto pair = img;
+            const auto primary = center - 8 * 4;
+            const auto secondary = primary + 14 * 4;
+            for (int y = -15; y <= 15; ++y) for (int x = -15; x <= 15; ++x) {
+                const auto profile = [](int dx, int dy) {
+                    return std::exp(-.5F * (.25F * dx * dx + dy * dy));
+                };
+                const float light = .01F + .6F * profile(x + 8, y) + .4F * profile(x - 6, y) +
+                                    (companion ? .12F * profile(x - 6, y - 6) : 0.F);
+                for (int c = 0; c < 3; ++c) pair.pixels[center + (512 * y + x) * 4 + c] = light;
+            }
+            auto legacy = pair, recovered = pair;
+            require(detail::restoreWideFieldStars(legacy, .8F, .001F) == 16);
+            require(detail::restoreWideFieldStars(recovered, .8F, .001F, true) == 16);
+            require(legacy.pixels[secondary] == pair.pixels[secondary]);
+            require(legacy.pixels[primary] > pair.pixels[primary]);
+            require(recovered.pixels[primary] == legacy.pixels[primary]);
+            if (companion) require(recovered.pixels[secondary] == pair.pixels[secondary]);
+            else require(recovered.pixels[secondary] > pair.pixels[secondary]);
+            double residual = 0;
+            for (std::size_t q = 0; q < pair.pixels.size(); q += 4) {
+                residual += recovered.pixels[q] - pair.pixels[q];
+                if (legacy.pixels[q] != pair.pixels[q]) require(recovered.pixels[q] == legacy.pixels[q]);
+                require(recovered.pixels[q + 3] == pair.pixels[q + 3]);
+            }
+            require(std::abs(residual) < .0002);
+        }
+        auto colored = img;
+        for (std::size_t i = 0; i < colored.pixelCount(); ++i) {
+            colored.pixels[i*4] *= .4F;
+            colored.pixels[i*4+2] *= .7F;
+        }
+        // A hole in a star's support must veto the whole patch. The next
+        // isolated star is still corrected, conserving the RGB aperture sums.
+        const auto masked = center - 4 * 32;
+        colored.pixels[masked + 4*4 + 3] = 0;
+        const auto before = colored;
+        require(detail::restoreWideFieldStars(colored, .8F, .001F) == 16);
+        require(colored.pixels[center] > before.pixels[center]);
+        for (int c = 0; c < 4; ++c) {
+            double change = 0;
+            for (int y = -10; y <= 10; ++y) for (int x = -10; x <= 10; ++x) {
+                const auto offset = (y * 512 + x) * 4 + c;
+                require(colored.pixels[masked + offset] == before.pixels[masked + offset]);
+                change += colored.pixels[center + offset] - before.pixels[center + offset];
+            }
+            require(std::abs(change) < 1.e-5);
+        }
+        require(detail::restoreWideFieldStars(img, .8F, .001F) == 16);
+        require(img.pixels[center] > original && img.pixels[center+3] == 1.F);
+        // Long-axis wings should fall near the local sky without punching a hole.
+        require(img.pixels[center+4*3] >= .01F && img.pixels[center+4*3] < .05F);
+        require(img.pixels[center+4*2] < .25F * img.pixels[center]);
+        require(img.pixels[center+4*512] > .25F * img.pixels[center]);
+        for (std::size_t i = 0; i < img.pixelCount(); ++i) {
+            require(img.pixels[i*4+3] == 1.F);
+            require(std::isfinite(img.pixels[i*4]) && img.pixels[i*4] >= .00999F);
+        }
+        require(img.pixels[center+4*12] < .01001F);
+    }
     const auto root = fs::temp_directory_path() / ("photonstack-workflow-test-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directory(root);
     struct Cleanup { fs::path p; ~Cleanup() { std::error_code e; fs::remove_all(p, e); } } cleanup{root};
+    {
+        ImageBuffer stack;
+        stack.width = stack.height = 2;
+        stack.channels = 4;
+        stack.colorEncoding = ColorEncoding::Linear;
+        const float v = std::nextafter(1.F, 2.F);
+        stack.pixels = {v,v,v,.125F, -23,-23,-23,1, 4,4,4,0, 0,0,0,1};
+        const auto original = stack.pixels;
+        const auto mono = root / "science.fits", coverage = root / "coverage.fits";
+        require(writeMonoStack(stack, {"Ha", "Field", "ADU"}, {}, 3, mono, coverage));
+        require(stack.pixels == original && !calibratedMonoIdentity(mono));
+        const auto p = readLinearMonoMaster(mono).image;
+        require(p.channels == 1 && p.pixels.size() == 4 && p.pixels[0] == v && p.pixels[1] == -23 &&
+                std::isnan(p.pixels[2]) && p.pixels[3] == 0);
+        require(readLinearMonoMaster(coverage).image.pixels == std::vector<float>({.125F, 1, 0, 1}));
+        const auto cards = readFitsPrimaryValues(mono);
+        require(cards.at("FILTER") == "Ha" && cards.at("BUNIT") == "ADU" && cards.at("STACKCNT") == "3");
+        stack.pixels[1] = 1;
+        require(!writeMonoStack(stack, {"Ha", "Field", "ADU"}, {}, 3, mono, coverage));
+    }
     {
         using detail::distortionReferenceScore;
         require(distortionReferenceScore(3.5, 66, 134) > distortionReferenceScore(3.9, 132, 134));
@@ -113,6 +213,46 @@ int main() {
             require(a.assessment.residualRms == b.assessment.residualRms && a.assessment.reasons == b.assessment.reasons);
         }
     }
+    {
+        ImageBuffer sky;
+        sky.width = sky.height = 64;
+        sky.channels = 4;
+        sky.colorEncoding = ColorEncoding::Linear;
+        sky.pixels.resize(sky.sampleCount());
+        for (std::size_t i=0; i<sky.pixelCount(); ++i) {
+            sky.pixels[i*4] = .02F;
+            sky.pixels[i*4+1] = .03F;
+            sky.pixels[i*4+2] = .055F;
+            sky.pixels[i*4+3] = 1.F;
+        }
+        const auto path = root / "blue-sky.fits";
+        require(FitsCodec().write(sky, path).ok);
+        DeepSkyWorkflowOptions plain;
+        plain.develop.skyContrast = 1;
+        plain.develop.saturation = 0;
+        plain.starRestoration = 1;
+        plain.saveDenoiseStages = true;
+        const auto direct = DeepSkyWorkflow().finishMaster(path, root / "plain", plain);
+        require(direct.ok && direct.restoredFieldNodes == 0 && !direct.denoiseStretchLocked);
+        require(!fs::exists(root / "plain/stack-multiscale.fits"));
+        ImageReadOptions read;
+        read.fits.mode = FitsDecodeMode::Scientific;
+        require(ImageCodec().read(direct.backgroundMaster, read).image.pixels == sky.pixels);
+        const auto view = ImageCodec().read(direct.developed);
+        require(view.ok && view.image.sourceBitsPerChannel == 16);
+        for (int c = 0; c < 3; ++c)
+            require(std::abs(view.image.pixels[c] - (1.055 * std::pow(sky.pixels[c], 1./2.4) - .055)) < .0001);
+        for (std::size_t i=0; i<sky.pixelCount(); ++i)
+            for (int c=0; c<3; ++c) sky.pixels[i*4+c] *= 1000;
+        const auto counts = root / "counts.fits";
+        require(FitsCodec().write(sky, counts).ok);
+        const auto adu = DeepSkyWorkflow().finishMaster(counts, root / "adu", plain);
+        require(adu.ok && adu.development.whitePoint == sky.pixels[2]);
+        require(ImageCodec().read(adu.backgroundMaster, read).image.pixels == sky.pixels);
+        const auto preview = ImageCodec().read(adu.developed);
+        require(preview.ok && preview.image.pixels[0] < preview.image.pixels[1] &&
+                preview.image.pixels[1] < preview.image.pixels[2]);
+    }
     std::vector<fs::path> inputs;
     std::vector<std::uintmax_t> sizes;
     std::vector<fs::file_time_type> modified;
@@ -138,6 +278,7 @@ int main() {
         hashes.push_back(fileSHA256(path));
     }
     DeepSkyWorkflowOptions options;
+    options.developEnabled = true;
     options.stack.alignSimilarity = false; // Synthetic frames already share coordinates.
     options.quality.measureStars = false;
     options.quality.sampleSide = 96;

@@ -1,6 +1,15 @@
 import Foundation
 import PhotonGraph
 
+public extension EditOperation {
+    static let fitsReviewCopyMode = "fits-review-v1"
+    var isFITSReviewCopy: Bool { kind == .stretch && parameters["mode"] == Self.fitsReviewCopyMode }
+
+    /// An editable display copy starts at the saved FITS file. Regenerating an
+    /// upstream mosaic would both change the source and return a display proxy.
+    var upstreamInputPath: String? { isFITSReviewCopy ? nil : parameters["input"] }
+}
+
 public struct EditGraphReplayPlan: Sendable {
     public let input: URL
     public let operations: [EditOperation]
@@ -53,6 +62,12 @@ public struct EditDependencyGraph: Sendable {
                let url = assetURLs[id] {
                 if duplicateAssets.contains(id) { invalid.insert(index) }
                 roots[index] = url
+            } else if operation.isFITSReviewCopy {
+                if let path = parameters["input"], path.hasPrefix("/") {
+                    roots[index] = URL(fileURLWithPath: path)
+                } else {
+                    invalid.insert(index)
+                }
             } else if let path = parameters["input"] {
                 let key = identity(path)
                 if ambiguous.contains(key) { invalid.insert(index) }

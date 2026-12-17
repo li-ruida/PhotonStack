@@ -92,6 +92,8 @@ public extension ProcessingService {
         report.rejectionLow = previous.rejectionLow
         report.rejectionHigh = previous.rejectionHigh
         report.sensorPatternReport = previous.sensorPatternReport
+        report.monoMaster = previous.monoMaster
+        report.monoCoverage = previous.monoCoverage
         report.drizzleWeights = previous.drizzleWeights
         report.drizzleProvenance = previous.drizzleProvenance
         report.drizzleCoverage = previous.drizzleCoverage
@@ -161,6 +163,11 @@ public extension ProcessingService {
         if !analyzeOnly {
             try validateNoiseReferencePaths(report)
             try validateDrizzlePaths(report)
+            if !report.monoPaths.isEmpty {
+                guard report.monoPaths.map({ URL(fileURLWithPath: $0).lastPathComponent }) ==
+                        ["stack-mono.fits", "stack-mono-coverage.fits"] else { throw DeepSkyRecipeError.invalidReport }
+                try validateDeepSkyProducts(report.monoPaths, in: outputDirectory)
+            }
             try validateDeepSkyProducts([report.master, report.backgroundMaster, report.developed], in: outputDirectory)
             report.masterSHA256 = try CachedImage.digest(URL(fileURLWithPath: report.master))
             report.developedSHA256 = try CachedImage.digest(URL(fileURLWithPath: report.developed))

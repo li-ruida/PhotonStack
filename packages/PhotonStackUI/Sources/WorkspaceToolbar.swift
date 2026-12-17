@@ -6,6 +6,7 @@ struct WorkspaceToolbar: ToolbarContent {
     @ObservedObject var model: PhotonStackWorkspaceModel
     let finishingRequested: Bool
     let focusMode: Bool
+    let showStepTitles: Bool
     @State private var showSERImport = false
     @State private var showXisfExchange = false
     @State private var mosaicProducts = (preview: false, result: false)
@@ -25,6 +26,9 @@ struct WorkspaceToolbar: ToolbarContent {
     let onMosaicExport: () -> Void
 
     private var chinese: Bool { model.language == .simplifiedChinese }
+    // The title bar needs room for both a truncated project name and a
+    // descriptive primary action in the minimum-width English window.
+    private var compactMenus: Bool { !showStepTitles && !chinese && !model.project.assets.isEmpty }
     private var journey: WorkspaceJourneyPresentation {
         WorkspaceJourneyPresentation(model: model, finishingRequested: finishingRequested)
     }
@@ -39,7 +43,7 @@ struct WorkspaceToolbar: ToolbarContent {
     }
 
     var body: some ToolbarContent {
-        ToolbarItem(placement: .navigation) {
+        ToolbarItemGroup(placement: .navigation) {
             projectMenu
                 .task(id: model.usesMosaicWorkflow) {
                     if !model.usesMosaicWorkflow { await model.loadDeepSkySchema() }
@@ -50,17 +54,18 @@ struct WorkspaceToolbar: ToolbarContent {
                     guard let value else { return }
                     mosaicProducts = model.mosaicJourneyProducts(for: value.panels)
                 }
+            importMenu
         }
         if !model.project.assets.isEmpty && !focusMode {
             ToolbarItem(placement: .principal) {
                 HStack(spacing: 8) {
                     workflowMenu
                     if model.usesMosaicWorkflow {
-                        JourneyStepStrip(current: mosaic.step, chinese: chinese, identifier: "journey.mosaic-step",
+                        JourneyStepStrip(current: mosaic.step, chinese: chinese, showTitles: showStepTitles, identifier: "journey.mosaic-step",
                             title: { $0.title(chinese: chinese) }, completed: mosaic.completed,
                             unavailable: mosaic.unavailable, help: mosaic.help, onSelect: selectMosaicStep)
                     } else {
-                        JourneyStepStrip(current: journey.state.step, chinese: chinese, identifier: "journey.step",
+                        JourneyStepStrip(current: journey.state.step, chinese: chinese, showTitles: showStepTitles, identifier: "journey.step",
                             title: { $0.title(chinese: chinese) }, completed: journey.state.completed,
                             unavailable: journey.unavailable, help: journey.help, onSelect: onSelectJourney)
                     }
@@ -69,7 +74,6 @@ struct WorkspaceToolbar: ToolbarContent {
             }
         }
         ToolbarItemGroup(placement: .primaryAction) {
-            importMenu
             if !model.project.assets.isEmpty {
                 primaryAction
             }
@@ -157,8 +161,8 @@ struct WorkspaceToolbar: ToolbarContent {
                 Label(chinese ? "导出…" : "Export…", systemImage: "square.and.arrow.up")
             }
             .accessibilityIdentifier("finish.tab.export")
-            .disabled(!model.canExportCurrentImage)
-            .help(model.canExportCurrentImage
+            .disabled(model.hasActiveProcessing || !model.canRequestImageExport)
+            .help(model.canRequestImageExport
                   ? (chinese ? "设置格式与导出选项" : "Choose format and export options")
                   : model.hasActiveProcessing ? (chinese ? "任务进行中" : "A task is running")
                   : (chinese ? "请先应用当前调整，并确认图像与编辑历史可用" : "Apply current adjustments and check the image and edit history"))
@@ -182,10 +186,11 @@ struct WorkspaceToolbar: ToolbarContent {
             Divider()
             imageToolsMenu
         } label: {
-            Label(model.localized(.projectMenu), systemImage: "folder")
+            if compactMenus { Text(model.localized(.projectMenu)) }
+            else { Label(model.localized(.projectMenu), systemImage: "folder") }
         }
         .labelStyle(.titleAndIcon)
-        .frame(minWidth: 84)
+        .frame(minWidth: compactMenus ? 64 : 84)
         .fixedSize(horizontal: true, vertical: false)
         .help(model.localized(.projectMenu))
         .accessibilityIdentifier("workspace.projectMenu")
@@ -251,11 +256,12 @@ struct WorkspaceToolbar: ToolbarContent {
             Button(chinese ? "XISF 文件交换…" : "XISF exchange…") { showXisfExchange = true }
                 .accessibilityIdentifier("workspace.xisf")
         } label: {
-            Label(model.localized(.importAction), systemImage: "plus")
+            if compactMenus { Text(model.localized(.importAction)) }
+            else { Label(model.localized(.importAction), systemImage: "plus") }
         }
         .labelStyle(.titleAndIcon)
         // Leave native CJK popup labels room for title, symbol and disclosure.
-        .frame(minWidth: 84)
+        .frame(minWidth: compactMenus ? 64 : 84)
         .fixedSize(horizontal: true, vertical: false)
         .disabled(model.hasActiveProcessing)
         .help(taskHelp(model.localized(.importAction) + " (⌘I / ⇧⌘I)"))
@@ -277,7 +283,7 @@ struct WorkspaceToolbar: ToolbarContent {
             if !model.usesMosaicWorkflow {
                 if journey.state.lightCount >= 3, !journey.state.resultCurrent, !finishingRequested {
                     Divider()
-                    Button(chinese ? "一键成片" : "Stack & finish") { model.startDeepSkyWorkflow(analyzeOnly: false) }
+                    Button(chinese ? "立即分析并堆栈" : "Analyze and stack now") { model.startDeepSkyWorkflow(analyzeOnly: false) }
                         .accessibilityIdentifier("journey.stack-and-finish")
                         .help(chinese ? "按当前设置完成分析与堆栈。" : "Analyze and stack with the current settings.")
                 }
@@ -295,9 +301,10 @@ struct WorkspaceToolbar: ToolbarContent {
                 }
             }
         } label: {
-            Text(model.usesMosaicWorkflow ? (chinese ? "天区拼接" : "Sky mosaic") : (chinese ? "一键成片" : "Stack & finish"))
+            if compactMenus { Text(model.usesMosaicWorkflow ? "Mosaic" : "Stack") }
+            else { Text(model.usesMosaicWorkflow ? (chinese ? "天区拼接" : "Sky mosaic") : (chinese ? "一键成片" : "Stack & finish")) }
         }
-        .frame(minWidth: 84)
+        .frame(minWidth: compactMenus ? 66 : 84)
         .fixedSize(horizontal: true, vertical: false)
         .disabled(model.hasActiveProcessing)
         .help(taskHelp(chinese ? "切换工作流或选择当前阶段操作。" : "Switch workflow or choose an action for the current stage."))
@@ -325,6 +332,12 @@ struct WorkspaceToolbar: ToolbarContent {
                 .help(model.canCancel
                     ? (chinese ? "取消当前任务。" : "Cancel the current task.")
                     : (chinese ? "当前阶段无法取消，请等待任务完成。" : "This stage cannot be cancelled; wait for the task to finish."))
+        } else if let missing = model.missingOriginal(for: model.currentInputURL) {
+            WorkspacePrimaryToolbarButton(title: chinese ? "重新链接原片…" : "Relink original…",
+                enabled: model.canModifyProcessingConfiguration,
+                help: missing.originalURL.path, identifier: "journey.relink") {
+                presentRelinkPanel(for: missing, model: model)
+            }
         } else if model.usesMosaicWorkflow {
             WorkspacePrimaryToolbarButton(title: mosaic.primaryTitle,
                 enabled: !mosaic.unavailable(mosaic.step), help: mosaic.primaryHelp,
@@ -346,47 +359,31 @@ struct WorkspaceToolbar: ToolbarContent {
     }
 }
 
-/// Toolbar item extraction drops SwiftUI's prominent button treatment on the
-/// supported compact toolbar. This bridge uses AppKit's standard push button;
-/// AppKit still owns its bezel, focus, disabled state and accessibility.
-private struct WorkspacePrimaryToolbarButton: NSViewRepresentable {
+/// Keep the primary action inside a SwiftUI group. Extracting an NSButton
+/// directly as an NSToolbarItem can replace its target/action during updates.
+private struct WorkspacePrimaryToolbarButton: View {
     let title: String
     let enabled: Bool
     let help: String
     let identifier: String
     let action: () -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeNSView(context: Context) -> NSButton {
-        let button = NSButton(title: title, target: context.coordinator, action: #selector(Coordinator.perform(_:)))
-        button.bezelStyle = .push
-        button.setButtonType(.momentaryPushIn)
-        button.controlSize = .regular
-        button.font = .systemFont(ofSize: NSFont.systemFontSize(for: .regular))
-        button.bezelColor = NSColor(PhotonStackTheme.accent)
-        if #available(macOS 26.0, *) { button.tintProminence = .primary }
-        button.setContentHuggingPriority(.required, for: .horizontal)
-        // A visual primary action must not become the window's Return action.
-        button.keyEquivalent = ""
-        return button
-    }
-    func updateNSView(_ button: NSButton, context: Context) {
-        context.coordinator.action = action
-        button.title = title
-        button.isEnabled = enabled
-        button.toolTip = help
-        button.setAccessibilityIdentifier(identifier)
-        button.setAccessibilityLabel(title)
-        button.sizeToFit()
-        button.invalidateIntrinsicContentSize()
-    }
-    static func dismantleNSView(_ button: NSButton, coordinator: Coordinator) {
-        button.target = nil
-        button.action = nil
-        coordinator.action = {}
-    }
-    @MainActor final class Coordinator: NSObject {
-        var action: () -> Void = {}
-        @objc func perform(_ sender: NSButton) { if sender.isEnabled { action() } }
+    var body: some View {
+        HStack(spacing: 0) {
+            Button(action: action) {
+                Text(title)
+                    .fontWeight(.medium)
+                    .padding(.horizontal, 11)
+                    .frame(height: 25)
+                    .foregroundStyle(.white)
+                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: PhotonStackTheme.Radius.control))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .disabled(!enabled)
+            .help(help)
+            .accessibilityIdentifier(identifier)
+        }
     }
 }

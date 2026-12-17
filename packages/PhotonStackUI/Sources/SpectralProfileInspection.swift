@@ -32,7 +32,7 @@ struct SpectralProfileMetadata: Codable, Equatable, Sendable {
     var whiteName, whiteProvenance, whiteLicense: String
     var narrowband: SpectralNarrowbandModel?
     var isValid: Bool {
-        ((mode == "broadband" && narrowband == nil && ["measured", "approximate", "synthetic"].contains(quality)) ||
+        ((["broadband", "filtered"].contains(mode) && narrowband == nil && ["measured", "approximate", "synthetic"].contains(quality)) ||
          (mode == "narrowband" && quality == "approximate" && narrowband?.isValid == true)) &&
         SpectralCalibrationReport.digest(sha) &&
         [name, provenance, license, whiteName, whiteProvenance, whiteLicense].allSatisfy {

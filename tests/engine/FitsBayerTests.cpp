@@ -362,6 +362,18 @@ int main() {
         options.normalizeBackground = true;
         const auto matched = photonstack::Stacker().stack({path, otherPath}, options);
         require(matched.ok && matched.image.pixels == base.pixels);
+        // Geometry and input ordering must not dictate the sky colour.
+        options.ensembleBackground = true;
+        options.frameWeights = {1, 3};
+        const auto ensemble = photonstack::Stacker().stack({path, otherPath}, options);
+        options.frameWeights = {3, 1};
+        const auto reversed = photonstack::Stacker().stack({otherPath, path}, options);
+        require(ensemble.ok && reversed.ok && ensemble.image.pixels == reversed.image.pixels);
+        for (int c = 0; c < 3; ++c) {
+            require(ensemble.image.pixels[c] == base.pixels[c] + .75F * (100 + 30*c));
+            require(ensemble.image.pixels[20*4+c] - ensemble.image.pixels[c] == 500);
+        }
+        options.frameWeights.clear();
         options.normalizeBackground = false;
         const auto unmatched = photonstack::Stacker().stack({path, otherPath}, options);
         require(unmatched.ok && unmatched.image.pixels[0] == 1050.0F);

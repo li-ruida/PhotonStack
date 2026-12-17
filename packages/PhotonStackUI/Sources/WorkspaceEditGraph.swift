@@ -21,28 +21,24 @@ struct EditGraphSection: View {
                 Spacer()
 
                 Button {
-                    model.undoEditGraphChange()
-                    replayIfNeeded()
+                    model.changeWorkspaceHistory(redo: false)
                 } label: {
                     Label(model.localized(.undoEditGraph), systemImage: "arrow.uturn.backward")
                         .labelStyle(.iconOnly)
                 }
                 .buttonStyle(.borderless)
-                .keyboardShortcut("z", modifiers: [.command])
                 .help(model.localized(.undoEditGraph))
-                .disabled(model.canUndoEditGraph == false || model.isProcessing)
+                .disabled(!model.canUndoWorkspaceChange)
 
                 Button {
-                    model.redoEditGraphChange()
-                    replayIfNeeded()
+                    model.changeWorkspaceHistory(redo: true)
                 } label: {
                     Label(model.localized(.redoEditGraph), systemImage: "arrow.uturn.forward")
                         .labelStyle(.iconOnly)
                 }
                 .buttonStyle(.borderless)
-                .keyboardShortcut("z", modifiers: [.command, .shift])
                 .help(model.localized(.redoEditGraph))
-                .disabled(model.canRedoEditGraph == false || model.isProcessing)
+                .disabled(!model.canRedoWorkspaceChange)
 
                 Button {
                     model.startReplayEditGraph()
@@ -67,19 +63,16 @@ struct EditGraphSection: View {
                                 model.toggleEditOperation(operation.id)
                                 replayIfNeeded()
                             } label: {
-                                Image(systemName: operation.isEnabled ? "checkmark.circle" : "circle")
+                                Image(systemName: operation.isFITSReviewCopy ? "lock.fill" : operation.isEnabled ? "checkmark.circle" : "circle")
                                     .foregroundStyle(operation.isEnabled ? PhotonStackTheme.success : .secondary)
                                     .frame(width: 18)
                             }
                             .buttonStyle(.plain)
-                            .disabled(model.isProcessing)
+                            .disabled(model.isProcessing || operation.isFITSReviewCopy)
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(operation.parameters["mode"] == "display-grid-v1"
-                                    ? (model.language == .simplifiedChinese ? "细纹抑制" : "Grid reduction")
-                                    : model.language.processingOperationName(operation.kind))
-                                    .lineLimit(1)
-                                if let output = operation.parameters["output"] {
+                                Text(operationTitle(operation)).lineLimit(1)
+                                if let output = operation.parameters[operation.isFITSReviewCopy ? "input" : "output"] {
                                     Text(URL(fileURLWithPath: output).lastPathComponent)
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
@@ -115,7 +108,7 @@ struct EditGraphSection: View {
                                     Label(model.localized(.deleteOperation), systemImage: "trash")
                                         .labelStyle(.iconOnly)
                                 }
-                                .disabled(model.isProcessing)
+                                .disabled(model.isProcessing || operation.isFITSReviewCopy)
                             }
                             .buttonStyle(.borderless)
                         }
@@ -157,6 +150,16 @@ struct EditGraphSection: View {
             }
         }
         .disabled(model.canModifyWorkspaceProducts == false)
+    }
+
+    private func operationTitle(_ operation: EditOperation) -> String {
+        let zh = model.language == .simplifiedChinese
+        if operation.isFITSReviewCopy {
+            let applied = FITSReviewAppearance(report: operation.parameters, requested: .neutral)
+            return (zh ? "16 位副本 · " : "16-bit copy · ") + applied.title(chinese: zh)
+        }
+        if operation.parameters["mode"] == "display-grid-v1" { return zh ? "细纹抑制" : "Grid reduction" }
+        return model.language.processingOperationName(operation.kind)
     }
 
     private func replayIfNeeded() {

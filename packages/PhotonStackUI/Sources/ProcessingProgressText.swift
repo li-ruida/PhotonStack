@@ -21,6 +21,7 @@ extension AppLanguage {
         case "align-color-channels": zh ? "对齐色彩通道" : "Aligning color channels"
         case "multiscale-denoise": zh ? "多尺度降噪" : "Applying multiscale denoising"
         case "background-denoise": zh ? "背景降噪" : "Reducing background noise"
+        case "star-restoration": zh ? "还原星点拖线" : "Restoring elongated stars"
         case "denoise": zh ? "保护结构并降噪" : "Denoising with structure protection"
         case "develop": zh ? "显影" : "Developing the image"
         case "read": zh ? "读取图像" : "Reading images"

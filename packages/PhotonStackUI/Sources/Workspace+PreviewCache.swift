@@ -3,224 +3,83 @@ import PhotonStackAppCore
 import PhotonStackProcessing
 
 extension PhotonStackWorkspaceModel {
-    public func makePreviewCacheCleanupPlan() -> PreviewCacheCleanupPlan? {
-        guard isProcessing == false,
-              isBatchRunning == false,
-              isRawPreviewUpdating == false,
-              activeTask == nil,
-              foregroundTaskRequested == false
-        else {
-            return nil
+    private func storageScan(includingUnknown: Bool) async throws -> WorkspaceStorageScan {
+        let root = previewDirectory
+        let references = PreviewCacheReferences(self)
+        let task = Task.detached(priority: .utility) {
+            try Task.checkCancellation()
+            let paths = references.protectedPaths(resolvingAliases: false)
+            try Task.checkCancellation()
+            return try WorkspaceStorageScanner.scan(root: root, protectedPaths: paths, includeUnknownFiles: includingUnknown)
         }
+        let result = try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: { task.cancel() }
+        try Task.checkCancellation()
+        guard root == previewDirectory, references == PreviewCacheReferences(self)
+        else { throw CancellationError() }
+        return result
+    }
 
+    public func storageSnapshot() async throws -> WorkspaceStorageSnapshot {
+        try await storageScan(includingUnknown: true).snapshot
+    }
+
+    public func makePreviewCacheCleanupPlan() async -> PreviewCacheCleanupPlan? {
+        guard !hasActiveProcessing, layerPreviewTask == nil else { return nil }
         do {
             errorMessage = nil
-            return try buildPreviewCacheCleanupPlan()
-        } catch {
+            let scan = try await storageScan(includingUnknown: false)
+            return hasActiveProcessing || layerPreviewTask != nil ? nil : scan.plan
+        } catch is CancellationError { return nil }
+        catch {
             errorMessage = processingErrorMessage(error)
             return nil
         }
     }
 
-    public func requestPreviewCacheCleanup() {
-        guard let plan = makePreviewCacheCleanupPlan() else {
-            return
-        }
-        guard plan.fileCount > 0 else {
-            clearPreviewCache(plan)
-            return
-        }
-        pendingPreviewCacheCleanupPlan = plan
+    public func requestPreviewCacheCleanup() async {
+        guard let plan = await makePreviewCacheCleanupPlan() else { return }
+        if plan.fileCount > 0 { pendingPreviewCacheCleanupPlan = plan }
+        else { commandOutput = localized(.previewCacheCleared) }
     }
 
     public func cancelPreviewCacheCleanup() {
         pendingPreviewCacheCleanupPlan = nil
     }
 
-    public func confirmPreviewCacheCleanup(_ plan: PreviewCacheCleanupPlan) {
+    public func confirmPreviewCacheCleanup(_ plan: PreviewCacheCleanupPlan) async {
         pendingPreviewCacheCleanupPlan = nil
-        clearPreviewCache(plan)
+        await clearPreviewCache(plan)
     }
 
-    public func clearPreviewCache(_ requestedPlan: PreviewCacheCleanupPlan) {
-        guard isProcessing == false,
-              isBatchRunning == false,
-              isRawPreviewUpdating == false,
-              activeTask == nil,
-              foregroundTaskRequested == false
-        else {
-            return
-        }
-
-        do {
-            let currentPlan = try buildPreviewCacheCleanupPlan()
-            let requestedPaths = Set(requestedPlan.fileURLs.map { $0.standardizedFileURL.path })
-            for url in currentPlan.fileURLs
-            where requestedPaths.contains(url.standardizedFileURL.path) {
-                try FileManager.default.removeItem(at: url)
-            }
-            try pruneEmptyManagedPreviewDirectories()
-            errorMessage = nil
+    public func clearPreviewCache(_ requested: PreviewCacheCleanupPlan) async {
+        guard !hasActiveProcessing, layerPreviewTask == nil else { return }
+        guard requested.fileCount > 0 else {
             commandOutput = localized(.previewCacheCleared)
-        } catch {
-            errorMessage = processingErrorMessage(error)
-        }
-    }
-
-    public func clearPreviewCache() {
-        guard let plan = makePreviewCacheCleanupPlan() else {
             return
         }
-        clearPreviewCache(plan)
-    }
-
-    public func storageSnapshot() async throws -> WorkspaceStorageSnapshot {
-        let root = previewDirectory
-        let protectedPaths = previewCacheProtectedPaths()
-        let scan = Task.detached(priority: .utility) {
-            try WorkspaceStorageScanner.scan(root: root, protectedPaths: protectedPaths).snapshot
-        }
-        return try await withTaskCancellationHandler {
-            try await scan.value
-        } onCancel: {
-            scan.cancel()
-        }
-    }
-
-    private func buildPreviewCacheCleanupPlan() throws -> PreviewCacheCleanupPlan {
-        let scan = try WorkspaceStorageScanner.scan(root: previewDirectory, protectedPaths: previewCacheProtectedPaths(), includeUnknownFiles: false)
-        return PreviewCacheCleanupPlan(fileURLs: scan.reclaimableURLs, totalBytes: scan.snapshot.reclaimableBytes)
-    }
-
-    private func pruneEmptyManagedPreviewDirectories() throws {
-        guard FileManager.default.fileExists(atPath: previewDirectory.path) else {
-            return
-        }
-        let contents = try FileManager.default.contentsOfDirectory(
-            at: previewDirectory,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-            options: []
-        )
-        for directory in contents where Self.isManagedPreviewDirectoryName(directory.lastPathComponent) {
-            let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            guard values.isDirectory == true, values.isSymbolicLink != true else {
-                continue
+        await runLocalJob(title: language == .simplifiedChinese ? "清理预览缓存" : "Clear preview cache", kind: .inspect) {
+            let current = try await self.storageScan(includingUnknown: false)
+            guard self.layerPreviewTask == nil else { throw CancellationError() }
+            let root = self.previewDirectory
+            let task = Task.detached(priority: .utility) {
+                try WorkspaceStorageScanner.clear(requested, matching: current.plan, root: root)
             }
-            try pruneManagedPreviewDirectoryIfEmpty(directory)
+            try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: { task.cancel() }
+            return self.localized(.previewCacheCleared)
         }
     }
 
-    private func pruneManagedPreviewDirectoryIfEmpty(_ directory: URL) throws {
-        let contents = try FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-            options: []
-        )
-        for child in contents {
-            let values = try child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            if values.isDirectory == true, values.isSymbolicLink != true {
-                try pruneManagedPreviewDirectoryIfEmpty(child)
-            }
-        }
-        if try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty {
-            try FileManager.default.removeItem(at: directory)
-        }
-    }
-
-    private static func isManagedPreviewFileName(_ name: String) -> Bool {
-        WorkspaceStorageScanner.isManagedFileName(name)
-    }
-
-    private static func isManagedPreviewDirectoryName(_ name: String) -> Bool {
-        WorkspaceStorageScanner.isManagedDirectoryName(name)
+    public func clearPreviewCache() async {
+        guard let plan = await makePreviewCacheCleanupPlan() else { return }
+        await clearPreviewCache(plan)
     }
 
     func previewCacheProtectedPaths(resolvingAliases: Bool = true) -> Set<String> {
-        var paths: Set<String> = []
-        var visited: Set<String> = []
-
-        func add(_ url: URL?) {
-            if let url {
-                let standardizedURL = url.standardizedFileURL
-                guard visited.insert(standardizedURL.path).inserted else { return }
-                var candidates = [standardizedURL]
-                if resolvingAliases {
-                    candidates.append(URL(fileURLWithPath: PhotonStackProject.assetIdentityPath(for: standardizedURL)))
-                }
-                for candidate in candidates {
-                    paths.insert(candidate.path)
-                    if isManagedPreviewCacheOutput(candidate) {
-                        paths.insert(previewCacheReceiptURL(for: candidate).standardizedFileURL.path)
-                    }
-                }
-            }
-        }
-
-        func add(_ graph: EditGraph) {
-            for operation in graph.operations {
-                // Includes report/sourceMaster/inputPath provenance, not just the
-                // displayed output. History retains these references as well.
-                for path in operation.parameters.values where path.hasPrefix("/") && !path.contains("\n") {
-                    add(URL(fileURLWithPath: path))
-                }
-                if let selection = operation.parameters["panelSources"], let folders = try? MosaicPanelFolder.decodeSelection(selection) {
-                    for folder in folders.values { folder.frames.forEach { add($0) } }
-                }
-                if let report = operation.parameters["report"] {
-                    add(URL(fileURLWithPath: report).deletingLastPathComponent().appendingPathComponent(DeepSkyResultReuse.receiptFileName))
-                }
-            }
-        }
-
-        func add(_ layers: [ProcessingLayer]) {
-            for layer in layers {
-                add(layer.inputURL)
-            }
-        }
-
-        add(previewURL)
-        add(artifactMarkedPreviewURL)
-        add(registrationReport?.outputURL)
-        add(project.workspaceState?.previewURL)
-        add(currentResultBookmark?.previewURL)
-        add(project.workspaceState?.lastResult?.previewURL)
-        add(project.editGraph)
-        add(project.layers)
-        // Imported products can live inside an app-managed cache directory.
-        // Once imported, their source bytes are originals regardless of name.
-        for asset in project.assets {
-            add(asset.originalURL)
-            asset.mosaicFolder?.frames.forEach { add($0) }
-        }
-        if let report = project.deepSkySettings?.lastReport {
-            for path in [report.master, report.backgroundMaster, report.developed,
-                         report.rejectionLow, report.rejectionHigh, report.sensorPatternReport ?? ""]
-                + report.noiseReferencePaths + report.drizzlePaths + report.analysisCachePaths where !path.isEmpty {
-                add(URL(fileURLWithPath: path))
-            }
-            report.frames.forEach { add(URL(fileURLWithPath: $0.input)) }
-        }
-        for artifact in project.artifacts {
-            artifact.outputURLs.forEach { add($0) }
-            artifact.frames.forEach { add($0.sourceURL); add($0.outputURL) }
-            for path in artifact.parameters.values where path.hasPrefix("/") && !path.contains("\n") {
-                add(URL(fileURLWithPath: path))
-            }
-        }
-        for item in batchQueue {
-            add(item.inputURL)
-            add(item.outputURL)
-        }
-        for state in history.previews {
-            add(state.previewURL)
-            add(state.editGraph)
-            add(state.layers)
-        }
-        for state in history.undoStack + history.redoStack {
-            add(state.editGraph)
-            add(state.layers)
-        }
-        return paths
+        PreviewCacheReferences(self).protectedPaths(resolvingAliases: resolvingAliases)
     }
 
     func makePreviewOutput(prefix: String, extension pathExtension: String) -> URL {
@@ -258,7 +117,6 @@ extension PhotonStackWorkspaceModel {
         ]
         if let replayFingerprint {
             keyParts.append("lineage=\(replayFingerprint)")
-            keyParts.append("generation=\(cacheOutputSignature(input))")
             keyParts.append("backend=\(computeBackend.rawValue)")
         } else if includeEditGraph {
             keyParts.append("editGraph=\(editGraphCacheSignature(project.editGraph))")
@@ -284,13 +142,8 @@ extension PhotonStackWorkspaceModel {
     }
 
     func fileSignature(_ url: URL) -> String {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else {
-            return "missing"
-        }
-
-        let modifiedAt = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
-        return "\(modifiedAt):\(size)"
+        // An unavailable file must not collide with a previous successful load.
+        FileVersionStamp(url.path)?.reviewSignature ?? "unavailable-\(UUID().uuidString)"
     }
 
     func sanitizedFilename(_ value: String) -> String {
@@ -329,11 +182,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     private func cacheOutputSignature(_ output: URL) -> String {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: output.path) else {
-            return "missing"
-        }
-        let fileNumber = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
-        return "\(fileSignature(output)):\(fileNumber)"
+        fileSignature(output)
     }
 
     private func validatedCacheReceipt(for output: URL) -> PreviewCacheReceipt? {

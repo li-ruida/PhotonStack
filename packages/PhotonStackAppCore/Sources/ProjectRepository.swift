@@ -27,7 +27,7 @@ public actor ProjectRepository {
     private let compactEncoder: JSONEncoder
     private let decoder: JSONDecoder
     private let fileManager: FileManager
-    private let maximumDocumentBytes: UInt64
+    let maximumDocumentBytes: UInt64
 
     #if canImport(Darwin)
     private struct AssetIdentity {

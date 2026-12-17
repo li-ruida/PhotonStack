@@ -52,6 +52,54 @@ int main() {
         o.progress=[](const auto& p){if(p.stage==StackProgressStage::Combining&&p.row>0) throw std::runtime_error("cancel");};
         bool cancelled=false;try{detail::combineRegisteredFrames(mixedPaths,mixed,o);}catch(const std::runtime_error& e){cancelled=std::string(e.what())=="cancel";} require(cancelled);
     }
+    // Mixed RAM and disk frames with a partial-coverage pixel. The global
+    // pedestal follows exposure weights even when a local frame is missing.
+    std::vector<detail::RegisteredFrame> skies(3);
+    std::vector<fs::path> paths;
+    for (unsigned f = 0; f < 3; ++f) {
+        ImageBuffer image;
+        image.width = image.height = 8;
+        image.pixels.resize(image.sampleCount());
+        for (unsigned i = 0; i < 64; ++i) {
+            for (unsigned c = 0; c < 3; ++c)
+                image.pixels[4*i+c] = 100 + (c+1)*f*8 + (i == 6 ? 20 : 0);
+            image.pixels[4*i+3] = (i == 0 && f == 2) ? 0 : 1;
+        }
+        paths.push_back(root/("sky"+std::to_string(f)));
+        require(detail::writeRegisteredFrame(paths.back(),image,true,skies[f],f != 1).ok);
+    }
+    StackOptions normalized;
+    normalized.method = StackMethod::WinsorizedSigmaClip;
+    normalized.normalizeBackground = normalized.ensembleBackground = true;
+    normalized.frameWeights = {1,1,2};
+    auto combined = detail::combineRegisteredFrames(paths, skies, normalized);
+    require(combined.ok && combined.image.pixels[3] == .5F);
+    for (unsigned c = 0; c < 3; ++c) {
+        require(combined.image.pixels[c] == 100 + (c+1)*10);
+        require(combined.image.pixels[6*4+c] == 120 + (c+1)*10);
+    }
+    // Real mosaics can have fractional coverage throughout. Blank
+    // panels must not bias the ensemble pedestal in either cache path.
+    std::vector<detail::RegisteredFrame> partial(3);
+    std::vector<fs::path> partialPaths;
+    for (unsigned f = 0; f < 3; ++f) {
+        ImageBuffer image;
+        image.width = image.height = 8;
+        image.pixels.resize(image.sampleCount());
+        for (unsigned i = 0; i < 64; ++i) {
+            for (unsigned c = 0; c < 3; ++c) image.pixels[4*i+c] = 50 + f*40 + c*2;
+            image.pixels[4*i+3] = f == 0 || (i == 0 && f == 2) ? 0 : .5F;
+        }
+        partialPaths.push_back(root/("partial"+std::to_string(f)));
+        require(detail::writeRegisteredFrame(partialPaths.back(),image,true,partial[f],f != 1).ok);
+    }
+    normalized.frameWeights = {1,1,1};
+    auto panel = detail::combineRegisteredFrames(partialPaths, partial, normalized);
+    require(panel.ok);
+    for (unsigned c = 0; c < 3; ++c) {
+        require(panel.image.pixels[c] == 110 + c*2);
+        require(panel.image.pixels[4+c] == 110 + c*2);
+    }
     StackOptions one;one.method=StackMethod::Median;
     const auto a=detail::combineRegisteredFrames({diskPaths[0]},{disk[0]},one);
     const auto b=detail::combineRegisteredFrames({mixedPaths[0]},{mixed[0]},one);

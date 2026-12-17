@@ -106,6 +106,16 @@ struct DeepSkyPreflightView: View {
                                     metric(chinese ? "磁盘可用" : "Disk available", value: bytes(plan.availableBytes), identifier: "available")
                                 }
                             }.frame(maxWidth: .infinity, alignment: .leading)
+                            if plan.streaming == true {
+                                Text(chinese ? "逐帧合并，临时估算已排除整组配准副本。" :
+                                     "Streaming integration. No full registered sequence is included in temporary storage.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            if plan.monoProducts == true {
+                                Text(chinese ? "已计入单色科学母片和覆盖图。" :
+                                     "Output includes a monochrome science master and coverage map.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                             Text(chinese
                                 ? "已读取 \(plan.inspectedCount) / \(plan.lightCount + plan.calibrationCount) 个文件头；容量为此次检查的快照。"
                                 : "Read \(plan.inspectedCount) / \(plan.lightCount + plan.calibrationCount) headers; capacity is a snapshot from this check.")

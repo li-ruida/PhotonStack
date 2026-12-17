@@ -59,6 +59,7 @@ struct AtomicOutputTransaction: Sendable {
 
     private static func requiresNewOutput(_ arguments: [String]) -> Bool {
         guard let command = arguments.first else { return false }
+        if command == "convert" && arguments.contains("--fits-original") { return true }
         if command == "develop" { return arguments.contains("--statistics-reference") }
         if ["spcc", "star-layers", "background-review", "frequency-stack", "suppress-grid",
             "review-preview", "denoise-nonlocal", "calibration-declare", "sensor-quality",
@@ -306,11 +307,7 @@ public final class CLIProcessingService: ProcessingService {
             "convert",
             "--input", input.path,
             "--output", output.path,
-            "--bit-depth", options.bitDepth.cliValue,
-            "--color-space", options.colorSpace.cliValue,
-            "--fits-values", options.fitsValueMode.cliValue,
-            "--quality", String(options.jpegQuality),
-        ] + Self.rawArguments(for: rawOptions))
+        ] + options.conversionArguments + Self.rawArguments(for: rawOptions))
     }
 
     public func createMaster(output: URL, method: StackMethod, inputs: [URL], rawOptions: RawProcessingOptions) async throws -> ProcessingCommandResult {
@@ -424,6 +421,7 @@ public final class CLIProcessingService: ProcessingService {
         alignment: MosaicAlignmentMode = .manual,
         blendMode: MosaicBlendMode = .feather,
         exposureMatching: Bool = true,
+        adaptiveBackground: Bool = true,
         columns: Int = 1,
         previewWidth: Int? = nil
     ) async throws -> ProcessingCommandResult {
@@ -438,6 +436,7 @@ public final class CLIProcessingService: ProcessingService {
             "--alignment", alignment.rawValue,
             "--blend", blendMode.rawValue,
             "--exposure-match", exposureMatching ? "on" : "off",
+            "--background-match", adaptiveBackground ? "adaptive" : "constant",
         ]
         if let previewWidth {
             arguments.append(contentsOf: ["--preview-width", String(previewWidth)])

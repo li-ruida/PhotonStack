@@ -35,6 +35,18 @@ int main() {
     require(*plan.assessmentSampleBytes == 3 * 192 * 128 * 8);
     require(!fs::exists(root / "does-not-exist"));
     require(fileSHA256(recipe.inputs[0]) == digest && fs::last_write_time(recipe.inputs[0]) == mtime);
+    require(!plan.streaming && !plan.monoProducts);
+    for (auto method : {StackMethod::Average, StackMethod::WeightedAverage,
+                        StackMethod::Minimum, StackMethod::Maximum}) {
+        auto stream = recipe;
+        stream.options.stack.method = method;
+        const auto estimate = inspectDeepSkyPlan(stream, target);
+        require(estimate.streaming && estimate.temporaryBytes == 0);
+        require(estimate.productBytes && estimate.plannedDiskBytes < plan.plannedDiskBytes);
+        stream.options.sensorPattern = true;
+        const auto pattern = inspectDeepSkyPlan(stream, target);
+        require(!pattern.streaming && pattern.temporaryBytes == plan.temporaryBytes && !pattern.plannedDiskBytes);
+    }
     // Planning can inspect an existing nonempty working root without deleting
     // it or requiring a future UUID run directory to exist.
     require(inspectDeepSkyPlan(recipe, root).availableBytes.has_value());

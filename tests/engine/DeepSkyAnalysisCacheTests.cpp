@@ -4,6 +4,7 @@
 #include "photonstack/StageProfile.hpp"
 #include "photonstack/WorkingMemory.hpp"
 #include "photonstack/ParallelRanges.hpp"
+#include "../../engine/src/DeepSkyAnalysisCache.hpp"
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -77,6 +78,26 @@ int main() {
     for(const auto& f:initial.frames)nontrivialWarp|=std::abs(f.registration.transform.rotationRadians)>.002 && std::abs(f.registration.transform.scale-1)>.002;
     require(nontrivialWarp && o.stack.interpolation==RegistrationInterpolation::Bicubic);
     o.analysisCache=initial.analysisCache;
+    {
+        // The decoder policy is derived at runtime. It must invalidate a
+        // cached measurement even when the recipe and source bytes agree.
+        auto raw = o.stack.raw;
+        raw.useGPU = false;
+        const auto original = detail::analysisFingerprint(o, o.computeBackend, raw, initial.frames, {});
+        raw.suppressSharpening = true;
+        require(detail::analysisFingerprint(o, o.computeBackend, raw, initial.frames, {}) != original);
+
+        // A misleading RAW extension on a symlink must not change how the
+        // canonical FITS target is decoded or whether its cache can be used.
+        std::vector<fs::path> aliases;
+        for (std::size_t i = 0; i < inputs.size(); ++i) {
+            aliases.push_back(root / ("alias-" + std::to_string(i) + ".NEF"));
+            fs::create_symlink(inputs[i], aliases.back());
+        }
+        const auto linked = DeepSkyWorkflow().run(aliases, root / "alias-hit", o);
+        require(linked.analysisReused);
+        sameEvidence(initial, linked);
+    }
     unsigned measures=0,aligns=0,reuses=0,selectedRenders=0;
     const auto progress=[&](const std::string& stage,double,std::size_t,std::size_t){
         measures+=stage=="measure";aligns+=stage=="align";reuses+=stage=="analysis-cache-reuse";selectedRenders+=stage=="align-selected";

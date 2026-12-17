@@ -114,6 +114,12 @@ void schema() {
     }
     std::cout << "]}\n";
 }
+// A finish-only command keeps the acquisition recipe for reproducibility,
+// but does not evaluate any of its lights. The application can reattach a
+// verified frame assessment from the original stack after reading this report.
+std::size_t reportedInputCount(const DeepSkyWorkflowResult& result, const DeepSkyRecipe& recipe) {
+    return result.masterReused ? result.frames.size() : recipe.inputs.size();
+}
 std::string report(const DeepSkyWorkflowResult& r, const DeepSkyRecipe& recipe, bool analysisOnly) {
     std::ostringstream out; out << std::setprecision(10);
     out << "{\"type\":" << json(r.ok ? "complete" : "error") << ",\"command\":\"deep-sky\",\"version\":1,\"success\":" << boolean(r.ok)
@@ -121,10 +127,12 @@ std::string report(const DeepSkyWorkflowResult& r, const DeepSkyRecipe& recipe, 
         << ",\"analysisCache\":" << json(r.analysisCache.string())
         << ",\"analysisCacheStatus\":" << json(r.analysisCacheStatus)
         << ",\"analysisCacheMessage\":" << json(r.analysisCacheMessage)
-        << ",\"masterReused\":" << boolean(r.masterReused) << ",\"analysisOnly\":" << boolean(analysisOnly) << ",\"inputCount\":" << recipe.inputs.size()
+        << ",\"masterReused\":" << boolean(r.masterReused) << ",\"analysisOnly\":" << boolean(analysisOnly)
+        << ",\"inputCount\":" << reportedInputCount(r, recipe)
         << ",\"selectedCount\":" << r.selectedCount << ",\"referenceIndex\":" << r.referenceIndex
         << ",\"recipe\":" << json(recipe.serialize()) << ",\"errorCode\":" << json(r.errorCode) << ",\"message\":" << json(r.message)
         << ",\"master\":" << json(r.master.string()) << ",\"backgroundMaster\":" << json(r.backgroundMaster.string())
+        << ",\"monoMaster\":" << json(r.monoMaster.string()) << ",\"monoCoverage\":" << json(r.monoCoverage.string())
         << ",\"developed\":" << json(r.developed.string()) << ",\"rejectionLow\":" << json(r.rejectionLow.string())
         << ",\"rejectionHigh\":" << json(r.rejectionHigh.string())
         << ",\"drizzleWeights\":" << json(r.drizzleWeights.string())
@@ -138,6 +146,7 @@ std::string report(const DeepSkyWorkflowResult& r, const DeepSkyRecipe& recipe, 
         << ",\"independentLuminanceNoise\":" << boolean(r.independentLuminanceNoise)
         << ",\"denoiseStretchLocked\":" << boolean(r.ok && !analysisOnly && r.denoiseStretchLocked)
         << ",\"crop\":{\"x\":" << r.cropX << ",\"y\":" << r.cropY << ",\"width\":" << r.cropWidth << ",\"height\":" << r.cropHeight << '}'
+        << ",\"restoredFieldNodes\":" << r.restoredFieldNodes
         << ",\"denoiseH\":" << r.denoiseH << ",\"development\":{\"toneScale\":" << r.development.toneScale
         << ",\"colorCleanedStars\":" << r.development.colorCleanedStars
         << ",\"sky\":[" << r.development.sky[0] << ',' << r.development.sky[1] << ',' << r.development.sky[2] << ']'
@@ -181,6 +190,8 @@ std::string report(const DeepSkyWorkflowResult& r, const DeepSkyRecipe& recipe, 
             out << "{\"stars\":" << validation.stars << ",\"edgeStars\":" << validation.edgeStars
                 << ",\"p90\":" << validation.p90 << ",\"edgeP90\":" << validation.edgeP90
                 << ",\"patches\":" << validation.patches << ",\"edgePatches\":" << validation.edgePatches
+                << ",\"patchRefined\":" << (validation.refined ? "true" : "false")
+                << ",\"patchError\":" << validation.patchError << ",\"edgePatchError\":" << validation.edgePatchError
                 << ",\"patchAgreement\":" << validation.patchAgreement
                 << ",\"edgePatchAgreement\":" << validation.edgePatchAgreement << '}';
         } else out << "null";
@@ -225,11 +236,22 @@ std::string performanceReport(const detail::StageProfile& profile, const DeepSky
         << R"(,"cpuPercent":)" << (elapsed > 0 ? 100 * processCPU / elapsed : 0)
         << R"(,"requestedBackend":)" << json(recipe.options.computeBackend == ComputeBackend::Metal ? "metal" :
             recipe.options.computeBackend == ComputeBackend::CPU ? "cpu" : "auto")
-        << R"(,"inputCount":)" << recipe.inputs.size() << R"(,"selectedCount":)" << result.selectedCount
+        << R"(,"inputCount":)" << reportedInputCount(result, recipe) << R"(,"selectedCount":)" << result.selectedCount
         << R"(,"requestedAnalysisWorkers":)" << recipe.options.analysisWorkers
         << R"(,"requestedStackWorkers":)" << recipe.options.stack.combineWorkers
         << R"(,"peakAnalysisFrames":)" << profile.analysisPeak
         << R"(,"admissionReason":)" << json(profile.admissionReason)
+        << R"(,"io":{"lightReads":)" << profile.io.lightReads
+        << R"(,"repeatReads":)" << profile.io.repeatReads << R"(,"decodedHits":)" << profile.io.decodedHits
+        << R"(,"guardHits":)" << profile.io.guardHits << R"(,"hashedBytes":)" << profile.io.hashedBytes
+        << R"(,"residentFrames":)" << profile.io.residentFrames << R"(,"spillFrames":)" << profile.io.spillFrames
+        << R"(,"spillSourceBytes":)" << profile.io.spillSourceBytes << R"(,"spillBytes":)" << profile.io.spillBytes
+        << R"(,"readCalls":)" << profile.io.readCalls << R"(,"readBytes":)" << profile.io.readBytes
+        << R"(,"readWorkerSeconds":)" << profile.io.readNanos * 1e-9
+        << R"(,"unpackWorkerSeconds":)" << profile.io.unpackNanos * 1e-9
+        << R"(,"windowHits":)" << profile.io.windowHits << R"(,"reopenedFiles":)" << profile.io.reopenedFiles
+        << R"(,"unselectedSpillBytes":)" << profile.io.unselectedSpillBytes
+        << R"(,"peakRetainedBytes":)" << profile.io.peakRetainedBytes << '}'
         << R"(,"stages":[)";
     for (unsigned i = 0; i < profile.stages.size(); ++i) {
         const auto& stage = profile.stages[i];

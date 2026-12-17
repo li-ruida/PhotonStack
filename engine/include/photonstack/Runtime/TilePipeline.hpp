@@ -53,11 +53,11 @@ bool runTiles(const TilePlan& plan, Load load, Reduce reduce, Publish publish) {
         bool success = true;
         if (prefetch && i + 1 < count) {
             detail::runWorkers(2, [&](std::size_t lane) {
-                if (lane == 0) reduce(strip, std::as_const(slots[0]));
+                if (lane == 0) reduce(strip, slots[0]);
                 else success = load(plan.strips[i + 1], slots[1]);
             });
         } else {
-            reduce(strip, std::as_const(slots[0]));
+            reduce(strip, slots[0]);
         }
         publish(strip);
         if (!success) return false;

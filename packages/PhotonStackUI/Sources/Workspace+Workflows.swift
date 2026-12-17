@@ -29,6 +29,17 @@ extension PhotonStackWorkspaceModel {
             throw PhotonStackAppCore.WorkflowError("当前图片没有处理记录。请先堆栈或应用调整，再保存流程。 / Process a result first; a flattened image has no recoverable workflow.")
         }
         var operations = plan.operations.filter { $0.isEnabled }
+        // Project replay starts at the pinned master. Reusable workflows
+        // produce their own master from the corresponding stack recipe.
+        if let copy = operations.first, copy.isFITSReviewCopy,
+           let sourceID = copy.parameters["sourceStackID"] {
+            let sources = project.editGraph.operations.filter { $0.id.uuidString == sourceID }
+            guard sources.count == 1, let stack = sources.first, stack.isEnabled,
+                  stack.kind == .stack, stack.parameters["mode"] == "deepSkyRecipe" else {
+                throw WorkflowError("找不到该副本对应的堆栈配方，请检查处理历史。 / The original stack recipe for this copy is missing or ambiguous.")
+            }
+            operations.insert(stack, at: 0)
+        }
         // Sequence macros replay their own decoding/calibration. Earlier preview operations
         // are not a per-frame pipeline and must not be applied to just the first exposure.
         if let sequenceIndex = operations.lastIndex(where: { $0.kind == .stack || $0.kind == .drizzle }) {
@@ -57,6 +68,11 @@ extension PhotonStackWorkspaceModel {
             } else {
                 steps.append(try WorkflowStep.capture(operation, redetectSelections: redetectSelections))
             }
+        }
+        if steps.contains(where: { $0.fitsPreviewMode?.requiresSpectralRecipe == true }) {
+            notices.append("每个目标都需要自己的 SPCC 结果目录。只复用显示和后期设置，各目标独立校准。 / Each target needs its own SPCC result folder. Only display and finishing settings carry over.")
+        } else if steps.contains(where: \.isFITSReviewCopy) {
+            notices.append("每个目标会按所选模式重新渲染 16 位 TIFF。显示回退和覆盖范围由新图决定。 / Each target renders a new 16-bit TIFF. Display fallback and coverage are evaluated on the new image.")
         }
         if redetectSelections, operations.contains(where: { $0.kind == .artifactRemove || $0.kind == .cloudRemove }) {
             notices.append("飞机线和云区会在新图上自动重新检测，不复用原图的手工圈选。 / Trails and clouds are re-detected on each new image.")
@@ -100,7 +116,18 @@ extension PhotonStackWorkspaceModel {
         var input = first
         for (index, step) in workflow.steps.enumerated() {
             try Task.checkCancellation()
-            onStep(index, language.processingOperationName(step.kind))
+            onStep(index, step.title(chinese: language == .simplifiedChinese))
+            if step.isFITSReviewCopy {
+                guard AssetKind.detect(from: input) == .fits, let mode = step.fitsPreviewMode,
+                      let decode = step.fitsReviewDecode else {
+                    throw WorkflowError("显示副本需要 FITS 原片或堆栈母片 / The display step needs a FITS image or stacked master.")
+                }
+                let output = worker.makePreviewOutput(prefix: "workflow-display", extension: "tiff")
+                try await worker.makeDeepSkyReviewPreview(input: input, output: output, mode: mode,
+                    fullPrecision: true, decode: decode, trimCoverage: step.parameters["trimCoverage"] == "full")
+                input = output
+                continue
+            }
             var values = step.parameters
             if step.deepSkyValues != nil {
                 let schema = try await processingService.deepSkySchema()
@@ -117,25 +144,39 @@ extension PhotonStackWorkspaceModel {
                     values[key] = jobProject.assets.filter { $0.role == role.assetRole }.map { $0.id.uuidString }.joined(separator: ",")
                 }
             }
-            input = try await worker.applyReplayOperation(EditOperation(kind: step.kind, parameters: values), input: input, mode: .fullResolutionExport)
+            let nextIsDisplayCopy = workflow.steps.indices.contains(index + 1) && workflow.steps[index + 1].isFITSReviewCopy
+            input = try await worker.applyReplayOperation(EditOperation(kind: step.kind, parameters: values),
+                input: input, mode: .fullResolutionExport, returnScientificMaster: nextIsDisplayCopy)
         }
         try Task.checkCancellation()
         onStep(workflow.steps.count, language.processingOperationName(.export))
         let output = directory.appendingPathComponent("result.tiff")
         _ = try await processingService.convert(input: input, output: output, options: workflow.exportOptions,
                                                rawOptions: workflow.parameters.rawProcessingOptions)
-        try Task.checkCancellation()
         guard CachedImage.isUsable(output) else { throw PhotonStackAppCore.WorkflowError("导出结果不存在 / Export did not produce a result") }
         return output
     }
 
-    func startReusableWorkflowBatch(_ batch: WorkflowBatchRun, workflow: ReusableWorkflow, folders: [URL], output: URL) {
+    func workflowEngineIdentity() async throws -> String {
+        var identity = cacheBuildIdentity + "/" + computeBackend.rawValue
+        if let cli = processingService as? CLIProcessingService {
+            let url = cli.executableURL
+            let digest = try await Task.detached { try CalibrationLibrary.fileDigest(url) }.value
+            identity += "/" + digest
+        }
+        return identity
+    }
+
+    func startReusableWorkflowBatch(_ batch: WorkflowBatchRun, workflow: ReusableWorkflow, folders: [URL],
+                                    output: URL, resuming: Bool = false) {
         guard !hasActiveProcessing else { return }
         launch {
             await self.runJob(title: "工作流 / Workflow: \(workflow.name)", kind: .stack) {
                 let progressScope = ProcessingProgressContext.progressScope
                 defer { progressScope?.update(lowerBound: 0, upperBound: 1) }
-                try await batch.run(workflow: workflow, folders: folders, output: output) { plan, inputs, directory, onStep in
+                let identity = try await self.workflowEngineIdentity()
+                try await batch.run(workflow: workflow, folders: folders, output: output, resuming: resuming,
+                                    engineIdentity: identity) { plan, inputs, directory, onStep in
                     let jobIndex = batch.items.firstIndex(where: { $0.status == .running }) ?? 0
                     let jobCount = Double(max(batch.items.count, 1))
                     let stepCount = Double(workflow.steps.count + 1)
@@ -152,5 +193,18 @@ extension PhotonStackWorkspaceModel {
                 return "\(batch.items.count) 个工作流任务完成 / Completed \(batch.items.count) workflow jobs"
             }
         }
+    }
+}
+
+extension WorkflowStep {
+    var fitsPreviewMode: FITSPreviewMode? {
+        guard isFITSReviewCopy else { return nil }
+        return parameters["fitsPreviewMode"].flatMap(FITSPreviewMode.init(rawValue:))
+    }
+
+    var fitsReviewDecode: FITSReviewDecode? {
+        guard let debayer = parameters["fitsDebayer"], let demosaic = parameters["fitsDemosaic"],
+              let gains = parameters["fitsCFAGains"] else { return nil }
+        return FITSReviewDecode(debayer: debayer, demosaic: demosaic, gains: gains)
     }
 }

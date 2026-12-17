@@ -24,7 +24,17 @@ public:
     FrameTileReader(const FrameTileReader&) = delete;
     FrameTileReader& operator=(const FrameTileReader&) = delete;
 
-    bool read(std::size_t frame, std::size_t firstSample, std::span<float> destination);
+    // A worker owns one scratch pair across all its strips and frames.
+    // No memory is retained per frame or by the global worker pool.
+    struct Scratch {
+        std::unique_ptr<char[]> encoded;
+        std::unique_ptr<float[]> decoded;
+    };
+    bool read(std::size_t frame, std::size_t firstSample, std::span<float> destination, Scratch& scratch);
+    bool read(std::size_t frame, std::size_t firstSample, std::span<float> destination) {
+        Scratch scratch;
+        return read(frame, firstSample, destination, scratch);
+    }
     std::size_t bufferedBytes() const;
 private:
     struct Impl;

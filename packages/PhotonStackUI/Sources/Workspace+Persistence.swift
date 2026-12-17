@@ -145,6 +145,15 @@ extension PhotonStackWorkspaceModel {
 
     var hasAmbiguousEditGraphProvenance: Bool {
         if let previewOperationID {
+            // A single stack node has no possible producer collision. The
+            // graph resolves it to its recorded input or the selected asset.
+            // Skip building content hashes for hundreds of exposure paths
+            // just to display the toolbar. Replay still builds the full plan.
+            if project.editGraph.operations.count == 1,
+               let operation = project.editGraph.operations.first,
+               operation.id == previewOperationID, operation.kind == .stack {
+                return operation.parameters["input"] == nil && selectedAsset == nil
+            }
             return editGraphReplayPlan(
                 finalOperationID: previewOperationID,
                 finalOperationIsEligible: { _ in true }

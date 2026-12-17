@@ -61,7 +61,9 @@ struct LinearMatchReport: Decodable {
         if composition.report != nil {
             _ = try await composition.verifiedOutput("RGB.fits",using:service)
         }
+        try await ChannelCompositionSession.verifyBatchInputs([ref, input])
         _ = try await service.runCLI(arguments:["channel-match","--aligned","--reference",ref.name+"="+ref.path,"--input",input.name+"="+input.path,"--low",String(low),"--high",String(high),"--output-dir",output.path])
+        try await ChannelCompositionSession.verifyBatchInputs([ref, input])
         try Task.checkCancellation()
         let image = try await open(output,using:service)
         guard let index=composition.masters.firstIndex(where:{$0.id == input.id && $0.path == input.path}),

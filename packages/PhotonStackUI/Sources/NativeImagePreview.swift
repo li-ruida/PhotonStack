@@ -16,6 +16,17 @@ enum NativePreviewZoom {
         scrollMagnification * validScale(backingScale)
     }
 
+    /// A preview can be an integer-rounded reduction of the same field.
+    /// Keep the astronomical target under the viewport center when its
+    /// raster size changes. Crops and rotations have no such mapping.
+    static func replacementOrigin(visible rect: CGRect, from old: CGSize, to new: CGSize) -> CGPoint {
+        guard old.width > 0, old.height > 0, new.width > 0, new.height > 0 else { return rect.origin }
+        let x = new.width / old.width, y = new.height / old.height
+        guard abs(old.height * x - new.height) <= max(1, x) ||
+                abs(old.width * y - new.width) <= max(1, y) else { return rect.origin }
+        return CGPoint(x: rect.midX * x - rect.width / 2, y: rect.midY * y - rect.height / 2)
+    }
+
     private static func validScale(_ scale: Double) -> Double {
         scale.isFinite && scale > 0 ? scale : 1
     }
@@ -147,29 +158,7 @@ enum NativePreviewImageDecoder {
     }
 }
 
-/// One stat follows symlinks and detects replacements even when an editor
-/// preserves both the file length and its modification date.
-struct PreviewFileVersion: Hashable, Sendable {
-    let device: dev_t
-    let inode: ino_t
-    let size: off_t
-    let modifiedSeconds: Int
-    let modifiedNanos: Int
-    let changedSeconds: Int
-    let changedNanos: Int
-
-    init?(_ path: String) {
-        var info = stat()
-        guard stat(path, &info) == 0 else { return nil }
-        device = info.st_dev
-        inode = info.st_ino
-        size = info.st_size
-        modifiedSeconds = info.st_mtimespec.tv_sec
-        modifiedNanos = info.st_mtimespec.tv_nsec
-        changedSeconds = info.st_ctimespec.tv_sec
-        changedNanos = info.st_ctimespec.tv_nsec
-    }
-}
+typealias PreviewFileVersion = FileVersionStamp
 
 // A serial actor keeps ImageIO/CI work off the main actor and bounds both
 // concurrent decoding and retained pixels. The workspace shares one loader
@@ -251,6 +240,9 @@ final class NativePreviewImageView: NSImageView {
     var displayedPixels: CGImage? {
         didSet { if oldValue !== displayedPixels { prepareViewport() } }
     }
+    // Live previews already supply a bounded bitmap. Keep one drawing path
+    // across slider pauses instead of swapping to a new Metal layer after 55 ms.
+    var isLivePreview = false
     private var pressureMonitor: PreviewMemoryMonitor?
     private var underPressure = false
 
@@ -279,7 +271,7 @@ final class NativePreviewImageView: NSImageView {
         viewport?.removeFromSuperview()
         viewport = nil
         needsDisplay = true
-        guard window != nil, canvasInteraction != nil, alignmentStars.isEmpty,
+        guard !isLivePreview, window != nil, canvasInteraction != nil, alignmentStars.isEmpty,
               let pixels = displayedPixels, max(pixels.width, pixels.height) >= 1024 else { return }
         if pressureMonitor == nil {
             pressureMonitor = PreviewMemoryMonitor { [weak self] active in
@@ -465,6 +457,7 @@ struct NativeImagePreview: NSViewRepresentable {
     @Binding var fitToWindow: Bool
     var decodedImage: CGImage? = nil
     var decodedSize: CGSize? = nil
+    var isLiveTone = false
     var samplePoint: ((CGPoint) -> Void)? = nil
     var centerFirstImage = false
     var alignmentStars: [CGPoint] = []
@@ -548,6 +541,7 @@ struct NativeImagePreview: NSViewRepresentable {
                 )
             }
         }
+        (context.coordinator.imageView as? NativePreviewImageView)?.isLivePreview = isLiveTone
         context.coordinator.imageLoaded = { [weak coordinator = context.coordinator] in
             coordinator?.applyZoom(magnification: self.magnification, fitToWindow: self.fitToWindow,
                                    updateMagnification: { self.magnification = $0 })
@@ -732,9 +726,12 @@ struct NativeImagePreview: NSViewRepresentable {
                 let width = max(naturalImageSize.width, 1)
                 let height = max(naturalImageSize.height, 1)
                 imageView?.frame = CGRect(x: 0, y: 0, width: width, height: height)
-                if let previousVisibleRect {
-                    scrollView?.contentView.scroll(to: previousVisibleRect.origin)
-                    scrollView?.reflectScrolledClipView(scrollView?.contentView ?? NSClipView())
+                if let previousVisibleRect, let scrollView {
+                    let origin = NativePreviewZoom.replacementOrigin(visible: previousVisibleRect, from: previousSize, to: nextSize)
+                    let clip = scrollView.contentView
+                    let proposed = CGRect(origin: origin, size: clip.bounds.size)
+                    clip.scroll(to: clip.constrainBoundsRect(proposed).origin)
+                    scrollView.reflectScrolledClipView(clip)
                 }
             }
             (imageView as? NativePreviewImageView)?.refreshViewport()
@@ -773,7 +770,11 @@ struct NativeImagePreview: NSViewRepresentable {
             }
 
             if abs(magnification - clamped) > 0.001 {
-                Task { @MainActor in
+                // A queued fit from imageLoaded must not undo a newer pinch or zoom command.
+                let generation = fitZoomGeneration
+                Task { @MainActor [weak self, weak scrollView] in
+                    guard let self, generation == self.fitZoomGeneration, let scrollView,
+                          abs(Double(scrollView.magnification) - scrollTarget) < 0.0001 else { return }
                     var transaction = Transaction()
                     transaction.disablesAnimations = true
                     withTransaction(transaction) {

@@ -12,7 +12,7 @@ struct StarLayersControl: View {
     @State private var source: URL?
     private var zh: Bool { model.language == .simplifiedChinese }
     private var input: URL? {
-        guard let url = source ?? model.currentInputURL,
+        guard let url = source ?? model.visibleScientificMaster ?? model.currentInputURL,
               ["tif", "tiff", "fit", "fits", "fts"].contains(url.pathExtension.lowercased()) else { return nil }
         return url
     }

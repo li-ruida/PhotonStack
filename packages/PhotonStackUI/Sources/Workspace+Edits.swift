@@ -15,9 +15,9 @@ extension PhotonStackWorkspaceModel {
             let operation = operations[index]
             for candidateIndex in operations.indices where component.contains(candidateIndex) == false {
                 let candidate = operations[candidateIndex]
-                let operationInput = operation.parameters["input"]
+                let operationInput = operation.upstreamInputPath
                 let operationOutput = operation.parameters["output"]
-                let candidateInput = candidate.parameters["input"]
+                let candidateInput = candidate.upstreamInputPath
                 let candidateOutput = candidate.parameters["output"]
                 let isConnected = Self.storedPathsReferenceSameFile(operationInput, candidateOutput) ||
                     Self.storedPathsReferenceSameFile(operationOutput, candidateInput)
@@ -29,7 +29,7 @@ extension PhotonStackWorkspaceModel {
         }
 
         let roots = component.filter { index in
-            guard let inputPath = operations[index].parameters["input"] else {
+            guard let inputPath = operations[index].upstreamInputPath else {
                 return true
             }
             return component.contains { candidateIndex in
@@ -57,7 +57,7 @@ extension PhotonStackWorkspaceModel {
             }
             let successors = component.filter { candidateIndex in
                 Self.storedPath(
-                    operations[candidateIndex].parameters["input"],
+                    operations[candidateIndex].upstreamInputPath,
                     references: URL(fileURLWithPath: outputPath)
                 )
             }
@@ -108,16 +108,36 @@ extension PhotonStackWorkspaceModel {
         _ = restorePreviousPreviewState(command: localized(.restoredPreview))
     }
 
+    var canUndoWorkspaceChange: Bool {
+        canModifyWorkspaceProducts && pendingTool == nil && (canStepBack || canUndoEditGraph)
+    }
+
+    var canRedoWorkspaceChange: Bool {
+        canModifyWorkspaceProducts && pendingTool == nil && (!history.forward.isEmpty || canRedoEditGraph)
+    }
+
+    @discardableResult
+    func changeWorkspaceHistory(redo: Bool) -> Bool {
+        guard redo ? canRedoWorkspaceChange : canUndoWorkspaceChange else { return false }
+        if redo ? !history.forward.isEmpty : canStepBack {
+            _ = restorePreviousPreviewState(command: localized(.restoredPreview), redo: redo)
+        } else if redo { redoEditGraphChange() }
+        else { undoEditGraphChange() }
+        if editGraphNeedsReplay && canReplayEditGraph { startReplayEditGraph() }
+        return true
+    }
+
     public func toggleEditOperation(_ operationID: EditOperation.ID) {
         guard canModifyWorkspaceProducts,
-              let index = project.editGraph.operations.firstIndex(where: { $0.id == operationID })
+              let index = project.editGraph.operations.firstIndex(where: { $0.id == operationID }),
+              !project.editGraph.operations[index].isFITSReviewCopy
         else {
             return
         }
 
         let affectedBranch = editOperationBranch(containing: operationID)?.operationIDs ?? [operationID]
         let affectsCurrentWorkspace = editGraphBranchAffectsCurrentWorkspace(affectedBranch)
-        recordEditGraphUndoSnapshot()
+        recordEditGraphUndoSnapshot(includePreview: true)
         project.editGraph.operations[index].isEnabled.toggle()
         synchronizeOperationLayerVisibility(
             operationID: operationID,
@@ -141,6 +161,11 @@ extension PhotonStackWorkspaceModel {
             return false
         }
 
+        // The first display transform is also the branch's input boundary.
+        // A later denoise or curve must never be moved ahead of that boundary.
+        if let rootID = branch.operationIDs.first, index < 2,
+           project.editGraph.operations.contains(where: { $0.id == rootID && $0.isFITSReviewCopy }),
+           index == 0 || direction == .up { return false }
         switch direction {
         case .up:
             return index > branch.operationIDs.startIndex
@@ -150,7 +175,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func moveEditOperation(_ operationID: EditOperation.ID, direction: EditOperationMoveDirection) {
-        guard canModifyWorkspaceProducts,
+        guard canMoveEditOperation(operationID, direction: direction),
               let branch = editOperationBranch(containing: operationID),
               let index = branch.operationIDs.firstIndex(of: operationID)
         else {
@@ -185,7 +210,7 @@ extension PhotonStackWorkspaceModel {
             return
         }
         let affectsCurrentWorkspace = editGraphBranchAffectsCurrentWorkspace(branch.operationIDs)
-        recordEditGraphUndoSnapshot()
+        recordEditGraphUndoSnapshot(includePreview: true)
         for (position, operation) in zip(branchPositions, reordered) {
             project.editGraph.operations[position] = operation
         }
@@ -203,6 +228,7 @@ extension PhotonStackWorkspaceModel {
 
     public func deleteEditOperation(_ operationID: EditOperation.ID) {
         guard canModifyWorkspaceProducts,
+              !project.editGraph.operations.contains(where: { $0.id == operationID && $0.isFITSReviewCopy }),
               let branch = editOperationBranch(containing: operationID)
         else {
             return
@@ -223,7 +249,7 @@ extension PhotonStackWorkspaceModel {
             rewired = remainingOperations
         }
 
-        recordEditGraphUndoSnapshot()
+        recordEditGraphUndoSnapshot(includePreview: true)
         for operation in rewired {
             guard let index = project.editGraph.operations.firstIndex(where: { $0.id == operation.id }) else {
                 continue
@@ -480,7 +506,7 @@ extension PhotonStackWorkspaceModel {
 
         let affectedBranch = editOperationBranch(containing: operationID)?.operationIDs ?? [operationID]
         let affectsCurrentWorkspace = editGraphBranchAffectsCurrentWorkspace(affectedBranch)
-        recordEditGraphUndoSnapshot()
+        recordEditGraphUndoSnapshot(includePreview: true)
         project.editGraph.operations[index].parameters[key] = normalizedValue
         if affectsCurrentWorkspace {
             if previewOperationID.map(affectedBranch.contains) != true {
@@ -564,6 +590,7 @@ extension PhotonStackWorkspaceModel {
                 "targetScale": .decimal(0.5...2),
             ]
         case .stretch:
+            if operation.isFITSReviewCopy { return [:] }
             if operation.parameters["mode"] == "astro-v1" {
                 return ["mode": .options(["astro-v1"]), "linearDisplayColor": .toggle, "stellarBalance": .toggle,
                         "toneCurve": .options(["rational", "asinh"]), "toneScale": .decimal(0...1_000_000_000), "whitePoint": .decimal(0...1_000_000_000),
@@ -685,6 +712,7 @@ extension PhotonStackWorkspaceModel {
                 "alignment": .options(MosaicAlignmentMode.allCases.map(\.rawValue)),
                 "blend": .options(MosaicBlendMode.allCases.map(\.rawValue)),
                 "exposureMatching": .toggle,
+                "adaptiveBackground": .toggle,
                 "columns": .integer(1...12),
             ]
         case .inspect, .meteorRestore, .histogram, .artifactDetect, .cloudDetect, .export:
@@ -780,6 +808,14 @@ extension PhotonStackWorkspaceModel {
             return
         }
 
+        // The pre-copy preview is a stack/mosaic bookmark or an original,
+        // not an instruction to rerun the acquisition workflow on Command-Z.
+        if let copy = project.editGraph.operations.last, copy.isFITSReviewCopy,
+           previewOperationID == copy.id, !previous.editGraph.operations.contains(where: { $0.id == copy.id }),
+           history.previews.last?.editGraph == previous.editGraph {
+            restorePreviousPreviewState(command: localized(.restoredPreview), movingGraph: false)
+            return
+        }
         restoreEditGraphHistoryState(previous)
         editGraphNeedsReplay = true
         project.updatedAt = Date()
@@ -793,6 +829,12 @@ extension PhotonStackWorkspaceModel {
             return
         }
 
+        if let copy = next.editGraph.operations.last, copy.isFITSReviewCopy,
+           next.previewOperationID == copy.id, !project.editGraph.operations.contains(where: { $0.id == copy.id }) {
+            // Snapshot the original with its own graph, before installing the
+            // copy graph whose pixels will be restored by replay.
+            appendPreviewHistoryState()
+        }
         restoreEditGraphHistoryState(next)
         editGraphNeedsReplay = true
         project.updatedAt = Date()

@@ -78,7 +78,20 @@ struct DeepSkyRecipeSheet: View {
                 }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 280)
                     .help(chinese ? "排除只跳过本次堆栈，原片保留" : "Exclusion skips this stack; original files are retained")
                 Spacer(minLength: 8)
-                if let schema = model.deepSkySchema { SkyProfileControl(model: model, schema: schema) }
+                if let schema = model.deepSkySchema {
+                    if schema.fields.contains(where: { $0.key == "develop.enabled" }) {
+                        Toggle(chinese ? "堆栈后显影" : "Develop after stacking", isOn: Binding(
+                            get: { settings.effectiveValue("develop.enabled", schema: schema) == "on" },
+                            set: { model.setDeepSkyValue($0 ? "on" : "off", for: "develop.enabled") }
+                        ))
+                        .toggleStyle(.switch).controlSize(.small).fixedSize()
+                        .disabled(model.hasActiveProcessing)
+                        .accessibilityIdentifier("deep-sky.develop-enabled")
+                        .help(chinese ? "关闭时仅裁边并生成原色预览，保留完整线性母片。" :
+                              "Off keeps the full linear master and renders a cropped preview without adjustments.")
+                    }
+                    SkyProfileControl(model: model, schema: schema)
+                }
                 StackModeControl(model: model)
                 DeepSkyPreflightView(model: model)
             }
@@ -185,7 +198,7 @@ struct DeepSkyRecipeSheet: View {
             Button(chinese ? "取消处理" : "Cancel") { model.cancelCurrentTask() }
         } else {
             if model.canRefinishDeepSkyMaster {
-                Button(chinese ? "从母片重新显影" : "Reprocess master") { model.startRefinishDeepSkyMaster() }
+                Button(chinese ? "从母片更新结果" : "Reprocess master") { model.startRefinishDeepSkyMaster() }
                     .accessibilityIdentifier("deep-sky.refinish")
                     .help(chinese ? "复用线性母片，只更新裁边、背景、降噪和显影；素材和堆栈参数必须保持一致。" : "Reuse the linear master for crop, background, denoising and development. Inputs and stack settings must match.")
             }
@@ -291,7 +304,23 @@ struct DeepSkyRecipeSheet: View {
                     VStack(spacing: 16) {
                         Spacer()
                         Image(systemName: "photo.on.rectangle.angled").font(.largeTitle).foregroundStyle(.secondary)
-                        Text(chinese ? "尚未分析" : "Not analyzed").font(.title3.weight(.semibold))
+                        let count = model.lightAssets.count
+                        Text(chinese ? "待分析 · \(count) 张亮场" : "\(count) light frames to analyze")
+                            .font(.title3.weight(.semibold))
+                            .accessibilityIdentifier("deep-sky.input-summary")
+                        if let schema = model.deepSkySchema {
+                            let fields = ["registration.mode", "stack.method"].compactMap { key in
+                                schema.fields.first { $0.key == key }.map {
+                                    model.language.deepSkyChoiceTitle(settings.effectiveValue(key, schema: schema), field: $0)
+                                }
+                            }
+                            Text(fields.joined(separator: " · ")).foregroundStyle(.secondary)
+                        }
+                        if count >= 3 {
+                            Text(chinese ? "先检查星点和配准质量，再确认入栈名单。原片会保留。" :
+                                "Review star quality and alignment before confirming the stack. Originals are kept.")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
                         if model.lightAssets.count < 3 {
                             Button(chinese ? "导入亮场文件夹…" : "Import light folder…", action: onImport)
                                 .buttonStyle(.bordered)

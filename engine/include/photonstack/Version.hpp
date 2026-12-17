@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef PHOTONSTACK_CMAKE_BUILD
+#include "photonstack/BuildInfo.hpp"
+#endif
+
 namespace photonstack {
 
 #ifndef PHOTONSTACK_VERSION

@@ -154,7 +154,38 @@ void checkLegacyCodeReplay() {
     }
 }
 
+void checkSkyContrast() {
+    ImageBuffer im;
+    im.width = im.height = 64;
+    im.channels = 3;
+    im.pixels.assign(im.sampleCount(), 0.F);
+    for (int i = 0; i < 1000; ++i)
+        for (int c = 0; c < 3; ++c) im.pixels[3*i+c] = i / 100.F;
+    AstroDevelopOptions o;
+    o.stellarBalance = false;
+    o.background = .08F;
+    o.toneScale = 1;
+    o.whitePoint = 10;
+    for (const auto curve : {AstroToneCurve::Rational, AstroToneCurve::Asinh}) {
+        o.toneCurve = curve;
+        o.skyContrast = 0;
+        const auto base = AstroDevelop().apply(im, o);
+        o.skyContrast = 1;
+        const auto adjusted = AstroDevelop().apply(im, o);
+        require(base.ok && adjusted.ok, "contrast ramp develops");
+        const auto& v = adjusted.image.pixels;
+        require(v[0] > 0 && v[0] < base.image.pixels[0], "sky darkens without clipping");
+        require(v[300] > base.image.pixels[300], "midtones lift");
+        for (int i = 1; i < 1000; ++i)
+            require(v[3*i] > v[3*i-3] && v[3*i] <= 1 && v[3*i] == v[3*i+1],
+                    "contrast preserves neutral ramp and highlight order");
+    }
+    o.skyContrast = 1.01F;
+    require(!AstroDevelop().apply(im,o).ok, "reject excessive contrast");
+}
+
 int main() {
+    checkSkyContrast();
     checkLegacyCodeReplay();
     checkMidtoneStellarColor();
     checkSpatialSampling();

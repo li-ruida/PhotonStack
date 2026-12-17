@@ -54,6 +54,20 @@ actor LayerPreviewWorker {
 enum LayerRenderer {
     private static let layerContext = CIContext(options: [.workingColorSpace: NSNull()])
 
+    /// Encode a bounded mask thumbnail as red with per-pixel coverage. A
+    /// black pixel must be transparent even on opaque AppKit backing layers.
+    static func brushOverlay(_ mask: CGImage) -> CGImage? {
+        let source = CIImage(cgImage: mask)
+        let zero = CIVector(x: 0, y: 0, z: 0, w: 0)
+        let overlay = source.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": zero, "inputGVector": zero, "inputBVector": zero,
+            "inputAVector": CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0),
+            "inputBiasVector": CIVector(x: 1, y: 0, z: 0, w: 0)
+        ])
+        return layerContext.createCGImage(overlay, from: source.extent, format: .RGBA8,
+                                          colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+    }
+
     static func renderLayerStack(
         layers: [ProcessingLayer],
         output: URL,

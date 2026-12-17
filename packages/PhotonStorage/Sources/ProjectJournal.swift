@@ -204,6 +204,23 @@ public final class ProjectJournal {
         try scalar("SELECT EXISTS(SELECT 1 FROM revisions)") != 0
     }
 
+    /// Use SQLite's consistent read snapshot, including a WAL if present.
+    /// The caller owns a fresh private staging directory.
+    package func snapshot(to url: URL) throws {
+        guard !FileManager.default.fileExists(atPath: url.path) else { throw CocoaError(.fileWriteFileExists) }
+        let copy = try ProjectJournal(at: url, create: true, limit: limit)
+        guard let backup = sqlite3_backup_init(copy.db, "main", db, "main") else {
+            throw JournalError.database(String(cString: sqlite3_errmsg(copy.db)))
+        }
+        defer { sqlite3_backup_finish(backup) }
+        while true {
+            try Task.checkCancellation()
+            let status = sqlite3_backup_step(backup, 256)
+            if status == SQLITE_DONE { break }
+            try copy.check(status)
+        }
+    }
+
     public func history() throws -> [SavedRevision] {
         try statement("SELECT id,created,automatic,length(document) FROM revisions ORDER BY id DESC") { query in
             var entries: [SavedRevision] = []

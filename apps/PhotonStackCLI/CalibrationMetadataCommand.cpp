@@ -1,6 +1,7 @@
 #include "CalibrationMetadataCommand.hpp"
 #include "ChannelRecipe.hpp"
 #include "photonstack/CalibrationMetadata.hpp"
+#include "photonstack/AstrometricValidation.hpp"
 #include "photonstack/FitsCodec.hpp"
 #include <algorithm>
 #include <cmath>
@@ -24,6 +25,33 @@ Snapshot snapshot(const std::filesystem::path& path, const std::string& expected
     if (!expected.empty() && expected != verified.sha)
         throw std::invalid_argument("Acquisition source changed");
     return {absolute, verified.sha, verified.bytes, verified.metadata};
+}
+// Optional stacking hints live outside acquisition: historical calibration
+// receipts and the UTC job grouping must remain stable across upgrades.
+void stackField(std::ostream& out, const Snapshot& s) {
+    try {
+        const auto cards = readFitsPrimaryValues(s.path);
+        std::string panel;
+        for (const auto* key : {"PSPANEL", "PANELID", "PANEL"}) {
+            if (!cards.contains(key) || cards.at(key).empty()) continue;
+            if (!panel.empty() && panel != cards.at(key)) {
+                out << ",\"panelConflict\":true";
+                return;
+            }
+            panel = cards.at(key);
+        }
+        if (!panel.empty()) out << ",\"panel\":" << channelJSON(panel);
+        if (!cards.contains("CTYPE1")) return;
+        const auto solution = readSolvedPanel(s.path);
+        const auto& m = s.metadata;
+        const auto center = pixelToSky(solution, (m.width - 1.) / 2, (m.height - 1.) / 2);
+        const auto& cd = solution.grid.cd;
+        const auto shortSide = std::min(std::hypot(cd[0], cd[2]) * m.width, std::hypot(cd[1], cd[3]) * m.height);
+        if (std::isfinite(center.x) && std::isfinite(center.y) && std::isfinite(shortSide) && shortSide > 0)
+            out << ",\"pointing\":[" << center.x << ',' << center.y << ',' << shortSide << ']';
+    } catch (const std::exception&) {
+        // Unknown WCS is not a trustworthy center and must never veto calibration.
+    }
 }
 void json(std::ostream& out, const Snapshot& s) {
     const auto& m = s.metadata;
@@ -300,6 +328,7 @@ int runCalibrationMetadata(const std::vector<std::string>& args) {
                 const auto s = snapshot(args[i]);
                 out << "{\"status\":\"inspected\",\"acquisition\":";
                 json(out, s);
+                stackField(out, s);
                 out << '}';
             } catch (const std::exception& e) {
                 // Compose an entry only after inspection to avoid partial JSON.

@@ -90,6 +90,7 @@ private struct DeepSkySettingsContent: View, Equatable {
                                     }
                                     ForEach(section.fields) { field in
                                         fieldControl(field)
+                                            .disabled(schema.map { !settings.fieldIsApplicable(field.key, schema: $0) } ?? false)
                                         if field.key == "background.exclusions" {
                                             Button(chinese ? "编辑保护区…" : "Edit regions on image…", action: onEditProtection)
                                                 .disabled(!canEditProtection)
@@ -121,7 +122,7 @@ private struct DeepSkySettingsContent: View, Equatable {
         case "background": chinese ? "先保护星云、星系和外围光晕，再消除背景渐变，避免扣除真实信号。" : "Protect nebulosity, galaxies and their outskirts before removing gradients."
         case "crop": chinese ? "根据有效覆盖范围裁掉对齐后的边缘；不会裁切原文件。" : "Crop alignment edges using valid coverage; source files are unchanged."
         case "denoise": chinese ? "从较弱强度开始，用同位置 100% 细节对比检查微弱结构。" : "Start gently and compare the same area at 100% to check faint structure."
-        case "develop": chinese ? "调整用于观看的亮度与色彩；线性母片会单独保留。" : "Adjust brightness and color for viewing. The linear master is retained separately."
+        case "develop": chinese ? "开启堆栈后显影才会应用背景、降噪和显影参数。线性母片始终保留。" : "Enable development to apply background correction, noise reduction and tone settings. The linear master is always retained."
         default: chinese ? "诊断文件会额外占用磁盘空间；按需要开启。" : "Diagnostic outputs use additional disk space; enable as needed."
         }
     }
@@ -155,7 +156,6 @@ private struct DeepSkySettingsContent: View, Equatable {
             }
             Spacer(minLength: 0)
         }.accessibilityIdentifier(field.key)
-            .disabled(schema.map { !settings.fieldIsApplicable(field.key, schema: $0) } ?? false)
             .help(field.key == "output.save-denoise-stages"
                 ? (chinese ? "默认关闭，节省磁盘空间。开启后额外保存各个已启用降噪阶段的全尺寸 FITS，供排查涂抹和噪点使用；不改变处理效果。线性母片、背景校正图和最终成片始终保留。"
                     : "Off by default to save disk space. Saves full-size FITS for each enabled denoising stage for diagnosis; does not change processing. The linear master, background-corrected image and final result are always retained.")
@@ -229,7 +229,7 @@ struct DeepSkySettingsFields {
         "background.model", "background.exclusions", "background.polynomial-strength",
         "background.grid-strength", "crop.coverage",
         "denoise.multiscale-luminance", "denoise.multiscale-chroma", "denoise.background-strength",
-        "develop.curve", "develop.background", "develop.brightness", "develop.saturation",
+        "develop.star-restoration", "develop.star-wing-recovery", "develop.sky-contrast", "develop.curve", "develop.background", "develop.brightness", "develop.saturation",
         "develop.lock-denoise-stretch", "develop.color-transfer", "output.save-denoise-stages"
     ]
 

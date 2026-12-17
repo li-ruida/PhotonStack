@@ -6,6 +6,8 @@
 #include "photonstack/SpectralCalibrator.hpp"
 #include <cmath>
 namespace photonstack::cli {
+inline constexpr char filteredLimit[] =
+    "Only stellar colors within the filter passbands are calibrated. Broadband colors and absolute flux cannot be recovered.";
 struct SpectralProfile {
     std::string name, mode, quality, provenance, license;
     std::string whiteName, whiteProvenance, whiteLicense;
@@ -70,9 +72,9 @@ inline SpectralProfile readSpectralProfile(const std::filesystem::path& path) {
                 throw std::invalid_argument("Missing narrowband passband");
         validateNarrowband(m);
         p.narrowband = m;
-    } else if (p.mode != "broadband" ||
+    } else if ((p.mode != "broadband" && p.mode != "filtered") ||
                !std::set<std::string>{"measured", "approximate", "synthetic"}.contains(p.quality))
-        throw std::invalid_argument("Select a broadband profile with measured, approximate or synthetic provenance");
+        throw std::invalid_argument("Select a broadband or filtered profile with measured, approximate or synthetic provenance");
     std::size_t total = 0;
     for (auto& band : p.response) {
         unsigned n = 0;
@@ -88,6 +90,17 @@ inline SpectralProfile readSpectralProfile(const std::filesystem::path& path) {
         spectralText(s);
     p.white.flux = spectralCurve(in, total);
     spectralEnd(in);
+    if (p.mode == "filtered") {
+        // V1 stores the actual common OSC transmission as the last factor
+        // in each channel. It is already included in the photon integrals.
+        const auto& filter = p.response.front().back();
+        const auto [low, high] = std::minmax_element(filter.value.begin(), filter.value.end());
+        if (filter.value.size() < 3 || *low == *high)
+            throw std::invalid_argument("Filtered mode requires a nonconstant sampled transmission curve");
+        for (const auto& band : p.response)
+            if (band.size() < 2 || !sameCurve(band.back(), filter))
+                throw std::invalid_argument("Filtered mode requires a sensor and the same final filter component in RGB");
+    }
     if (p.narrowband) {
         for (unsigned c = 0; c < 3; ++c) {
             const auto expected = narrowbandWindow(*p.narrowband, c);

@@ -1,4 +1,5 @@
 #include "photonstack/Storage/PackedFrame.hpp"
+#include "photonstack/StageProfile.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -146,6 +147,7 @@ bool PackedFrame::decode(std::span<const char> input, std::span<float> output) {
 
 bool SpillWriter::write(const std::filesystem::path& path, PixelStorage&& pixels,
                         std::shared_ptr<const PackedFrame>& index) {
+    const detail::StageScope pack(detail::Stage::CachePack);
     index.reset();
     const auto block = PackedFrame::samplesPerBlock;
     if (pixels.size() < block) return writeRaw(path, pixels);
@@ -183,7 +185,12 @@ bool SpillWriter::writeRaw(const std::filesystem::path& path, std::span<const fl
 }
 
 bool SpillWriter::writeBytes(const std::filesystem::path& path, const char* bytes, std::size_t length) {
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_, std::defer_lock);
+    {
+        const detail::StageScope waiting(detail::Stage::CacheWait);
+        lock.lock();
+    }
+    const detail::StageScope writing(detail::Stage::CacheWrite);
     std::ofstream file(path, std::ios::binary | std::ios::trunc);
     if (!file) return false;
     constexpr std::size_t chunk = 8U << 20;

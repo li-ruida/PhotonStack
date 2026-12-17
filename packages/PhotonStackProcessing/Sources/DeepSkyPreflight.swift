@@ -18,6 +18,8 @@ public struct DeepSkyResourcePlan: Decodable, Sendable {
     public let sourceBytes: UInt64
     public let destination: String
     public let additionalSensorStorage: Bool
+    public let streaming: Bool?
+    public let monoProducts: Bool?
     public let temporaryBytes: UInt64?
     public let productBytes: UInt64?
     public let plannedDiskBytes: UInt64?

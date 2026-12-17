@@ -71,7 +71,10 @@ int runSpectralProfileInspection(const std::vector<std::string>& args) {
         << ",\"whiteName\":" << channelJSON(p.whiteName) << ",\"whiteProvenance\":" << channelJSON(p.whiteProvenance)
         << ",\"whiteLicense\":" << channelJSON(p.whiteLicense);
     narrowbandJSON(out, p.narrowband);
-    out << "},\"bands\":[";
+    out << '}';
+    if (p.mode == "filtered")
+        out << ",\"limitations\":[" << channelJSON(filteredLimit) << ']';
+    out << ",\"bands\":[";
     for (unsigned c = 0; c < 3; ++c) {
         const auto& band = p.response[c];
         double low = 0, high = 1e6;
@@ -136,9 +139,9 @@ int runNarrowbandProfile(const std::vector<std::string>& args) {
     if (values.contains("--expected-sha") && values.at("--expected-sha") != sha)
         throw std::runtime_error("Base spectral response changed");
     auto p = readSpectralProfile(source);
-    if (p.narrowband)
+    if (p.mode != "broadband")
         throw std::invalid_argument(
-            "Choose a base response without this narrowband model; do not apply the filter twice");
+            "Choose a broadband base response without an applied filter; do not apply the filter twice");
     NarrowbandModel model;
     model.layout = values.at("--layout");
     model.baseSHA = sha;

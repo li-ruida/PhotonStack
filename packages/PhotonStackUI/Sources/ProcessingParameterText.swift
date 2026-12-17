@@ -45,6 +45,7 @@ extension AppLanguage {
         case "layout": return text(.mosaicLayout)
         case "blend": return text(.mosaicBlend)
         case "exposureMatching": return text(.mosaicExposureMatch)
+        case "adaptiveBackground": return zh ? "匹配重叠区背景" : "Match overlap background"
         case "columns": return text(.mosaicColumns)
         case "amount": return zh ? "强度" : "Amount"
         case "strength": return zh ? "强度" : "Strength"
@@ -121,6 +122,7 @@ extension AppLanguage {
             case "grid": return text(.gridModel)
             case "subtract": return text(.subtractMode)
             case "divide": return text(.divideMode)
+            case EditOperation.fitsReviewCopyMode: return self == .simplifiedChinese ? "FITS 显示副本" : "FITS display copy"
             case "astro-v1": return self == .simplifiedChinese ? "深空显影" : "Deep-sky development"
             case "asinh": return self == .simplifiedChinese ? "反双曲正弦" : "Asinh"
             case "rational": return self == .simplifiedChinese ? "有理曲线" : "Rational curve"

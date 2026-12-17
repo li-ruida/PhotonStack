@@ -81,6 +81,9 @@ struct RawDecodeOptions {
     bool linearOutput = true;
     // Apple Core Image RAW rendering only. Other decoders ignore this flag.
     bool useGPU = true;
+    // Opt in for linear integration. Keep the camera decoder's appearance
+    // for ordinary RAW conversion and for existing calibration masters.
+    bool suppressSharpening = false;
 };
 
 enum class FitsDemosaic { Bilinear, Malvar, Menon, Ratio, MalvarGuarded };

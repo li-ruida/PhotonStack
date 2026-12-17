@@ -32,6 +32,11 @@ public extension DeepSkySettings {
     }
 
     func fieldIsApplicable(_ key: String, schema: DeepSkySchema) -> Bool {
+        if effectiveValue("develop.enabled", schema: schema) == "off",
+           (key.hasPrefix("develop.") && key != "develop.enabled") || key.hasPrefix("background.") ||
+            (key.hasPrefix("denoise.") && key != "denoise.noise-model") || key == "output.save-denoise-stages" {
+            return false
+        }
         let drizzle = effectiveValue("stack.cfa-drizzle", schema: schema) == "on"
         if ["stack.drizzle-scale", "stack.drizzle-pixfrac"].contains(key) { return drizzle }
         if drizzle && ["stack.method", "stack.normalize-background", "stack.rejection-maps", "stack.median-mad", "decode.debayer", "calibration.sensor-pattern", "denoise.noise-model"].contains(key) { return false }

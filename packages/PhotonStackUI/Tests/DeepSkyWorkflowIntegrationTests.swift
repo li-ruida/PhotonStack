@@ -61,7 +61,7 @@ func deepSkyReviewMatchesNewAndLegacyRecipeDecodePixels() async throws {
     }
     func reference(_ arguments: [String]) async throws -> Data {
         let output = root.appendingPathComponent(UUID().uuidString + ".tiff")
-        _ = try await service.runCLI(arguments: ["review-preview", "--input", input.path, "--output", output.path] + arguments)
+        _ = try await service.runCLI(arguments: ["review-preview", "--input", input.path, "--output", output.path, "--fits-preview", "neutral"] + arguments)
         return try pixels(output)
     }
 
@@ -259,6 +259,18 @@ func deepSkyReviewPreviewPreservesOriginalResolutionAndEditorState() async throw
     #expect(model.project.editGraph.operations.isEmpty)
     #expect(image.bitsPerComponent == 8)
     #expect(try FileManager.default.contentsOfDirectory(atPath: preview.deletingLastPathComponent().path).count == 1)
+    let neutral = try await store!.load(input.path, model: model, mode: .neutral)
+    let linear = try await store!.load(input.path, model: model, mode: .linear)
+    let automatic = try await store!.load(input.path, model: model, mode: .auto)
+    #expect(preview == neutral)
+    #expect(Set([automatic, neutral, linear]).count == 3)
+    let again = try await store!.load(input.path, model: model, mode: .neutral)
+    #expect(again == neutral)
+    let linearSource = try #require(CGImageSourceCreateWithURL(linear as CFURL, nil))
+    let linearImage = try #require(CGImageSourceCreateImageAtIndex(linearSource, 0, nil))
+    #expect(linearImage.bitsPerComponent == 16)
+    #expect(try Data(contentsOf: input) == original)
+    #expect(model.project.editGraph.operations.isEmpty)
     // A decoder setting or source revision must invalidate the cached preview.
     model.setDeepSkyValue("off", for: "decode.debayer")
     let mono = try await store!.load(input.path, model: model)
@@ -294,7 +306,7 @@ func deepSkyColorTransferReplaysHistoricalPixelsAndRefinishesExistingMaster() as
     var settings = DeepSkySettings()
     settings.values = ["registration.mode": "none", "selection.apply": "off", "selection.measure-stars": "off",
                        "background.model": "none", "develop.align-channels": "off", "develop.stellar-balance": "off",
-                       "develop.tone-scale": "100", "develop.white-point": "12000"]
+                       "develop.enabled": "on", "develop.tone-scale": "100", "develop.white-point": "12000"]
     project.deepSkySettings = settings
     let model = PhotonStackWorkspaceModel(project: project, autosaveEnabled: false,
         processingService: CLIProcessingService(executableURL: cli), previewDirectory: root.appendingPathComponent("processing"))
@@ -344,7 +356,7 @@ func deepSkyWorkspaceExportReplaysFullResolutionResult() async throws {
     project.addAssets(from: inputs)
     var settings = DeepSkySettings()
     settings.values = ["registration.mode": "none", "selection.measure-stars": "off", "background.model": "none",
-                       "develop.stellar-balance": "off", "develop.tone-scale": "10", "develop.white-point": "200"]
+                       "develop.stellar-balance": "off", "develop.enabled": "on", "develop.tone-scale": "10", "develop.white-point": "200"]
     project.deepSkySettings = settings
     let previews = root.appendingPathComponent("previews")
     let model = PhotonStackWorkspaceModel(project: project, autosaveEnabled: false,
@@ -385,7 +397,7 @@ func deepSkyRefinishChecksV2SourceContentAcrossBuilds(change: String) async thro
     project.addAssets(from: inputs)
     var settings = DeepSkySettings()
     settings.values = ["registration.mode": "none", "selection.measure-stars": "off", "background.model": "none",
-                       "develop.stellar-balance": "off", "develop.tone-scale": "10", "develop.white-point": "200"]
+                       "develop.stellar-balance": "off", "develop.enabled": "on", "develop.tone-scale": "10", "develop.white-point": "200"]
     project.deepSkySettings = settings
     let engineWrapper = root.appendingPathComponent("engine-wrapper")
     let script = "#!/bin/sh\nexec '\(cli.path.replacingOccurrences(of: "'", with: "'\\''"))' \"$@\"\n# initial engine wrapper\n"
@@ -501,7 +513,7 @@ func deepSkyAppWorkflowMatchesCLIAndReopensRecipe() async throws {
     project.addAssets(from: inputs)
     var settings = DeepSkySettings()
     settings.values = ["registration.mode": "none", "selection.measure-stars": "off", "background.model": "none",
-                       "develop.stellar-balance": "off", "develop.tone-scale": "10", "develop.white-point": "200"]
+                       "develop.stellar-balance": "off", "develop.enabled": "on", "develop.tone-scale": "10", "develop.white-point": "200"]
     project.deepSkySettings = settings
     let service = CLIProcessingService(executableURL: cli)
     let model = PhotonStackWorkspaceModel(project: project, autosaveEnabled: false, processingService: service,
@@ -639,7 +651,7 @@ func deepSkyIndependentNoiseSurvivesReprocessingAndProjectReopen() async throws 
     settings.values = ["stack.method": "sigma", "denoise.noise-model": "independent-luminance", "denoise.h": "0",
         "stack.sigma-low": "20", "stack.sigma-high": "20", "selection.apply": "off",
         "registration.mode": "none", "selection.measure-stars": "off", "develop.stellar-balance": "off",
-        "develop.tone-scale": "10", "develop.white-point": "200"]
+        "develop.enabled": "on", "develop.tone-scale": "10", "develop.white-point": "200"]
     project.deepSkySettings = settings
     let model = PhotonStackWorkspaceModel(project: project, autosaveEnabled: false,
         processingService: CLIProcessingService(executableURL: cli), previewDirectory: root.appendingPathComponent("processing"))
@@ -699,7 +711,7 @@ func deepSkySensorCorrectionRunsThroughAppAndReusesMaster(independentNoise: Bool
     settings.values = ["calibration.sensor-pattern": "on", "registration.reference": "0", "registration.minimum-matches": "6",
                        "selection.measure-stars": "off", "selection.measure-trails": "off", "selection.apply": "off",
                        "background.model": "none", "develop.align-channels": "off", "develop.stellar-balance": "off",
-                       "develop.tone-scale": "10", "develop.white-point": "700", "crop.coverage": "1",
+                       "develop.enabled": "on", "develop.tone-scale": "10", "develop.white-point": "700", "crop.coverage": "1",
                        "denoise.multiscale-luminance": "0", "denoise.multiscale-chroma": "0"]
     var project = PhotonStackProject(name: "Sensor correction integration")
     if independentNoise {
@@ -731,4 +743,337 @@ func deepSkySensorCorrectionRunsThroughAppAndReusesMaster(independentNoise: Bool
     #expect(try Data(contentsOf: URL(fileURLWithPath: finished.master)) == masterBytes)
     #expect(try inputs.map { try Data(contentsOf: $0) } == originals)
     try finished.validate()
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"] != nil)) @MainActor
+func deepSkyDefaultsToUnadjustedPreviewAndReusesMasterForDevelopment() async throws {
+    let cli = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"]))
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("PhotonStackPlain-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let inputs = (0..<3).map { root.appendingPathComponent("light-\($0).fits") }
+    for (i, url) in inputs.enumerated() { try writeDeepSkyTestLight(url, frame: i, bayer: true) }
+    var project = PhotonStackProject(name: "Unadjusted stack")
+    project.addAssets(from: inputs)
+    var settings = DeepSkySettings()
+    settings.values = ["registration.mode": "none", "selection.apply": "off", "selection.measure-stars": "off"]
+    project.deepSkySettings = settings
+    let model = PhotonStackWorkspaceModel(project: project, autosaveEnabled: false,
+        processingService: CLIProcessingService(executableURL: cli), previewDirectory: root.appendingPathComponent("work"))
+    await model.loadDeepSkySchema()
+    let schema = try #require(model.deepSkySchema)
+    #expect(!settings.fieldIsApplicable("develop.brightness", schema: schema))
+    await model.runDeepSkyWorkflow(analyzeOnly: false)
+    try #require(model.errorMessage == nil)
+    let first = try #require(model.deepSkySettings.lastReport)
+    #expect(first.developed.hasSuffix("/stack-preview.tiff"))
+    #expect(model.previewURL?.path == first.developed)
+    let masterURL = URL(fileURLWithPath: first.backgroundMaster)
+    #expect(model.visibleScientificMaster == masterURL)
+    let unchanged = try Data(contentsOf: masterURL)
+    let display = root.appendingPathComponent("canvas.tiff")
+    try await model.makeDeepSkyReviewPreview(input: masterURL, output: display, mode: .neutral, fullPrecision: true)
+    let exported = root.appendingPathComponent("visible.tiff")
+    await model.exportCurrentImage(to: exported)
+    try #require(model.errorMessage == nil, "\(model.errorMessage ?? "")")
+    func pixels(_ file: URL) throws -> Data {
+        let source = try #require(CGImageSourceCreateWithURL(file as CFURL, nil))
+        let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        return try #require(image.dataProvider?.data) as Data
+    }
+    #expect(try pixels(exported) == pixels(display))
+    let metadata = try Data(contentsOf: root.appendingPathComponent("visible.tiff.photonstack.json"))
+    let sidecar = try #require(JSONSerialization.jsonObject(with: metadata) as? [String: Any])
+    #expect(sidecar["source"] as? String == masterURL.path)
+    #expect(sidecar["fitsPreviewMode"] as? String == "neutral")
+    #expect((sidecar["fitsPreview"] as? [String: Any])?["renderVersion"] as? Int == 2)
+    // Reopening a cropped master via Finder and exporting the active
+    // view must use the same transfer as the just-completed stack.
+    let reopened = PhotonStackWorkspaceModel(autosaveEnabled: false,
+        processingService: CLIProcessingService(executableURL: cli),
+        previewDirectory: root.appendingPathComponent("reopened"))
+    reopened.openExternalAssets([masterURL])
+    let reopenedOutput = root.appendingPathComponent("reopened.tiff")
+    await reopened.exportCurrentImage(to: reopenedOutput)
+    try #require(reopened.errorMessage == nil, "\(reopened.errorMessage ?? "")")
+    #expect(try pixels(reopenedOutput) == pixels(display))
+    reopened.fitsMode = .linear
+    let plain = root.appendingPathComponent("plain.tiff")
+    await reopened.exportCurrentImage(to: plain)
+    try #require(reopened.errorMessage == nil, "\(reopened.errorMessage ?? "")")
+    #expect(try pixels(plain) != pixels(display))
+    let scientific = root.appendingPathComponent("scientific.fits")
+    await model.exportCurrentImage(to: scientific)
+    try #require(model.errorMessage == nil, "\(model.errorMessage ?? "")")
+    #expect(try Data(contentsOf: scientific).dropFirst(2880) == unchanged.dropFirst(2880))
+    #expect(try Data(contentsOf: masterURL) == unchanged)
+    model.setDeepSkyValue("on", for: "develop.enabled")
+    // The synthetic field contains one star, below the eight-star calibration minimum.
+    model.setDeepSkyValue("off", for: "develop.stellar-balance")
+    #expect(model.canRefinishDeepSkyMaster)
+    await model.refinishDeepSkyMaster()
+    try #require(model.errorMessage == nil, "\(model.errorMessage ?? "")")
+    let second = try #require(model.deepSkySettings.lastReport)
+    #expect(second.masterSHA256 == first.masterSHA256 && second.masterReused == true)
+    #expect(second.developed.hasSuffix("/developed.tiff"))
+    #expect(model.visibleScientificMaster == nil)
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"] != nil)) @MainActor
+func liveTonePreviewCoalescesAndLeavesOriginalUntilApply() async throws {
+    let cli = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"]))
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("PhotonStackTone-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let input = root.appendingPathComponent("original.fits")
+    try writeDeepSkyTestLight(input, frame: 1, bayer: true)
+    let original = try Data(contentsOf: input)
+    let model = PhotonStackWorkspaceModel(autosaveEnabled: false, processingService: CLIProcessingService(executableURL: cli), previewDirectory: root)
+    model.importAssets(from: [input])
+    let store = DeepSkyReviewPreviewStore()
+    let host = NSHostingView(rootView: VStack {
+        WorkspaceFITSPreview(model: model, previews: store, curves: model.interactiveCurve, input: input,
+                             magnification: .constant(1), fitToWindow: .constant(false))
+        TonePreviewStatus(preview: model.liveTone, model: model)
+    }.frame(width: 300, height: 250))
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 250), styleMask: .borderless,
+                          backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = host
+    defer { window.contentView = nil; window.close() }
+    func showsFrame(_ view: NSView, _ image: CGImage) -> Bool {
+        if (view as? NativePreviewImageView)?.displayedPixels === image { return true }
+        return view.subviews.contains { showsFrame($0, image) }
+    }
+    func settled() async throws -> Data {
+        for _ in 0..<500 where model.liveTone.busy { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!model.liveTone.busy)
+        #expect(model.liveTone.error == nil)
+        let image = try #require(model.interactiveCurve.frame?.image)
+        #expect(model.interactiveCurve.frame?.sourceSize == CGSize(width: 64, height: 64))
+        for _ in 0..<100 {
+            host.layoutSubtreeIfNeeded()
+            if showsFrame(host, image) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(showsFrame(host, image))
+        return try #require(image.dataProvider?.data) as Data
+    }
+    model.liveTone.request(.stretch(0.1), model: model)
+    let low = try await settled()
+    for n in 11...50 { model.liveTone.request(.stretch(Double(n)/100), model: model) }
+    let high = try await settled()
+    #expect(low != high)
+    let reference = try await EngineTonePreview().frame(input: input, settings: .stretch(0.5)).image
+    #expect(high == reference.dataProvider?.data as Data?)
+    model.liveTone.request(.background(grid: true, divide: false, strength: 0.35, preserve: true, protect: true), model: model)
+    _ = try await settled()
+    model.liveTone.request(.normalize(target: 0.25, scale: 1), model: model)
+    _ = try await settled()
+    var settings = AstroDevelopSettings()
+    model.liveTone.request(.develop(settings), model: model)
+    for _ in 0..<500 where model.liveTone.busy { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(model.liveTone.error != nil)
+    #expect(model.interactiveCurve.frame == nil)
+    settings.stellarBalance = false
+    model.liveTone.request(.develop(settings), model: model)
+    let dark = try await settled()
+    settings.background = 0.11
+    model.liveTone.request(.develop(settings), model: model)
+    let bright = try await settled()
+    #expect(bright != dark)
+    settings.brightness = 2.2
+    model.liveTone.request(.develop(settings), model: model)
+    let adjusted = try await settled()
+    let fresh = try await EngineTonePreview().frame(input: input, settings: .develop(settings)).image
+    #expect(adjusted == fresh.dataProvider?.data as Data?)
+    #expect(model.project.editGraph.operations.isEmpty)
+    #expect(model.currentInputURL == input)
+    model.liveTone.request(.stretch(0.22), model: model)
+    #expect(model.cancelCurvePreview())
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(model.interactiveCurve.frame == nil)
+    await model.astroDevelopPreview(settings: settings)
+    #expect(model.project.editGraph.operations.count == 1)
+    #expect(model.project.editGraph.operations.last?.parameters["background"] == "0.11")
+    let applied = try #require(model.previewURL)
+    let source = try #require(CGImageSourceCreateWithURL(applied as CFURL, nil))
+    let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+    let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+    let context = try #require(CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8,
+        bytesPerRow: 256, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    context.draw(image, in: CGRect(x: 0, y: 0, width: 64, height: 64))
+    let bytes = Data(bytes: try #require(context.data), count: 64 * 64 * 4)
+    let maximumDifference = zip(bytes, adjusted).map { abs(Int($0) - Int($1)) }.max() ?? 256
+    #expect(maximumDifference <= 2)
+    #expect(try Data(contentsOf: input) == original)
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["PHOTONSTACK_TONE_FITS"] != nil))
+func liveTonePreviewRealFrameTiming() async throws {
+    let paths = try #require(ProcessInfo.processInfo.environment["PHOTONSTACK_TONE_FITS"])
+    for path in paths.split(separator: "|") {
+        let url = URL(fileURLWithPath: String(path))
+        let renderer = EngineTonePreview()
+        for develop in [true, false] {
+            let clock = ContinuousClock()
+            let start = clock.now
+            var elapsed = Duration.zero
+            var first: CGImage?
+            for step in 0...10 {
+                var s = AstroDevelopSettings()
+                s.background = 0.02 + Double(step) * 0.009
+                let frame = try await renderer.frame(input: url, settings: develop ? .develop(s) : .stretch(s.background * 4)).image
+                if step == 0 { first = frame; elapsed = start.duration(to: clock.now) }
+                if step == 10 {
+                    #expect(first?.dataProvider?.data as Data? != frame.dataProvider?.data as Data?)
+                    print("ToneTiming", url.path, develop, frame.width, frame.height, elapsed, (start.duration(to: clock.now) - elapsed) / 10)
+                }
+            }
+        }
+    }
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"] != nil)) @MainActor
+func liveToneCanvasKeepsPanThroughPreviewCancelAndApply() async throws {
+    let cli = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"]))
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("PhotonStackPan-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let input: URL
+    if let path = ProcessInfo.processInfo.environment["PHOTONSTACK_PAN_FITS"] {
+        input = URL(fileURLWithPath: path)
+    } else {
+        input = root.appendingPathComponent("light.fits")
+        try writeDeepSkyTestLight(input, frame: 1, bayer: true)
+    }
+    let model = PhotonStackWorkspaceModel(autosaveEnabled: false, processingService: CLIProcessingService(executableURL: cli), previewDirectory: root)
+    model.importAssets(from: [input])
+    let host = NSHostingView(rootView: PhotonStackPreview(model: model).frame(width: 210, height: 190))
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 210, height: 190), styleMask: .borderless,
+                          backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = host
+    defer { window.contentView = nil; window.close() }
+    func canvas(_ view: NSView) -> NativePreviewScrollView? {
+        if let scroll = view as? NativePreviewScrollView { return scroll }
+        for child in view.subviews {
+            if let scroll = canvas(child) { return scroll }
+        }
+        return nil
+    }
+    func loaded() async throws -> NativePreviewScrollView {
+        for _ in 0..<1000 {
+            try await Task.sleep(for: .milliseconds(10))
+            host.layoutSubtreeIfNeeded()
+            if let scroll = canvas(host), (scroll.documentView as? NativePreviewImageView)?.displayedPixels != nil {
+                return scroll
+            }
+        }
+        throw CancellationError()
+    }
+    let scroll = try await loaded()
+    let zoom = 8 / NativeImagePreview.Coordinator.backingScale(for: scroll)
+    scroll.magnification = zoom
+    scroll.userMagnificationChanged?(zoom)
+    try await Task.sleep(for: .milliseconds(120))
+    let size = try #require(scroll.documentView?.frame.size)
+    scroll.contentView.scroll(to: NSPoint(x: floor(size.width * 0.16), y: floor(size.height * 0.21)))
+    scroll.reflectScrolledClipView(scroll.contentView)
+    let start = scroll.contentView.bounds
+    #expect(start.minX > 0 && start.minY > 0)
+    func verify(_ stage: String) async throws {
+        for _ in 0..<3000 where model.liveTone.busy { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(model.liveTone.error == nil)
+        try await Task.sleep(for: .milliseconds(120))
+        let current = try await loaded()
+        #expect(current.documentView?.frame.size == size)
+        #expect(current === scroll, "\(stage)")
+        #expect(abs(current.magnification - zoom) < 0.001, "\(stage)")
+        let bounds = current.contentView.bounds
+        #expect(abs(bounds.midX - start.midX) < 0.25 && abs(bounds.midY - start.midY) < 0.25, "\(stage): \(bounds) vs \(start)")
+    }
+    var settings = AstroDevelopSettings()
+    settings.stellarBalance = false
+    for brightness in [0.8, 1.2, 1.7] {
+        settings.brightness = brightness
+        model.liveTone.request(.develop(settings), model: model)
+        try await verify("preview")
+    }
+    model.liveTone.cancel(model)
+    try await verify("cancel")
+    model.liveTone.request(.develop(settings), model: model)
+    try await verify("reopen")
+    await model.astroDevelopPreview(settings: settings)
+    #expect(model.previewURL?.pathExtension == "tiff")
+    try await verify("apply")
+}
+
+@Test(arguments: [false, true]) @MainActor
+func previewGenerationChangesAtPreservedModificationDate(atomic: Bool) async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let input = dir.appendingPathComponent("science.fits")
+    let model = PhotonStackWorkspaceModel(autosaveEnabled: false,
+        processingService: CLIProcessingService(executableURL: URL(fileURLWithPath: "/unused")), previewDirectory: dir)
+    let shared = EngineTonePreview()
+    func frame(_ renderer: EngineTonePreview) async throws -> Data {
+        let image = try await renderer.frame(input: input, settings: .stretch(0.3)).image
+        return try #require(image.dataProvider?.data) as Data
+    }
+    func replace(_ frame: Int) throws {
+        let source = dir.appendingPathComponent("next.fits")
+        try writeDeepSkyTestLight(source, frame: frame)
+        try Data(contentsOf: source).write(to: input, options: atomic ? .atomic : [])
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_100)], ofItemAtPath: input.path)
+    }
+    func key() -> URL { model.makeCachedPreviewOutput(prefix: "revision", input: input, parameters: [:]) }
+    try replace(1)
+    let previous = key()
+    #expect(previous == key())
+    let before = try await frame(shared)
+    try replace(4)
+    #expect(previous != key())
+    let expected = try await frame(EngineTonePreview())
+    #expect(before != expected)
+    #expect(try await frame(shared) == expected)
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"] != nil)) @MainActor
+func concurrentReviewObserversShareOneRender() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let input = root.appendingPathComponent("frame.fits")
+    try writeDeepSkyTestLight(input, frame: 3, bayer: true)
+    let cli = try #require(ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"])
+    let tool = root.appendingPathComponent("renderer")
+    try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("worker"), withDestinationURL: URL(fileURLWithPath: cli))
+    let script = """
+    #!/bin/sh
+    echo started >> calls
+    sleep 0.15
+    exec ./worker "$@"
+    """
+    try script.write(to: tool, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+    let store = DeepSkyReviewPreviewStore(byteLimit: 1)
+    let service = CLIProcessingService(executableURL: tool, workingDirectoryURL: root)
+    let model = PhotonStackWorkspaceModel(autosaveEnabled: false, processingService: service, previewDirectory: root)
+    let first = Task { try await store.load(input.path, model: model) }
+    let second = Task { try await store.load(input.path, model: model) }
+    let others = (0..<6).map { _ in Task { try await store.load(input.path, model: model) } }
+    try await Task.sleep(for: .milliseconds(60))
+    first.cancel()
+    do { _ = try await first.value; Issue.record("Cancelled observer returned a frame") } catch is CancellationError {}
+    let url = try await second.value
+    for task in others { #expect(try await task.value == url) }
+    #expect(try String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8) == "started\n")
+    #expect(store.cachedURL(input.path, model: model) == url)
+    let other = root.appendingPathComponent("other.fits")
+    try writeDeepSkyTestLight(other, frame: 4, bayer: true)
+    let next = try await store.load(other.path, model: model)
+    #expect(store.cachedURL(input.path, model: model) == nil)
+    #expect(store.cachedURL(other.path, model: model) == next)
 }

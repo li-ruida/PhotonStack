@@ -56,31 +56,98 @@ struct AdjustmentsInspectorSection: View {
                 Text(chinese ? "请选择可读取的图像或图像图层。" : "Select an available image or image layer.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if selectedTab != .basic {
-                PhotoDraftNotice(draft: photoDraft, chinese: chinese) { selectedTab = .basic }
+            if let tool = model.pendingTool, !isEditing(tool) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(model.pendingAdjustmentMessage)
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button(chinese ? "继续调整" : "Resume") { resume(tool) }
+                            .accessibilityIdentifier("finish.resume")
+                        Button(chinese ? "放弃试调" : "Discard draft", role: .destructive) { model.discardPendingAdjustment() }
+                            .accessibilityIdentifier("finish.discard")
+                    }
+                }
+                .disabled(!model.canModifyWorkspaceProducts)
             }
             selectedContent
-                .disabled(selectedTab != .advanced &&
-                          (!model.canModifyProcessingConfiguration || !model.canProcessCurrentInput || model.editGraphNeedsReplay))
+                .disabled((model.pendingTool.map { !isEditing($0) } ?? false) ||
+                          (selectedTab != .advanced && (!model.canModifyProcessingConfiguration ||
+                          !model.canProcessCurrentInput || model.editGraphNeedsReplay)))
                 .help(model.canModifyProcessingConfiguration
                       ? (model.editGraphNeedsReplay ? (chinese ? "请先重放编辑历史" : "Replay the edit history first")
                          : (chinese ? "调整当前图像" : "Adjust the current image"))
                       : (chinese ? "任务进行中" : "A task is running"))
         }
         .controlSize(.small)
+        .onChange(of: model.adjustmentTarget, initial: true) { _, _ in
+            if let tool = model.pendingTool, model.adjustments.current?.target == model.adjustmentTarget {
+                resume(tool)
+            }
+        }
+    }
 
+    private func isEditing(_ tool: AdjustmentTool) -> Bool {
+        switch tool {
+        case .photo: selectedTab == .basic
+        case .curve: selectedTab == .curves
+        case .stretch: selectedTab == .detail && detailTool == .stretch
+        case .develop: (selectedTab == .basic && model.fitsReviewSource != nil) ||
+            (selectedTab == .advanced && advanced.tool == .finishing)
+        case .background: selectedTab == .advanced && advanced.tool == .background
+        case .normalize: selectedTab == .advanced && advanced.tool == .normalize
+        }
+    }
+
+    private func resume(_ tool: AdjustmentTool) {
+        switch tool {
+        case .photo: selectedTab = .basic
+        case .curve: selectedTab = .curves
+        case .stretch: detailTool = .stretch; selectedTab = .detail
+        case .develop:
+            if model.fitsReviewSource != nil { selectedTab = .basic }
+            else { advanced.tool = .finishing; selectedTab = .advanced }
+        case .background:
+            if case let .tone(.background(grid, divide, strength, preserve, protect)) = model.adjustments.current?.values {
+                advanced.backgroundModel = grid ? "grid" : "global"
+                advanced.backgroundMode = divide ? "divide" : "subtract"
+                advanced.backgroundStrength = strength
+                advanced.preserveBackgroundBrightness = preserve
+                advanced.protectBrightBackgroundTargets = protect
+            }
+            advanced.tool = .background
+            selectedTab = .advanced
+        case .normalize:
+            if case let .tone(.normalize(target, scale)) = model.adjustments.current?.values {
+                advanced.targetBackground = target
+                advanced.targetScale = scale
+            }
+            advanced.tool = .normalize
+            selectedTab = .advanced
+        }
     }
 
     @ViewBuilder
     private var selectedContent: some View {
         switch selectedTab {
         case .basic:
-            if let input = model.currentInputURL {
+            if let source = model.fitsReviewSource {
+                FITSReviewEditingControl(model: model, source: source, offerCalibration: true)
+                Divider()
+                Text(chinese ? "从 FITS 重新显影" : "Develop from FITS")
+                    .font(.callout.weight(.medium))
+                AstroDevelopControl(model: model).id(model.adjustmentTarget)
+                GeneralizedStretchControl(model: model)
+            } else if let input = model.currentInputURL {
+                SkyFinishingMenu(model: model)
                 PhotoAdjustmentEditor(model: model, input: input, draft: photoDraft)
                     .id(input)
             }
         case .curves:
-            HistogramCurvesSection(model: model, parameters: $parameters)
+            if let source = model.fitsReviewSource {
+                FITSReviewEditingControl(model: model, source: source)
+            } else {
+                HistogramCurvesSection(model: model, parameters: $parameters)
+            }
         case .detail:
             ParametersSection(parameters: $parameters, model: model, tool: $detailTool)
         case .advanced:
@@ -138,54 +205,68 @@ private struct ParametersSection: View {
             Picker(model.language == .simplifiedChinese ? "工具" : "Tool", selection: $tool) {
                 ForEach(DetailTool.allCases, id: \.self) { Text(model.localized($0.name)).tag($0) }
             }
-            switch tool {
-            case .stretch:
-                ParameterSlider(title: model.localized(.targetBackground), value: $parameters.stretchTargetBackground, range: 0.05...0.65,
-                                resetValue: defaults.stretchTargetBackground, resetLabel: resetLabel)
-                    .accessibilityIdentifier("parameters.stretch-target")
-            case .denoise:
-                ParameterSlider(title: model.localized(.denoiseParameter), value: $parameters.denoiseAmount, range: 0...1,
-                                resetValue: defaults.denoiseAmount, resetLabel: resetLabel)
-                ParameterSlider(title: model.localized(.chromaDenoiseParameter), value: $parameters.denoiseChromaAmount, range: 0...1,
-                                resetValue: defaults.denoiseChromaAmount, resetLabel: resetLabel)
-                Stepper("\(model.localized(.denoiseRadius))  \(parameters.denoiseRadius)", value: $parameters.denoiseRadius, in: 1...8)
-            case .sharpen:
-                ParameterSlider(title: model.localized(.sharpenParameter), value: $parameters.sharpenAmount, range: 0...1,
-                                resetValue: defaults.sharpenAmount, resetLabel: resetLabel)
-                Stepper("\(model.localized(.sharpenRadius))  \(parameters.sharpenRadius)", value: $parameters.sharpenRadius, in: 1...8)
-            case .contrast:
-                ParameterSlider(title: model.localized(.localContrast), value: $parameters.localContrastAmount, range: 0...1,
-                                resetValue: defaults.localContrastAmount, resetLabel: resetLabel)
-                Stepper("\(model.localized(.contrastRadius))  \(parameters.localContrastRadius)", value: $parameters.localContrastRadius, in: 1...64)
-            case .stars:
-                ParameterSlider(title: model.localized(.starReduction), value: $parameters.starReductionAmount, range: 0...1,
-                                resetValue: defaults.starReductionAmount, resetLabel: resetLabel)
-                Toggle(model.localized(.profileAwareStars), isOn: $parameters.profileAwareStarReduction)
-                Toggle(model.localized(.edgeAwareStars), isOn: $parameters.edgeAwareStarReduction)
-            case .coma:
-                ParameterSlider(title: model.localized(.comaReduction), value: $parameters.comaReductionAmount, range: 0...1,
-                                resetValue: defaults.comaReductionAmount, resetLabel: resetLabel)
-                Stepper("\(model.localized(.comaRadius))  \(parameters.comaReductionRadius)", value: $parameters.comaReductionRadius, in: 2...16)
-                ParameterSlider(title: model.localized(.comaEccentricity), value: $parameters.comaReductionEccentricity, range: 0.1...0.9,
-                                resetValue: defaults.comaReductionEccentricity, resetLabel: resetLabel)
-                Toggle(model.localized(.edgeAwareComa), isOn: $parameters.edgeAwareComaReduction)
+            if let source = model.fitsReviewSource, tool != .stretch {
+                FITSReviewEditingControl(model: model, source: source)
+            } else {
+                detailControls
             }
-            Button(model.language == .simplifiedChinese ? "应用" + model.localized(tool.name) : "Apply " + model.localized(tool.name)) {
-                switch tool {
-                case .stretch: model.startAutoStretchPreview()
-                case .denoise: model.startDenoisePreview()
-                case .sharpen: model.startSharpenPreview()
-                case .contrast: model.startLocalContrastPreview()
-                case .stars: model.startReduceStarsPreview()
-                case .coma: model.startReduceComaPreview()
-                }
-            }
-            .buttonStyle(.bordered)
-            .accessibilityIdentifier("finish.apply-detail")
-            Divider()
-            Stepper("\(model.localized(.previewWidth))  \(parameters.previewWidth) px", value: $parameters.previewWidth, in: 320...4096, step: 256)
         }
         .monospacedDigit()
+    }
+
+    @ViewBuilder private var detailControls: some View {
+        switch tool {
+        case .stretch:
+            ParameterSlider(title: model.localized(.targetBackground), value: Binding(
+                get: { parameters.stretchTargetBackground },
+                set: { value in
+                    parameters.stretchTargetBackground = value
+                    model.liveTone.request(.stretch(value), model: model)
+                }), range: 0.05...0.65, continuous: true,
+                            resetValue: defaults.stretchTargetBackground, resetLabel: resetLabel)
+                .accessibilityIdentifier("parameters.stretch-target")
+            TonePreviewStatus(preview: model.liveTone, model: model)
+        case .denoise:
+            ParameterSlider(title: model.localized(.denoiseParameter), value: $parameters.denoiseAmount, range: 0...1,
+                            resetValue: defaults.denoiseAmount, resetLabel: resetLabel)
+            ParameterSlider(title: model.localized(.chromaDenoiseParameter), value: $parameters.denoiseChromaAmount, range: 0...1,
+                            resetValue: defaults.denoiseChromaAmount, resetLabel: resetLabel)
+            Stepper("\(model.localized(.denoiseRadius))  \(parameters.denoiseRadius)", value: $parameters.denoiseRadius, in: 1...8)
+        case .sharpen:
+            ParameterSlider(title: model.localized(.sharpenParameter), value: $parameters.sharpenAmount, range: 0...1,
+                            resetValue: defaults.sharpenAmount, resetLabel: resetLabel)
+            Stepper("\(model.localized(.sharpenRadius))  \(parameters.sharpenRadius)", value: $parameters.sharpenRadius, in: 1...8)
+        case .contrast:
+            ParameterSlider(title: model.localized(.localContrast), value: $parameters.localContrastAmount, range: 0...1,
+                            resetValue: defaults.localContrastAmount, resetLabel: resetLabel)
+            Stepper("\(model.localized(.contrastRadius))  \(parameters.localContrastRadius)", value: $parameters.localContrastRadius, in: 1...64)
+        case .stars:
+            ParameterSlider(title: model.localized(.starReduction), value: $parameters.starReductionAmount, range: 0...1,
+                            resetValue: defaults.starReductionAmount, resetLabel: resetLabel)
+            Toggle(model.localized(.profileAwareStars), isOn: $parameters.profileAwareStarReduction)
+            Toggle(model.localized(.edgeAwareStars), isOn: $parameters.edgeAwareStarReduction)
+        case .coma:
+            ParameterSlider(title: model.localized(.comaReduction), value: $parameters.comaReductionAmount, range: 0...1,
+                            resetValue: defaults.comaReductionAmount, resetLabel: resetLabel)
+            Stepper("\(model.localized(.comaRadius))  \(parameters.comaReductionRadius)", value: $parameters.comaReductionRadius, in: 2...16)
+            ParameterSlider(title: model.localized(.comaEccentricity), value: $parameters.comaReductionEccentricity, range: 0.1...0.9,
+                            resetValue: defaults.comaReductionEccentricity, resetLabel: resetLabel)
+            Toggle(model.localized(.edgeAwareComa), isOn: $parameters.edgeAwareComaReduction)
+        }
+        Button(model.language == .simplifiedChinese ? "应用" + model.localized(tool.name) : "Apply " + model.localized(tool.name)) {
+            switch tool {
+            case .stretch: model.startAutoStretchPreview()
+            case .denoise: model.startDenoisePreview()
+            case .sharpen: model.startSharpenPreview()
+            case .contrast: model.startLocalContrastPreview()
+            case .stars: model.startReduceStarsPreview()
+            case .coma: model.startReduceComaPreview()
+            }
+        }
+        .buttonStyle(.bordered)
+        .accessibilityIdentifier("finish.apply-detail")
+        Divider()
+        Stepper("\(model.localized(.previewWidth))  \(parameters.previewWidth) px", value: $parameters.previewWidth, in: 320...4096, step: 256)
     }
 }
 
@@ -205,9 +286,6 @@ private struct HistogramCurvesSection: View {
                     .fixedSize(horizontal: true, vertical: false)
                 channelPicker.pickerStyle(.menu)
             }
-            .onChange(of: parameters.curveChannel) { _, _ in
-                model.startCurvePreview()
-            }
 
             CurveEditorView(
                 model: model,
@@ -218,12 +296,7 @@ private struct HistogramCurvesSection: View {
                 .frame(height: 156)
 
             HStack(spacing: 8) {
-                if let selectedPoint = parameters.curveEditorPoints.first(where: { $0.id == selectedCurvePointID }) {
-                    Text("x \(selectedPoint.input, format: .number.precision(.fractionLength(3)))")
-                    Text("y \(selectedPoint.output, format: .number.precision(.fractionLength(3)))")
-                } else {
-                    Text(model.localized(.addCurvePoint))
-                }
+                CurvePointFields(model: model, parameters: $parameters, selection: $selectedCurvePointID)
 
                 Spacer()
 
@@ -388,7 +461,9 @@ private struct HistogramCurvesSection: View {
     }
 
     private var channelPicker: some View {
-        Picker(model.localized(.curveChannel), selection: $parameters.curveChannel) {
+        Picker(model.localized(.curveChannel), selection: Binding(
+            get: { parameters.curveChannel },
+            set: { parameters.curveChannel = $0; model.startCurvePreview() })) {
             ForEach(CurveChannel.allCases) { channel in
                 Text(model.curveChannelName(channel)).tag(channel)
             }
@@ -412,13 +487,61 @@ private struct HistogramCurvesSection: View {
 
     private var resetCurveButton: some View {
         Button {
-            model.resetCurveEditor()
+            model.resetCurveControlPoints()
             selectedCurvePointID = parameters.curveEditorPoints[1].id
         } label: {
-            Label(model.localized(.resetAction), systemImage: "arrow.counterclockwise")
+            Label(model.localized(.resetCurvePoints), systemImage: "arrow.counterclockwise")
                 .labelStyle(.iconOnly)
         }
-        .help(model.localized(.resetAction))
+        .help(model.localized(.resetCurvePoints))
+    }
+}
+
+/// The selected point can be moved precisely without a mouse. Submit through
+/// the same normalization and pending-preview path as a handle drag.
+private struct CurvePointFields: View {
+    @ObservedObject var model: PhotonStackWorkspaceModel
+    @Binding var parameters: ProcessingParameters
+    @Binding var selection: CurveEditorPoint.ID?
+    private var zh: Bool { model.language == .simplifiedChinese }
+
+    var body: some View {
+        let points = parameters.curveEditorPoints
+        if let point = points.first(where: { $0.id == selection }) ?? points.dropFirst().first ?? points.first {
+            Picker(zh ? "控制点" : "Point", selection: Binding(get: { point.id }, set: { selection = $0 })) {
+                ForEach(Array(points.enumerated()), id: \.element.id) { index, item in
+                    Text("#\(index + 1)").tag(item.id)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 52)
+            .accessibilityIdentifier("finish.curve.point")
+            .onChange(of: point.id, initial: true) { _, id in selection = id }
+            coordinate(.input, point: point)
+            coordinate(.output, point: point)
+        }
+    }
+
+    private enum Axis { case input, output }
+    private func coordinate(_ axis: Axis, point: CurveEditorPoint) -> some View {
+        let title = axis == .input ? (zh ? "输入" : "Input") : (zh ? "输出" : "Output")
+        let field = Binding<Double>(get: { axis == .input ? point.input : point.output }, set: { value in
+            guard value.isFinite, let current = parameters.curveEditorPoints.first(where: { $0.id == point.id }) else { return }
+            let value = min(max(value, 0), 1)
+            parameters.updateCurvePoint(current.id, input: axis == .input ? value : current.input,
+                                        output: axis == .output ? value : current.output)
+            selection = current.id
+            model.startCurvePreview()
+        })
+        return HStack(spacing: 3) {
+            Text(axis == .input ? "x" : "y")
+            TextField(title, value: field, format: .number.precision(.fractionLength(0...4)))
+                .textFieldStyle(.roundedBorder)
+                .frame(minWidth: 42)
+                .accessibilityLabel(title)
+                .accessibilityIdentifier(axis == .input ? "finish.curve.x" : "finish.curve.y")
+        }
+        .help(title + " · 0–1")
     }
 }
 
@@ -559,9 +682,6 @@ private struct CurveEditorView: View {
                 return
             }
             syncDraftPoints()
-        }
-        .onDisappear {
-            model.cancelCurvePreview()
         }
     }
 
@@ -716,5 +836,79 @@ private struct CurveEditorView: View {
         let dx = point.input - input
         let dy = point.output - output
         return dx * dx + dy * dy
+    }
+}
+
+/// The cached canvas TIFF may be 8-bit and is never the source for edits.
+struct FITSReviewEditingControl: View {
+    @ObservedObject var model: PhotonStackWorkspaceModel
+    let source: URL
+    var offerCalibration = false
+    private var chinese: Bool { model.language == .simplifiedChinese }
+    private var colorAction: SpectralFinishingAction {
+        guard model.canvas.displayedFITSReview?.input == source.path else { return .none }
+        let appearance = model.canvas.reviews.cachedAppearance(source, model: model, mode: model.fitsReviewMode(for: source))
+        return SpectralFinishingAction(appearance: appearance)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(source.lastPathComponent).font(.callout.weight(.medium))
+                .lineLimit(1).truncationMode(.middle).help(source.path)
+            let action = colorAction
+            if offerCalibration && action == .offerCalibration {
+                SpectralCalibrationControl(model: model)
+                Text(chinese ? "可选。用设备响应和恒星光谱校准星色，需要已定位的线性 RGB 母片。"
+                    : "Optional. Calibrate star colors from your system response and stellar spectra using a solved linear RGB master.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Divider()
+            }
+            if action == .continueEditing {
+                Label(chinese ? "已应用 SPCC 星色校准" : "SPCC star colors applied", systemImage: "checkmark.circle")
+                    .font(.callout.weight(.medium))
+                    .accessibilityIdentifier("finish.fits.spectral")
+                Text(chinese ? "用当前星色创建全分辨率 16 位 TIFF 副本，继续调色。校准后的线性 FITS 保持不变。"
+                    : "Keep these star colors in a full-resolution 16-bit TIFF for further grading. The calibrated linear FITS stays intact.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(chinese ? "按当前显示效果创建全分辨率 16 位 TIFF 副本，再调整色彩、曲线和细节。原始 FITS 保持不变。"
+                    : "Keep this appearance in a full-resolution 16-bit TIFF for color, curves and detail edits. The source FITS stays intact.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            FITSReviewCopyButton(model: model, tone: model.liveTone, chinese: chinese)
+                .id(source)
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+private struct FITSReviewCopyButton: View {
+    @ObservedObject var model: PhotonStackWorkspaceModel
+    @ObservedObject var tone: LiveTonePreview
+    let chinese: Bool
+    @State private var trimCoverage = false
+
+    var body: some View {
+        let canTrim = model.canTrimFITSReview
+        if canTrim {
+            Toggle(chinese ? "裁去覆盖不足的边缘" : "Trim incomplete coverage", isOn: $trimCoverage)
+                .help(chinese ? "在副本中保留完全覆盖的最大矩形，可能裁掉部分有效画面。" :
+                    "Keep the largest fully covered rectangle in the copy. This may exclude some valid pixels.")
+                .accessibilityIdentifier("finish.fits.trim-coverage")
+        }
+        Button {
+            let crop = canTrim && trimCoverage
+            model.launch { await model.createFITSReviewCopy(trimCoverage: crop) }
+        } label: {
+            Label(chinese ? "按当前预览开始后期" : "Edit from current preview", systemImage: "doc.on.doc")
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(tone.active || !model.canCreateFITSReviewCopy)
+        .accessibilityIdentifier("finish.fits.create-copy")
+        if tone.active {
+            Text(chinese ? "请先应用或取消实时预览。" : "Apply or cancel the live preview first.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
     }
 }

@@ -1,5 +1,6 @@
 #include "photonstack/Storage/FrameTileReader.hpp"
 #include <algorithm>
+#include "photonstack/StageProfile.hpp"
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -14,7 +15,23 @@
 
 namespace photonstack::storage {
 namespace {
+// Avoid the full stage profiler's mutex and CPU sampling in the inner
+// block loop. Only benchmark runs pay for a clock read or atomic increment.
 struct File {
+    using Clock = std::chrono::steady_clock;
+    static std::uint64_t nanos(Clock::time_point start) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+    }
+    bool read(std::size_t offset, char* to, std::size_t bytes) {
+        auto* profile = detail::currentStage.profile;
+        if (!profile) return transfer(offset, to, bytes);
+        const auto start = Clock::now();
+        const auto ok = transfer(offset, to, bytes);
+        profile->io.readNanos += nanos(start);
+        ++profile->io.readCalls;
+        if (ok) profile->io.readBytes += bytes;
+        return ok;
+    }
 #if defined(__unix__) || defined(__APPLE__)
     int handle = -1;
     ~File() { if (handle >= 0) ::close(handle); }
@@ -27,7 +44,7 @@ struct File {
 #endif
         return handle >= 0;
     }
-    bool read(std::size_t offset, char* to, std::size_t bytes) {
+    bool transfer(std::size_t offset, char* to, std::size_t bytes) {
         std::size_t done = 0;
         while (done < bytes) {
             const auto n = ::pread(handle, to + done, std::min<std::size_t>(bytes - done, 1U << 30),
@@ -43,7 +60,7 @@ struct File {
         stream.open(path, std::ios::binary);
         return bool(stream);
     }
-    bool read(std::size_t offset, char* to, std::size_t bytes) {
+    bool transfer(std::size_t offset, char* to, std::size_t bytes) {
         return bool(stream.seekg(std::streamoff(offset)).read(to, std::streamsize(bytes)));
     }
 #endif
@@ -116,7 +133,7 @@ FrameTileReader::FrameTileReader(std::vector<FrameSource> frames, std::size_t sa
 FrameTileReader::~FrameTileReader() = default;
 std::size_t FrameTileReader::bufferedBytes() const { return impl_->allocated; }
 
-bool FrameTileReader::read(std::size_t frame, std::size_t first, std::span<float> destination) {
+bool FrameTileReader::read(std::size_t frame, std::size_t first, std::span<float> destination, Scratch& scratch) {
     auto& state = *impl_;
     if (frame >= state.sources.size() || first > state.samples || destination.size() > state.samples - first)
         return false;
@@ -131,11 +148,15 @@ bool FrameTileReader::read(std::size_t frame, std::size_t first, std::span<float
     const auto offset = first * sizeof(float), bytes = destination.size_bytes();
     const auto inWindow = offset - window.first;
     if (offset >= window.first && inWindow < window.bytes && bytes <= window.bytes - inWindow) {
+        if (auto* p = detail::currentStage.profile) ++p->io.windowHits;
         std::memcpy(destination.data(), window.data + inWindow, bytes);
         return true;
     }
     File temporary;
-    if (!window.file && !temporary.open(source.path, state.sources.size() >= 64)) return false;
+    if (!window.file) {
+        if (!temporary.open(source.path, state.sources.size() >= 64)) return false;
+        if (auto* p = detail::currentStage.profile) ++p->io.reopenedFiles;
+    }
     auto& file = window.file ? *window.file : temporary;
     if (source.packed) {
         const auto& offsets = source.packed->offsets;
@@ -143,14 +164,14 @@ bool FrameTileReader::read(std::size_t frame, std::size_t first, std::span<float
         if (offsets.size() != 2 + (state.samples - 1) / block || offsets.front() != 0) return false;
         // The retained window is optional. Under pressure the reader can
         // still serve a strip with one transient block per active worker.
-        std::unique_ptr<float[]> temporaryBlock;
+        const bool buffered = state.windowBytes >= block * sizeof(float);
         float* decoded = nullptr;
-        if (state.windowBytes >= block * sizeof(float)) decoded = reinterpret_cast<float*>(window.data);
+        if (buffered) decoded = reinterpret_cast<float*>(window.data);
         else {
-            temporaryBlock = std::make_unique_for_overwrite<float[]>(block);
-            decoded = temporaryBlock.get();
+            if (!scratch.decoded) scratch.decoded = std::make_unique_for_overwrite<float[]>(block);
+            decoded = scratch.decoded.get();
         }
-        std::unique_ptr<char[]> encoded;
+        auto& encoded = scratch.encoded;
         while (!destination.empty()) {
             const auto index = first / block;
             const auto start = index * block;
@@ -162,9 +183,12 @@ bool FrameTileReader::read(std::size_t frame, std::size_t first, std::span<float
                 const auto length = offsets[index + 1] - offsets[index];
                 if (length > samples * sizeof(float)) return false;
                 if (!encoded) encoded = std::make_unique_for_overwrite<char[]>(block * sizeof(float));
-                if (!file.read(offsets[index], encoded.get(), length) ||
-                    !PackedFrame::decode({encoded.get(), length}, {decoded, samples})) return false;
-                if (!temporaryBlock) {
+                if (!file.read(offsets[index], encoded.get(), length)) return false;
+                auto* profile = detail::currentStage.profile;
+                const auto startDecode = profile ? File::Clock::now() : File::Clock::time_point{};
+                if (!PackedFrame::decode({encoded.get(), length}, {decoded, samples})) return false;
+                if (profile) profile->io.unpackNanos += File::nanos(startDecode);
+                if (buffered) {
                     window.first = start * sizeof(float);
                     window.bytes = samples * sizeof(float);
                 }

@@ -3,6 +3,18 @@ import PhotonStackAppCore
 import PhotonStackProcessing
 
 extension PhotonStackWorkspaceModel {
+    func importWelcomeAssets(_ urls: [URL], mosaic: Bool) -> Bool {
+        guard !urls.isEmpty, project.assets.isEmpty, canImportAssetsImmediately else { return false }
+        let previous = project.mosaicWorkflow
+        project.mosaicWorkflow = mosaic
+        guard importAssets(from: urls) else {
+            project.mosaicWorkflow = previous
+            return false
+        }
+        if mosaic && parameters.mosaicAlignment == .manual { parameters.mosaicAlignment = .auto }
+        return true
+    }
+
     public var canImportAssetsImmediately: Bool {
         activeTask == nil &&
             batchTask == nil &&
@@ -166,18 +178,43 @@ extension PhotonStackWorkspaceModel {
         return true
     }
 
+    // Finder opens the requested image even if it is already in the library.
+    // Regular imports intentionally keep the current preview.
+    func openExternalAssets(_ urls: [URL]) {
+        importAssets(from: urls)
+        guard let first = urls.first,
+              !urls.contains(where: { $0.pathExtension.lowercased() == ProjectRepository.packageExtension })
+        else { return }
+        if canImportAssetsImmediately {
+            showExternalAsset(first)
+        } else if !pendingAssetImportURLs.isEmpty {
+            pendingExternalSelection = first
+        }
+    }
+
+    private func showExternalAsset(_ url: URL) {
+        let path = PhotonStackProject.assetIdentityPath(for: url)
+        guard let asset = project.assets.first(where: {
+            PhotonStackProject.assetIdentityPath(for: $0.originalURL) == path
+        }), selectedAssetID != asset.id || previewURL != asset.originalURL else { return }
+        select(asset)
+    }
+
     func importPendingAssetsIfPossible() {
         guard canImportAssetsImmediately, pendingAssetImportURLs.isEmpty == false else {
             return
         }
         let urls = pendingAssetImportURLs
+        let selection = pendingExternalSelection
         clearPendingAssetImports()
         cancelRawPreviewUpdate()
         _ = importAssets(from: urls)
+        if let selection { showExternalAsset(selection) }
     }
 
     func clearPendingAssetImports() {
         pendingAssetImportURLs.removeAll()
+        pendingExternalSelection = nil
         pendingAssetImportCount = 0
     }
 
@@ -267,7 +304,14 @@ extension PhotonStackWorkspaceModel {
     }
 
     func selectSource(_ url: URL, owner asset: PhotonStackAsset) {
+        history.beginBrowsing(from: currentPreviewHistoryState())
+        parkAdjustment()
         rememberCurrentResult()
+        // A queued composite can have the same selected asset as the frame
+        // just clicked. Invalidate it before resolving the frame's draft.
+        layerPreviewGeneration += 1
+        layerPreviewTask?.cancel()
+        layerPreviewTask = nil
         cancelCurvePreview()
         cancelMetadataRefresh()
         cancelRawPreviewUpdate()
@@ -285,10 +329,12 @@ extension PhotonStackWorkspaceModel {
         replaceMarkedPreview(nil)
         histogram = nil
         curveReferenceHistogram = nil
-        clearPreviewHistory()
+        pendingLayerOpacityAdjustment = nil
+        pendingLayerMaskAdjustment = nil
         commandOutput = ""
         errorMessage = nil
         if url == asset.originalURL { refreshMetadataIfNeeded(for: asset) }
+        synchronizeAdjustmentTarget()
         triggerAutosave()
     }
 
@@ -320,6 +366,7 @@ extension PhotonStackWorkspaceModel {
         let removedLayerIDs = previousLayerIDs.subtracting(remainingLayerIDs)
         let removedOperationIDs = Set(previousOperations.map(\.id))
             .subtracting(project.editGraph.operations.map(\.id))
+        retireDrafts(assets: ids, layers: removedLayerIDs, operations: removedOperationIDs)
         let removedArtifactIDs = Set(previousArtifacts.map(\.id))
             .subtracting(project.artifacts.map(\.id))
         var invalidatedPaths = Set(assets.map { PhotonStackProject.assetIdentityPath(for: $0.originalURL) })
@@ -578,6 +625,10 @@ extension PhotonStackWorkspaceModel {
             errorMessage = localized(.relinkAssetDuplicate)
             return false
         }
+        let relinkedLayers = project.layers.compactMap { layer in
+            layer.inputURL == replacementURL ? layer.id : nil
+        }
+        retireDrafts(assets: [asset.id], layers: Set(relinkedLayers))
 
         for index in batchQueue.indices {
             if Self.urlsReferenceSameFile(batchQueue[index].inputURL, oldURL) {
@@ -607,8 +658,12 @@ extension PhotonStackWorkspaceModel {
         histogram = nil
         curveReferenceHistogram = nil
         clearPreviewHistory()
+        // Both histories contain layer and graph snapshots with the old path.
+        // Reinstating one would silently undo only part of the relink.
+        clearEditGraphHistory()
         errorMessage = nil
         commandOutput = "\(localized(.relinkAssetSuccess)): \(replacementURL.path)"
+        synchronizeAdjustmentTarget()
         triggerAutosave()
         refreshMetadataIfNeeded(for: project.assets.first { $0.id == asset.id })
         return true

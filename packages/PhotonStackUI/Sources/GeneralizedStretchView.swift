@@ -12,7 +12,7 @@ struct GeneralizedStretchControl: View {
                 .help(zh ? "请先选择图像，并等待当前任务结束" : "Select an image and wait for the current task to finish")
             .accessibilityIdentifier("ghs.open")
             .sheet(isPresented: $presented) {
-                if let source = model.currentInputURL { GeneralizedStretchView(model: model, source: source) }
+                if let source = model.visibleScientificMaster ?? model.currentInputURL { GeneralizedStretchView(model: model, source: source) }
             }
     }
 }
@@ -139,7 +139,14 @@ struct GeneralizedStretchView: View {
                 }
             }
         }
-            .interactiveDismissDisabled(locked).task { session.begin() }.onDisappear { operation?.cancel(); session.close(after: operation) }
+            .interactiveDismissDisabled(locked)
+            .task { session.begin() }
+            .task(id: session.settings) {
+                guard !locked, !session.isCurrent, session.settings.isValid else { return }
+                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                if !locked && !session.isCurrent && !Task.isCancelled { session.begin() }
+            }
+            .onDisappear { operation?.cancel(); session.close(after: operation) }
     }
     private func control(_ title: String, _ key: WritableKeyPath<GeneralizedStretchSettings, Double>, _ range: ClosedRange<Double>, _ id: String) -> some View {
         VStack(alignment: .leading, spacing: 3) {

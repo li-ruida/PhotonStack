@@ -1,3 +1,4 @@
+#include "photonstack/ScientificFitsExport.hpp"
 #ifdef __APPLE__
 #include "MetalCompute.hpp"
 #endif
@@ -7,6 +8,7 @@
 #endif
 #include "photonstack/StageProfile.hpp"
 #include "photonstack/FitsCodec.hpp"
+#include "photonstack/MonoStack.hpp"
 #include "photonstack/CalibrationMetadata.hpp"
 #include "photonstack/SensorMasterBuilder.hpp"
 #include "photonstack/SensorCalibration.hpp"
@@ -1738,8 +1740,11 @@ void copyFitsWithWcs(const std::filesystem::path& source, const std::filesystem:
 
 static ImageWriteResult writeFitsProduct(const ImageBuffer& image, const std::filesystem::path& path,
                                   const TanGrid* sky, const std::vector<SipTerm>* distortion, FitsOutputDomain domain,
-                                  const SensorMasterResult* sensor, const std::string& unit = {}) {
-    if (image.empty() || image.channels == 0 || image.channels > 4 || image.pixels.size() != image.sampleCount()) {
+                                  const SensorMasterResult* sensor, const std::string& unit = {},
+                                  const MonoStackIdentity* mono = nullptr, std::size_t stackCount = 0,
+                                  const std::vector<std::string>* sameGridCards = nullptr, unsigned outputPlanes = 0) {
+    const auto planes = outputPlanes ? outputPlanes : image.channels;
+    if (image.empty() || planes == 0 || planes > image.channels || image.channels > 4 || image.pixels.size() != image.sampleCount()) {
         return writeError("ImageBufferInvalid", "Image buffer must be non-empty Float32 data with 1 to 4 channels");
     }
 
@@ -1753,15 +1758,15 @@ static ImageWriteResult writeFitsProduct(const ImageBuffer& image, const std::fi
     try {
         appendCard(header, makeCard("SIMPLE", "T"));
         appendCard(header, makeCard("BITPIX", "-32"));
-        appendCard(header, makeCard("NAXIS", image.channels == 1 ? "2" : "3"));
+        appendCard(header, makeCard("NAXIS", planes == 1 ? "2" : "3"));
         appendCard(header, makeCard("NAXIS1", std::to_string(image.width)));
         appendCard(header, makeCard("NAXIS2", std::to_string(image.height)));
-        if (image.channels != 1) {
-            appendCard(header, makeCard("NAXIS3", std::to_string(image.channels)));
+        if (planes != 1) {
+            appendCard(header, makeCard("NAXIS3", std::to_string(planes)));
         }
         appendCard(header, makeCard("BSCALE", "1.0"));
         appendCard(header, makeCard("BZERO", "0.0"));
-        appendCard(header, makeCard("PSCOLOR", sensor ? "'Linear'" : display ? "'SRGB-DISPLAY'" : "'LINEAR-SRGB'"));
+        appendCard(header, makeCard("PSCOLOR", (sensor || mono) ? "'Linear'" : display ? "'SRGB-DISPLAY'" : "'LINEAR-SRGB'"));
         const auto str = [&](const std::string& key, const std::string& value) {
             std::string quoted = "'";
             for (unsigned char c : value) {
@@ -1774,6 +1779,13 @@ static ImageWriteResult writeFitsProduct(const ImageBuffer& image, const std::fi
             appendCard(header, makeCard(key, quoted));
         };
         if (!unit.empty()) str("BUNIT", unit);
+        if (mono) {
+            str("PSLAYOUT", "MONO");
+            str("FILTER", mono->filter);
+            str("OBJECT", mono->object);
+            str("IMAGETYP", "Stack");
+            appendCard(header, makeCard("STACKCNT", std::to_string(stackCount)));
+        }
         if (sensor) {
             auto num = [&](const std::string& key, double value) {
                 if (!std::isfinite(value)) throw std::invalid_argument("Invalid sensor metadata number");
@@ -1802,6 +1814,7 @@ static ImageWriteResult writeFitsProduct(const ImageBuffer& image, const std::fi
             str("PSNORM",sensor->role == "flat" ? "phase-mean" : "none");
         }
 
+        if (sameGridCards) for (const auto& card : *sameGridCards) appendCard(header, card);
         if (sky) appendWcsCards(header, sky, distortion, image.channels);
         appendCard(header, makeEndCard());
         header.resize(((header.size() + kFitsBlockSize - 1) / kFitsBlockSize) * kFitsBlockSize, ' ');
@@ -1829,12 +1842,12 @@ static ImageWriteResult writeFitsProduct(const ImageBuffer& image, const std::fi
         return writeError("ImageAllocationFailed", "Could not allocate the FITS encode buffer");
     }
     const auto pixels = image.pixelCount();
-    for (std::uint16_t channel = 0; channel < image.channels; ++channel) {
+    for (std::uint16_t channel = 0; channel < planes; ++channel) {
         for (std::size_t start = 0; start < pixels; start += chunk.size()) {
             const auto count = std::min(chunk.size(), pixels - start);
             for (std::size_t i = 0; i < count; ++i) {
                 const auto offset = (start + i) * image.channels + channel;
-                const auto value = display ? image.pixels[offset] : sampleForFits(image, channel, offset);
+                const auto value = display || sameGridCards ? image.pixels[offset] : sampleForFits(image, channel, offset);
                 const auto bits = std::bit_cast<std::uint32_t>(value);
                 if constexpr (std::endian::native == std::endian::big) chunk[i] = bits;
                 else chunk[i] = (bits >> 24) | ((bits >> 8) & 0xff00u) | ((bits << 8) & 0xff0000u) | (bits << 24);
@@ -1845,7 +1858,7 @@ static ImageWriteResult writeFitsProduct(const ImageBuffer& image, const std::fi
     }
 
     std::size_t payloadBytes = 0;
-    if (!checkedMultiply(image.sampleCount(), sizeof(float), payloadBytes)) {
+    if (!checkedMultiply(image.pixelCount() * planes, sizeof(float), payloadBytes)) {
         return writeError("ImageBufferInvalid", "Image buffer exceeds supported FITS dimensions");
     }
     const auto paddingBytes = (kFitsBlockSize - payloadBytes % kFitsBlockSize) % kFitsBlockSize;
@@ -1867,6 +1880,85 @@ ImageWriteResult FitsCodec::write(const ImageBuffer& image, const std::filesyste
                                   FitsOutputDomain domain, const std::string& unit) const {
     return writeFitsProduct(image, path, sky, distortion, domain, nullptr, unit);
 }
+
+ScientificFitsExport writeSameGridFits(const ImageBuffer& decoded, const std::filesystem::path& source,
+                                       const std::filesystem::path& output, bool debayer) {
+    ScientificFitsExport exported;
+    try {
+        std::ifstream input(source, std::ios::binary);
+        const auto header = parseHeader(input, true);
+        const auto desc = imageDescription(header);
+        if (!header.ok || !desc || desc->width != decoded.width || desc->height != decoded.height)
+            throw std::invalid_argument("Cannot transfer source coordinates to a changed pixel grid");
+        if (!header.duplicateKeys.empty())
+            throw std::invalid_argument("Ambiguous FITS metadata: repeated " + *header.duplicateKeys.begin());
+        const auto& values = header.values;
+        const bool display = decoded.colorEncoding == ColorEncoding::SRGB;
+        if (values.contains("PSCOLOR") && values.at("PSCOLOR") != "Linear" &&
+            values.at("PSCOLOR") != "LINEAR-SRGB" && values.at("PSCOLOR") != "SRGB-DISPLAY")
+            throw std::invalid_argument("Unsupported FITS color encoding");
+
+        // Keep only declarations that still describe these physical samples.
+        // BSCALE/BZERO have been applied, BLANK becomes NaN. A new BITPIX,
+        // payload and header invalidate checksums, ranges and extension links.
+        std::vector<std::string> cards;
+        const auto keep = [&](const std::string& key) {
+            if (values.contains(key)) cards.push_back(header.rawCards.at(key));
+        };
+        const bool reconstructed = debayer && desc->channels == 1 && values.contains("BAYERPAT");
+        exported.channels = reconstructed ? 3 : desc->channels;
+        if (!reconstructed)
+            for (auto key : {"BAYERPAT", "XBAYROFF", "YBAYROFF", "PSLAYOUT"}) keep(key);
+        if (values.contains("BUNIT")) {
+            exported.unit = values.at("BUNIT");
+            if (exported.unit.ends_with('&')) throw std::invalid_argument("Multi-card BUNIT is unsupported");
+            for (auto i = exported.unit.find("''"); i != std::string::npos; i = exported.unit.find("''", i + 1))
+                exported.unit.erase(i, 1);
+            keep("BUNIT");
+        }
+
+        // Preserve the actual solution cards, including original precision,
+        // CD vs. PC/CDELT and optional inverse SIP terms. Do not approximate
+        // another projection or transfer a partial/alternate solution.
+        static const std::set<std::string> supported{
+            "WCSAXES", "WCSNAME", "CTYPE1", "CTYPE2", "CUNIT1", "CUNIT2", "CRPIX1", "CRPIX2",
+            "CRVAL1", "CRVAL2", "CDELT1", "CDELT2", "CD1_1", "CD1_2", "CD2_1", "CD2_2", "CD3_3",
+            "PC1_1", "PC1_2", "PC2_1", "PC2_2", "PC3_3", "RADESYS", "LONPOLE", "LATPOLE"
+        };
+        bool coordinates = false;
+        for (const auto& [key, value] : values) {
+            if (supported.contains(key) || key.starts_with("A_") || key.starts_with("B_") ||
+                key.starts_with("AP_") || key.starts_with("BP_")) {
+                coordinates |= key != "RADESYS" && key != "WCSNAME";
+                continue;
+            }
+            for (auto prefix : {"CTYPE", "CUNIT", "CRPIX", "CRVAL", "CDELT", "CROTA", "WCSAXES", "CPDIS",
+                                "CQDIS", "D2IM", "DET2IM", "CD1_", "CD2_", "CD3_", "PC1_", "PC2_", "PC3_",
+                                "PV1_", "PV2_", "PS1_", "PS2_"})
+                if (key.starts_with(prefix)) throw std::invalid_argument("Unsupported WCS card: " + key);
+        }
+        exported.wcs = "absent";
+        if (coordinates) {
+            (void)panelWcs(header, false);
+            const bool sip = values.at("CTYPE1") == "RA---TAN-SIP";
+            exported.wcs = sip ? "TAN-SIP" : "TAN";
+            keep("WCSAXES");
+            for (const auto& [key, card] : header.rawCards) {
+                if (supported.contains(key) && key != "WCSAXES") cards.push_back(card);
+                if (sip && (key.starts_with("A_") || key.starts_with("B_") ||
+                            key.starts_with("AP_") || key.starts_with("BP_"))) cards.push_back(card);
+            }
+        }
+        exported.result = writeFitsProduct(decoded, output, nullptr, nullptr,
+            display ? FitsOutputDomain::DisplaySRGB : FitsOutputDomain::LinearScience,
+            nullptr, {}, nullptr, 0, &cards, exported.channels);
+    } catch (const std::exception& error) {
+        exported.result = writeError("FitsMetadataUnsupported", std::string(error.what()) +
+            ". Choose --fits-original for a byte copy including every header and extension.");
+    }
+    return exported;
+}
+
 void writeSensorDefectMap(const SensorQualityResult& result, const std::filesystem::path& path) {
     if (fileSHA256(result.source.path) != result.source.sha) throw std::invalid_argument("Defect map source changed");
     SensorMasterResult product;
@@ -1887,6 +1979,37 @@ void writeSensorMaster(const SensorMasterResult& result, const std::filesystem::
         throw std::invalid_argument("Invalid sensor master product");
     const auto written = writeFitsProduct(result.master, path, nullptr, nullptr, FitsOutputDomain::LinearScience, &result);
     if (!written.ok) throw std::runtime_error(written.message);
+}
+
+bool writeMonoStack(const ImageBuffer& stack, const MonoStackIdentity& identity,
+                    const std::optional<SolvedPanel>& referenceSky, std::size_t count,
+                    const std::filesystem::path& science, const std::filesystem::path& coverage) {
+    if (stack.empty() || stack.channels != 4 || stack.colorEncoding != ColorEncoding::Linear ||
+        stack.pixels.size() != stack.sampleCount() || count == 0) return false;
+    ImageBuffer plane;
+    plane.width = stack.width; plane.height = stack.height; plane.channels = 1;
+    plane.format = PixelFormat::Float32Gray; plane.colorEncoding = ColorEncoding::Linear;
+    plane.pixels.resize(plane.pixelCount());
+    bool valid = false;
+    for (std::size_t i = 0; i < plane.pixelCount(); ++i) {
+        const auto* p = stack.pixels.data() + 4 * i;
+        if (std::isfinite(p[3]) && p[3] > 0 && std::isfinite(p[0])) {
+            if (p[0] != p[1] || p[0] != p[2]) return false;
+            plane.pixels[i] = p[0];
+            valid = true;
+        } else plane.pixels[i] = std::numeric_limits<float>::quiet_NaN();
+    }
+    if (!valid) return false;
+    const auto* grid = referenceSky ? &referenceSky->grid : nullptr;
+    const auto* sip = referenceSky ? &referenceSky->distortion : nullptr;
+    const auto saved = writeFitsProduct(plane, science, grid, sip, FitsOutputDomain::LinearScience,
+                                        nullptr, identity.units, &identity, count);
+    if (!saved.ok) throw std::runtime_error(saved.message);
+    for (std::size_t i = 0; i < plane.pixelCount(); ++i)
+        plane.pixels[i] = std::isfinite(plane.pixels[i]) ? stack.pixels[4 * i + 3] : 0.F;
+    const auto weights = FitsCodec{}.write(plane, coverage, grid, sip);
+    if (!weights.ok) throw std::runtime_error(weights.message);
+    return true;
 }
 
 void writeCalibratedSensor(const SensorCalibrationResult& result, const std::filesystem::path& path) {

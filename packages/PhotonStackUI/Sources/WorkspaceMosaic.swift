@@ -50,7 +50,7 @@ struct MosaicSection: View {
                 .disabled(!model.canImportAssetsImmediately || !model.canModifyProcessingConfiguration)
             }
 
-            if parameters.mosaicAlignment != .wcs {
+            if parameters.mosaicAlignment == .manual {
                 Stepper(
                     "\(model.localized(.overlapPixels)) \(parameters.mosaicOverlapPixels)",
                     value: $parameters.mosaicOverlapPixels,
@@ -58,6 +58,8 @@ struct MosaicSection: View {
                     step: 8
                 )
 
+            }
+            if parameters.mosaicAlignment != .wcs {
                 Picker(model.localized(.mosaicProjection), selection: $parameters.mosaicProjection) {
                     ForEach(MosaicProjection.allCases) { projection in
                         Text(model.mosaicProjectionName(projection))
@@ -107,6 +109,15 @@ struct MosaicSection: View {
             .pickerStyle(.segmented)
 
             Toggle(model.localized(.mosaicExposureMatch), isOn: $parameters.mosaicExposureMatching)
+            if parameters.mosaicExposureMatching, parameters.mosaicAlignment == .auto,
+               parameters.mosaicBlendMode == .feather, model.mosaicAssets.count == 2 {
+                let chinese = model.language == .simplifiedChinese
+                Toggle(chinese ? "匹配重叠区背景" : "Match overlap background",
+                       isOn: $parameters.mosaicAdaptiveBackground)
+                    .accessibilityIdentifier("mosaic.adaptive-background")
+                    .help(chinese ? "仅在线性双面板的星光增益可靠、分区验证通过时，平滑过渡背景。其余情况沿用全局曝光匹配。"
+                          : "Smooth the background of two linear panels only when stellar gains are reliable and held-out regions agree. Otherwise keep global exposure matching.")
+            }
 
             Stepper(
                 "\(model.localized(.mosaicPreviewWidth)) \(parameters.mosaicPreviewWidth)",
@@ -120,7 +131,7 @@ struct MosaicSection: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                if parameters.mosaicAlignment != .wcs {
+                if parameters.mosaicAlignment == .manual {
                     Button {
                         if let suggestedOverlap = plan.suggestedOverlapPixels {
                             parameters.mosaicOverlapPixels = suggestedOverlap

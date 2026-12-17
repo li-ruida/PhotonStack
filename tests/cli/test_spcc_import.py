@@ -1,5 +1,6 @@
 """Optional scientific dependency tests: run with NumPy and Astropy installed."""
 import csv
+import hashlib
 import json
 from pathlib import Path
 import shlex
@@ -35,9 +36,9 @@ def fixture(root):
             writer.writerow([sid,ra,dec,'('+','.join(map(str,flux))+')','('+','.join(['1e-17']*343)+')'])
 
 
-def run(root,name='result',ok=True):
+def run(root,name='result',ok=True,filters=('--ideal-cutoff', '400', '700')):
     command=[sys.executable,str(SCRIPT),'--sensor',str(root/'sensor.json'),'--response-license-file',str(root/'LICENSE'),
-             '--ideal-cutoff','400','700','--white-calspec',str(root/'white.fits'),'--white-name','Synthetic constant F_lambda',
+             *filters,'--white-calspec',str(root/'white.fits'),'--white-name','Synthetic constant F_lambda',
              '--white-source','Test fixture','--white-license','CC0','--profile-name','Synthetic OSC',
              '--gaia-catalog',str(root/'gaia.csv'),'--xp-dir',str(root),'--observation-date','2026-08-18T20:04:18',
              '--output-dir',str(root/name)]
@@ -49,6 +50,36 @@ def run(root,name='result',ok=True):
 
 
 class SpectralImport(unittest.TestCase):
+    def test_explicit_filtered_mode_keeps_actual_osc_curve(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); fixture(root)
+            path = root/'filter.json'
+            record = dict(type='OSC_FILTER', name='LP', dataSource='Test curve',
+                          wavelength=dict(units='nm', value=[400, 500, 565, 650, 700]),
+                          values=dict(range=100, value=[0, 75, 0, 95, 1]))
+            path.write_text(json.dumps([record]))
+            options = ['--filter', str(path)]
+            run(root, 'legacy', filters=options)
+            run(root, 'filtered', filters=options + ['--mode', 'filtered'])
+            def profile(folder):
+                lines = (root/folder/'profile.txt').read_text().splitlines()
+                return shlex.split(lines[1]), lines[2:]
+            legacy, original = profile('legacy')
+            filtered, actual = profile('filtered')
+            self.assertEqual((legacy[1], filtered[1], filtered[2]), ('broadband', 'filtered', 'approximate'))
+            self.assertEqual(actual, original)
+            self.assertEqual(actual.count('500 0.75'), 3)
+            sha = hashlib.sha256(path.read_bytes()).hexdigest()
+            manifest = json.loads((root/'filtered/import.json').read_text())
+            self.assertEqual(manifest['filterSHA'], sha)
+            self.assertIn(sha, filtered[3])
+            self.assertIn('absolute flux', filtered[3])
+            run(root, 'ideal', ok=False, filters=['--mode', 'filtered', '--ideal-cutoff', '400', '700'])
+            record['values']['value'] = [100] * 5
+            path.write_text(json.dumps([record]))
+            run(root, 'flat', ok=False, filters=options + ['--mode', 'filtered'])
+            self.assertFalse((root/'ideal').exists() or (root/'flat').exists())
+
     def test_motion_units_signed_spectra_provenance_and_reimport(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d); fixture(root); original={p.name:p.read_bytes() for p in root.iterdir()}

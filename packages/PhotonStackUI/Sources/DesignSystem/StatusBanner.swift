@@ -42,6 +42,7 @@ struct StatusBanner: View {
     var details: String? = nil
     var onDismiss: (() -> Void)? = nil
     var detailsIdentifier: String? = nil
+    var revealURL: URL? = nil
     @State private var showsDetails = false
     @State private var copied = false
     @State private var dismissedMessage: String?
@@ -85,7 +86,15 @@ struct StatusBanner: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
                     .accessibilityLabel("\(kind.label(chinese: chinese)): \(summary)")
-                if kind == .error {
+                #if os(macOS)
+                if let revealURL {
+                    Button(chinese ? "在访达中显示" : "Show in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([revealURL])
+                    }
+                    .accessibilityIdentifier("export.warning.reveal")
+                }
+                #endif
+                if kind == .error || revealURL != nil {
                     Button(action: copyMessage) {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
                             .frame(width: 22, height: 22)

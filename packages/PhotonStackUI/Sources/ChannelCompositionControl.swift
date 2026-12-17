@@ -6,9 +6,25 @@ struct ChannelCompositionControl: View {
     @ObservedObject var model: PhotonStackWorkspaceModel
     @ObservedObject var session: ChannelCompositionSession
     @State private var preset: ChannelPreset = .hoo
+    @State private var batchDirectory: URL?
     private var zh: Bool { model.language == .simplifiedChinese }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            Button(zh ? "从校准批处理中载入…" : "Load calibration batch…") {
+                let panel = NativeFilePanels.makeImportFolderPanel(message: zh ? "选择包含 batch.json 的分栈文件夹。" : "Choose the stack folder containing batch.json.")
+                if panel.runModal() == .OK { batchDirectory = panel.url }
+            }.accessibilityIdentifier("channels.batch")
+                .sheet(isPresented: Binding(get: { batchDirectory != nil }, set: { if !$0 { batchDirectory = nil } })) {
+                    if let directory = batchDirectory {
+                        CalibrationChannelPicker(directory: directory, library: model.calibrationLibrary, zh: zh) { channels in
+                            preset = try session.useBatchChannels(channels)
+                            batchDirectory = nil
+                        }
+                    }
+                }
+                .onAppear {
+                    preset = ChannelPreset.allCases.first(where: { $0.expressions == session.expressions && $0.symbols == session.masters.map(\.name) }) ?? .custom
+                }
             Picker(zh ? "映射起点" : "Mapping preset", selection: $preset) {
                 ForEach(ChannelPreset.allCases, id: \.self) { p in Text(p == .custom && zh ? "自定义" : p.rawValue).tag(p) }
             }.onChange(of: preset) { _, value in session.apply(value) }

@@ -35,6 +35,7 @@ struct WorkspaceStorageView: View {
                       : (chinese ? "只读取文件大小和引用状态，不删除文件" : "Read sizes and references without deleting files"))
                 .accessibilityIdentifier("workspace.storage.refresh")
             }
+            WorkspaceRecoveryView(model: model)
             if let snapshot {
                 storageRow(chinese ? "总计" : "Total", bytes: snapshot.managedBytes, count: snapshot.managedFileCount)
                 storageRow(chinese ? "保留" : "Retained", bytes: snapshot.protectedBytes, count: snapshot.protectedFileCount)
@@ -50,7 +51,7 @@ struct WorkspaceStorageView: View {
                     .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
                     .help(snapshot.rootURL.path)
                 Button(chinese ? "检查并清理缓存…" : "Review cache cleanup…") {
-                    model.requestPreviewCacheCleanup()
+                    Task { await model.requestPreviewCacheCleanup() }
                 }
                 .disabled(isLoading || snapshot.reclaimableFileCount == 0 || model.hasActiveProcessing)
                 .help(model.hasActiveProcessing ? (chinese ? "任务进行中" : "A task is running") : isLoading ? (chinese ? "正在统计存储" : "Measuring storage") : snapshot.reclaimableFileCount == 0 ? (chinese ? "没有可清理缓存" : "No reclaimable cache") : (chinese ? "先核对引用，再确认清理" : "Review references before confirming cleanup"))

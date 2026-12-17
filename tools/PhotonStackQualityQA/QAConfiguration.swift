@@ -5,6 +5,7 @@ import SwiftUI
 /// Launch options belong only to the separately bundled QA program.
 struct QAConfiguration {
     let scenario: String?
+    let master: URL?
     let sheet: String?
     let language: AppLanguage
     let appearance: ColorScheme?
@@ -28,6 +29,7 @@ struct QAConfiguration {
             return arguments[index + 1]
         }
         sheet = value("--qa-sheet")
+        master = value("--qa-master").map { URL(fileURLWithPath: $0) }
         scenario = value("--qa-sheet").map { "sheet-" + $0 } ?? value("--qa-scene")
         language = value("--qa-language") == "en" ? .english : .simplifiedChinese
         appearance = value("--qa-appearance").map { $0 == "light" ? .light : .dark }

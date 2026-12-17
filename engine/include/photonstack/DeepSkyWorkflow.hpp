@@ -57,14 +57,28 @@ struct DeepSkyWorkflowOptions {
     MultiscaleDenoiseOptions multiscale;
     DeepSkyNoiseModel noiseModel = DeepSkyNoiseModel::Scene;
     double backgroundDenoiseStrength = 0;
+    double starRestoration = 0;
+    bool recoverStarWings = false;
     // Optional diagnostic snapshots; never needed to reuse the scientific master.
     // Background-corrected input and final developed output remain mandatory.
     bool saveDenoiseStages = false;
+    // New stacks only crop and encode the viewing copy. Explicit opt-in
+    // enables background removal, color correction, denoising and stretch.
+    bool developEnabled = false;
     bool alignChannels = true;
     // Estimate global development statistics after background correction but
     // before any denoiser, keeping them stable as denoise strengths change.
     bool lockDenoiseStretch = false;
     AstroDevelopOptions develop;
+    // One storage policy for planning and execution. Sensor correction
+    // reuses registered intermediates even with a normally streaming reducer.
+    bool usesRegisteredCache() const {
+        const auto method = stack.method;
+        return method == StackMethod::WinsorizedSigmaClip || method == StackMethod::SigmaClip ||
+               method == StackMethod::Median || method == StackMethod::PercentileClip;
+    }
+    bool streamsSelectedFrames() const { return !usesRegisteredCache() && !sensorPattern && !cfaDrizzle; }
+
     DeepSkyWorkflowOptions();
 };
 
@@ -89,6 +103,7 @@ struct DeepSkyFrameReport {
 struct DeepSkyWorkflowResult {
     bool ok = false;
     bool masterReused = false;
+    unsigned restoredFieldNodes = 0;
     bool analysisReused = false;
     std::filesystem::path analysisCache;
     std::string analysisCacheStatus = "not-requested", analysisCacheMessage;
@@ -97,6 +112,7 @@ struct DeepSkyWorkflowResult {
     std::size_t referenceIndex = 0;
     std::uint32_t cropX = 0, cropY = 0, cropWidth = 0, cropHeight = 0;
     std::filesystem::path master, backgroundMaster, developed, rejectionLow, rejectionHigh;
+    std::filesystem::path monoMaster, monoCoverage;
     std::filesystem::path sensorPatternReport;
     std::filesystem::path drizzleWeights, drizzleProvenance;
     std::array<double, 3> drizzleCoverage{};

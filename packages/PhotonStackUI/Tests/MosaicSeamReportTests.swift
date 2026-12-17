@@ -85,3 +85,35 @@ private func decodeMosaic(_ object: [String: Any]) throws -> MosaicQualityReport
     report.pairs[0].final?.structureExcessFraction=[2,0,0]
     #expect(!report.isValid(panelCount:2))
 }
+
+@Test func mosaicBackgroundReportRequiresValidatedSpatialSupport() throws {
+    let match = MosaicBackgroundMatch(degree: 2, cells: 89, bounds: [0, 0, 512, 512],
+        constantRms: [4, 3, 5], heldOutRms: [2, 1, 2], coefficients: [1, 0, 2, 0, -1, 0], limit: 5)
+    var report = seamFixture()
+    #expect(report.backgroundMatch == nil)
+    report.width = 512
+    report.height = 512
+    report.pairs[0].summary.bounds = match.bounds
+    report.backgroundMatch = match
+    #expect(report.isValid(panelCount: 2))
+    let data = try JSONEncoder().encode(report)
+    #expect(try JSONDecoder().decode(MosaicSeamReport.self, from: data) == report)
+    report.backgroundMatch?.heldOutRms = [2, 3.2, 1]
+    #expect(!report.isValid(panelCount: 2))
+    report.backgroundMatch = match
+    report.backgroundMatch?.cells = 4
+    #expect(!report.isValid(panelCount: 2))
+    report.backgroundMatch = match
+    report.encoding = "srgb"
+    #expect(!report.isValid(panelCount: 2))
+}
+
+@Test func mosaicMeasuredBackgroundReportDecodesFromCLI() throws {
+    guard let path = ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_MOSAIC_REPORT"] else { return }
+    let data = try Data(contentsOf: URL(fileURLWithPath: path))
+    let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    let decoded = try decodeMosaic(object)
+    let model = try #require(decoded.seams?.backgroundMatch)
+    #expect(model.cells >= 64)
+    #expect(try JSONDecoder().decode(MosaicQualityReport.self, from: JSONEncoder().encode(decoded)) == decoded)
+}

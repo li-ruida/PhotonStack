@@ -82,6 +82,12 @@ struct RegistrationOptions {
     bool collectAlignmentStars = false;
 };
 
+struct FieldConfidence {
+    static constexpr int columns = 12, rows = 8;
+    std::array<float, columns * rows> values;
+    FieldConfidence() { values.fill(1.F); }
+};
+
 struct DistortionValidation {
     std::size_t stars = 0;
     std::size_t edgeStars = 0;
@@ -91,6 +97,9 @@ struct DistortionValidation {
     std::size_t edgePatches = 0;
     float patchAgreement = 0;
     float edgePatchAgreement = 0;
+    FieldConfidence confidence;
+    float patchError = 0, edgePatchError = 0;
+    bool refined = false;
 };
 
 struct RegistrationResult {

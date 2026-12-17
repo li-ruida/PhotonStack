@@ -26,6 +26,8 @@
 #include "photonstack/WorkingMemory.hpp"
 
 #include "StraightAlphaSampling.hpp"
+#include "Registration/TransformFit.hpp"
+#include "MosaicSampling.hpp"
 
 namespace photonstack {
 namespace {
@@ -263,19 +265,31 @@ struct MosaicBounds {
     float maxY = 0.0F;
 };
 
-MosaicPoint localResidual(const MosaicPlacement& p, float x, float y) {
+MosaicPoint localResidual(const MosaicPlacement& p, float x, float y, std::size_t* hint = nullptr) {
     if (p.residuals.empty())
         return {};
     const float q = p.residualAlongY ? y : x;
-    const auto it = std::lower_bound(p.residuals.begin(), p.residuals.end(), q,
-                                     [](const auto& knot, float pos) { return knot.position < pos; });
-    if (it == p.residuals.end())
-        return {p.residuals.back().x, p.residuals.back().y};
-    if (it == p.residuals.begin())
-        return {it->x, it->y};
+    // A scanline usually stays inside the same strip segment for hundreds
+    // of samples. Reuse its upper endpoint only while both bounds still hold.
+    const auto& knots = p.residuals;
+    const auto it = [&] {
+        if (hint && *hint < knots.size() && q <= knots[*hint].position &&
+            (*hint == 0 || knots[*hint - 1].position < q)) return knots.begin() + *hint;
+        const auto upper = std::lower_bound(knots.begin(), knots.end(), q,
+                                           [](const auto& knot, float pos) { return knot.position < pos; });
+        if (hint) *hint = upper - knots.begin();
+        return upper;
+    }();
+    const auto evaluate = [&](const MosaicResidualKnot& k) {
+        const float u = std::clamp(p.residualAlongY ? x : y, k.crossMin, k.crossMax);
+        return MosaicPoint{k.x + u*k.slopeX, k.y + u*k.slopeY};
+    };
+    if (it == p.residuals.end()) return evaluate(p.residuals.back());
+    if (it == p.residuals.begin()) return evaluate(*it);
     const auto& prev = *(it - 1);
     const float t = (q - prev.position) / (it->position - prev.position);
-    return {std::lerp(prev.x, it->x, t), std::lerp(prev.y, it->y, t)};
+    const auto a = evaluate(prev), b = evaluate(*it);
+    return {std::lerp(a.x, b.x, t), std::lerp(a.y, b.y, t)};
 }
 
 MosaicPoint transformPoint(const MosaicPlacement& placement, float x, float y) {
@@ -290,7 +304,8 @@ MosaicPoint transformPoint(const MosaicPlacement& placement, float x, float y) {
     };
 }
 
-bool inverseTransformPoint(const MosaicPlacement& placement, float x, float y, MosaicPoint& point) {
+bool inverseTransformPoint(const MosaicPlacement& placement, float x, float y, MosaicPoint& point,
+                           std::size_t* hint = nullptr) {
     if (placement.sky) {
         const auto p = placement.sky->toPanel(x - placement.x, y - placement.y);
         if (!(std::abs(p.x) < 1.e8 && std::abs(p.y) < 1.e8))
@@ -310,7 +325,7 @@ bool inverseTransformPoint(const MosaicPlacement& placement, float x, float y, M
     };
     if (!placement.residuals.empty()) {
         for (int i = 0; i < 2; ++i) {
-            const auto offset = localResidual(placement, point.x, point.y);
+            const auto offset = localResidual(placement, point.x, point.y, hint);
             point = {(placement.d * (translatedX - offset.x) - placement.b * (translatedY - offset.y)) / determinant,
                      (placement.a * (translatedY - offset.y) - placement.c * (translatedX - offset.x)) / determinant};
         }
@@ -704,18 +719,69 @@ MosaicPlacement fuseAlignmentCandidates(
     return placement;
 }
 
+// Fit drift along the strip plus a transverse shear that may change along
+// its length. Clamp outside the measured strip, allowing a small margin for partially
+// covered edges where star centroids cannot be measured reliably.
+struct StripSample { double t, u, dx, dy; };
+
+std::vector<MosaicResidualKnot> fitStrip(const std::vector<StripSample>& data) {
+    if (data.size() < 60) return {};
+    auto [t0,t1] = std::minmax_element(data.begin(), data.end(), [](auto a, auto b){ return a.t < b.t; });
+    auto [u0,u1] = std::minmax_element(data.begin(), data.end(), [](auto a, auto b){ return a.u < b.u; });
+    const double dt = t1->t-t0->t, du = u1->u-u0->u;
+    if (dt < 160 || du < 48) return {};
+    const auto basis = [&](double t, double u) {
+        const double v = 2*(t-t0->t)/dt-1, w = 2*(u-u0->u)/du-1;
+        return std::array<double,5>{1,v,v*v,w,v*w};
+    };
+    std::vector<double> x(5), y(5);
+    const auto predict = [](const auto& b, const auto& coefficients) {
+        return std::inner_product(b.begin(), b.end(), coefficients.begin(), 0.);
+    };
+    for (int pass=0; pass<4; ++pass) {
+        std::vector<std::vector<double>> a(5,std::vector<double>(6)), b=a;
+        for (const auto& s : data) {
+            const auto f = basis(s.t,s.u);
+            const double r = std::hypot(s.dx-predict(f,x),s.dy-predict(f,y));
+            const double weight = pass == 0 ? 1 : 1/(1+64*r*r);
+            for (unsigned i=0; i<5; ++i) {
+                for (unsigned j=0; j<5; ++j) a[i][j] += weight*f[i]*f[j];
+                a[i][5] += weight*f[i]*s.dx;
+                b[i][5] += weight*f[i]*s.dy;
+            }
+        }
+        for (unsigned i=0; i<5; ++i) std::copy_n(a[i].begin(),5,b[i].begin());
+        if (!registration::solveLinearSystem(a,x) || !registration::solveLinearSystem(b,y)) return {};
+    }
+    const double margin = std::min(48., .2*du);
+    std::vector<MosaicResidualKnot> knots;
+    for (int i=0; i<=16; ++i) {
+        const double t = t0->t+dt*i/16;
+        const auto l = basis(t,u0->u), h = basis(t,u1->u);
+        const double lx=predict(l,x), ly=predict(l,y), hx=predict(h,x), hy=predict(h,y);
+        const double sx=(hx-lx)/du, sy=(hy-ly)/du;
+        if (!(std::max(std::hypot(lx,ly),std::hypot(hx,hy)) < 3 && std::hypot(sx,sy)<.015)) return {};
+        knots.push_back({float(t),float(lx-sx*u0->u),float(ly-sy*u0->u),float(sx),float(sy),float(u0->u-margin),float(u1->u+margin)});
+    }
+    return knots;
+}
+
 // Estimate smooth residual drift along the overlap. Use robust bin medians and
 // require improvement on independent stars before changing any sampling position.
 std::size_t refineCommonSky(const std::vector<std::array<float, 4>>& pairs,
                             const MosaicPlacement& parent, MosaicPlacement& placement, bool horizontal) {
     if (pairs.size() < 64)
         return 0;
-    std::vector<MosaicResidualKnot> train, validation;
+    std::vector<MosaicResidualKnot> train;
+    std::vector<StripSample> fit, validation;
     for (std::size_t i = 0; i < pairs.size(); ++i) {
         const auto [rx, ry, mx, my] = pairs[i];
         const auto target = transformPoint(parent, rx, ry);
         const auto predicted = transformPoint(placement, mx, my);
-        (i % 4 ? train : validation).push_back({horizontal ? my : mx, target.x - predicted.x, target.y - predicted.y});
+        const float t = horizontal ? my : mx, u = horizontal ? mx : my;
+        const float dx = target.x - predicted.x, dy = target.y - predicted.y;
+        (i % 4 ? fit : validation).push_back({t,u,dx,dy});
+        if (i % 4) train.push_back({t,dx,dy});
     }
     std::sort(train.begin(), train.end(), [](auto a, auto b) { return a.position < b.position; });
     auto median = [](std::vector<float>& values) {
@@ -737,16 +803,30 @@ std::size_t refineCommonSky(const std::vector<std::array<float, 4>>& pairs,
             continue;
         placement.residuals.push_back(knot);
     }
-    std::vector<float> before, after;
-    for (const auto& v : validation) {
-        const auto correction = localResidual(placement, v.position, v.position);
-        before.push_back(std::hypot(v.x, v.y));
-        after.push_back(std::hypot(v.x - correction.x, v.y - correction.y));
-    }
-    if (placement.residuals.size() < 3 || median(after) > .85F * median(before)) {
-        placement.residuals.clear();
-        return 0;
-    }
+    auto score = [&] {
+        std::vector<double> distances;
+        for (const auto& v : validation) {
+            auto d = localResidual(placement, horizontal ? v.u : v.t, horizontal ? v.t : v.u);
+            distances.push_back(std::hypot(v.dx-d.x, v.dy-d.y));
+        }
+        std::sort(distances.begin(), distances.end());
+        return std::pair{distances[distances.size()/2], distances[distances.size()*9/10]};
+    };
+    auto simple = std::move(placement.residuals);
+    placement.residuals.clear();
+    auto best = score();
+    auto consider = [&](std::vector<MosaicResidualKnot> proposed) {
+        if (proposed.size() < 3) return;
+        placement.residuals.swap(proposed);
+        auto trial = score();
+        if (trial.first + .003 < .85*best.first && trial.second <= best.second + .005)
+            best = trial;
+        else
+            placement.residuals.swap(proposed);
+    };
+    consider(std::move(simple));
+    consider(fitStrip(fit));
+    if (placement.residuals.empty()) return 0;
     placement.alignmentStars.clear();
     // Index 0 of each four-star group was reserved for validation.
     for (std::size_t i = 0; i < pairs.size(); ++i) {
@@ -1093,11 +1173,68 @@ double median(std::vector<double>& values) {
     return *middle;
 }
 
+// An isolated bright pixel has high leverage in the overlap regression.
+// Use integrated stellar flux instead when a consistent population exists.
+std::optional<double> apertureFlux(const ImageBuffer& image, MosaicPoint point, unsigned channel) {
+    if (point.x < 8 || point.y < 8 || point.x + 8 >= image.width || point.y + 8 >= image.height)
+        return {};
+    const int cx = std::lround(point.x), cy = std::lround(point.y);
+    std::vector<double> rim;
+    rim.reserve(128);
+    unsigned count = 0;
+    double sum = 0, peak = -std::numeric_limits<double>::infinity();
+    for (int y=-7; y<=7; ++y) {
+        for (int x=-7; x<=7; ++x) {
+            const auto* p = image.pixels.data() + (std::size_t(cy+y)*image.width + cx+x)*image.channels;
+            if (hasAlpha(image) && p[3] < .99F) return {};
+            const int r2 = x*x + y*y;
+            if (r2 < 25) {
+                sum += p[channel];
+                ++count;
+                peak = std::max(peak, double(p[channel]));
+            } else if (r2 > 36) rim.push_back(p[channel]);
+        }
+    }
+    const double sky = median(rim);
+    for (auto& value : rim) value = std::abs(value-sky);
+    const double noise = median(rim)*1.4826;
+    const double signal = sum - count*sky;
+    if (peak-sky <= 10*noise || signal <= 60*noise) return {};
+    return signal;
+}
+
+std::optional<double> stellarGain(const std::vector<ImageBuffer>& images,
+    const std::vector<MosaicPlacement>& placements, const std::vector<ExposureCorrection>& corrections,
+    std::size_t moving, std::span<const std::size_t> references, unsigned channel) {
+    const auto& p = placements[moving];
+    if (!p.autoAligned || p.sky || p.alignmentStars.size() < 20) return {};
+    std::vector<double> ratios;
+    for (const auto& star : p.alignmentStars) {
+        const auto flux = apertureFlux(images[moving], {star[0],star[1]}, channel);
+        if (!flux) continue;
+        const auto canvas = transformPoint(p, star[0], star[1]);
+        for (auto i : references) {
+            MosaicPoint local;
+            if (!inverseTransformPoint(placements[i],canvas.x,canvas.y,local)) continue;
+            if (auto ref = apertureFlux(images[i],local,channel)) {
+                ratios.push_back(*ref * corrections[i].gains[channel] / *flux);
+                break;
+            }
+        }
+    }
+    if (ratios.size() < 20) return {};
+    const double gain = median(ratios);
+    for (auto& r : ratios) r = std::abs(r-gain);
+    if (gain < .5 || gain > 2 || median(ratios) > .1*gain) return {};
+    return gain;
+}
+
 std::vector<ExposureCorrection> exposureCorrections(
     const std::vector<ImageBuffer>& images,
     const std::vector<MosaicPlacement>& placements,
     std::span<const std::size_t> order,
     bool& applied,
+    bool& stellarMatched,
     MosaicProgressReporter& progress,
     bool clampColor
 ) {
@@ -1116,6 +1253,7 @@ std::vector<ExposureCorrection> exposureCorrections(
         }
 
         const auto channelCount = std::min<std::uint16_t>(images[imageIndex].channels, 3);
+        unsigned stellarChannels = 0;
         for (std::uint16_t channel = 0; channel < channelCount; ++channel) {
             if (samples.reference[channel].empty()) {
                 continue;
@@ -1150,9 +1288,15 @@ std::vector<ExposureCorrection> exposureCorrections(
             const double fittedGain = movingVariance > varianceFloor
                 ? covariance / movingVariance
                 : 1.0;
-            const float gain = std::isfinite(fittedGain)
+            float gain = std::isfinite(fittedGain)
                 ? static_cast<float>(std::clamp(fittedGain, 0.5, 2.0))
                 : 1.0F;
+            if (!clampColor && images[imageIndex].colorEncoding == ColorEncoding::Linear) {
+                if (auto measured = stellarGain(images, placements, corrections, imageIndex, order.first(position), channel)) {
+                    gain = static_cast<float>(*measured);
+                    ++stellarChannels;
+                }
+            }
             corrections[imageIndex].gains[channel] = gain;
 
             std::vector<double> residuals;
@@ -1171,6 +1315,7 @@ std::vector<ExposureCorrection> exposureCorrections(
             }
         }
         applied = true;
+        stellarMatched = images.size() == 2 && stellarChannels == 3;
         const double fraction = images.size() <= 1
             ? 1.0
             : static_cast<double>(position) / static_cast<double>(images.size() - 1);
@@ -1330,6 +1475,7 @@ struct MultibandLevel {
 MosaicResult composeMultiband(const std::vector<ImageBuffer>& images, std::vector<MosaicPlacement> placements,
                               const std::vector<ExposureCorrection>& corrections, std::uint32_t width,
                               std::uint32_t height, bool exposureMatched, MosaicProgressReporter& progress,
+                              const std::vector<detail::MosaicSampling>& samplers,
                               bool clampColor) {
     try {
         const auto levelCount = multibandLevelCount(width, height);
@@ -1392,11 +1538,12 @@ MosaicResult composeMultiband(const std::vector<ImageBuffer>& images, std::vecto
 
                 const bool valid = blendRows(top, workRows, right - left + 1, [&](int outY) {
                     const float globalY = (static_cast<float>(outY) + 0.5F) / outputScaleY - 0.5F;
+                    std::size_t segment = 0;
                     for (int outX = left; outX <= right; ++outX) {
                         const float globalX = (static_cast<float>(outX) + 0.5F) / outputScaleX - 0.5F;
                         MosaicPoint originalLocal;
                         if (!inverseTransformPoint(
-                                placements[imageIndex], globalX, globalY, originalLocal)) {
+                                placements[imageIndex], globalX, globalY, originalLocal, &segment)) {
                             continue;
                         }
                         const float sourceX = (originalLocal.x + 0.5F) / sourceScaleX - 0.5F;
@@ -1405,6 +1552,9 @@ MosaicResult composeMultiband(const std::vector<ImageBuffer>& images, std::vecto
                         if (alpha <= 1.0e-6F) {
                             continue;
                         }
+                        std::array<float, 4> sampled;
+                        const bool reconstructed = levelIndex == 0 &&
+                            samplers[imageIndex].sample(sourceX, sourceY, sampled);
                         const float maskWeight = multibandWeight(*source, sourceX, sourceY);
                         const float baseWeight = maskWeight;
                         const float colorWeight = alpha * baseWeight;
@@ -1420,7 +1570,8 @@ MosaicResult composeMultiband(const std::vector<ImageBuffer>& images, std::vecto
                             if (hasAlpha(accumulator.image) && channel == 3) {
                                 continue;
                             }
-                            double value = sampleStraightColor(*source, sourceX, sourceY, channel);
+                            double value = reconstructed ? sampled[channel]
+                                                         : sampleStraightColor(*source, sourceX, sourceY, channel);
                             if (levelIndex == 0 && channel < corrections[imageIndex].offsets.size()) {
                                 value = value * corrections[imageIndex].gains[channel] +
                                         corrections[imageIndex].offsets[channel];
@@ -1665,9 +1816,9 @@ MosaicResult composeMosaic(
     MosaicProgressReporter& progress
 ) {
     const bool clampColor = options.fitsDecodeMode == FitsDecodeMode::DisplayNormalized;
-    bool exposureMatched = false;
+    bool exposureMatched = false, stellarMatched = false;
     const auto corrections = options.exposureMatching
-        ? exposureCorrections(images, placements, order, exposureMatched, progress, clampColor)
+        ? exposureCorrections(images, placements, order, exposureMatched, stellarMatched, progress, clampColor)
         : std::vector<ExposureCorrection>(images.size());
     if (!options.exposureMatching) {
         progress.report(MosaicProgressStage::ExposureMatching, 0.50, images.size());
@@ -1706,6 +1857,64 @@ MosaicResult composeMosaic(
         }
     }
 
+    std::vector<detail::MosaicSampling> samplers;
+    samplers.reserve(images.size());
+    for (std::size_t i = 0; i < images.size(); ++i) {
+        samplers.emplace_back(images[i], options, placements[i]);
+    }
+
+    const auto overlapBounds = [&](std::size_t i, std::size_t j) {
+        const auto a = transformedBounds(images[i], placements[i]), b = transformedBounds(images[j], placements[j]);
+        return std::array<double, 4>{std::ceil(std::max(a.minX, b.minX)), std::ceil(std::max(a.minY, b.minY)),
+                                     std::floor(std::min(a.maxX, b.maxX)) + 1., std::floor(std::min(a.maxY, b.maxY)) + 1.};
+    };
+    std::optional<MosaicBackgroundMatch> field;
+    // Blend the fitted low-frequency background across the full common
+    // support. High-frequency details retain the original feather weights.
+    // A smooth roll-off over 1.5 feather radii avoids sharp transitions
+    // both at a low-coverage boundary and where the feather ramp saturates.
+    const auto backgroundFraction = [&](MosaicPoint a, MosaicPoint b, float alphaA, float alphaB) {
+        const auto weight = [&](unsigned i, MosaicPoint p, float coverage) {
+            const float distance = std::max(0.F, std::min({p.x + 1, p.y + 1, images[i].width - p.x, images[i].height - p.y}));
+            const float radius = .12F * std::min(images[i].width, images[i].height);
+            return coverage * distance / (radius + distance);
+        };
+        const double wa = weight(0, a, alphaA), wb = weight(1, b, alphaB);
+        return wb / std::max(1.e-12, wa + wb);
+    };
+    const auto applyField = [&](double x, double y, MosaicPoint a, MosaicPoint b, auto& first, auto& second) {
+        const double weight = backgroundFraction(a, b, sampleCoverage(images[0], a.x, a.y), sampleCoverage(images[1], b.x, b.y));
+        const auto delta = field->evaluate(x, y);
+        for (unsigned c = 0; c < 3; ++c) {
+            first[c] -= weight * delta;
+            second[c] += (1 - weight) * delta;
+        }
+    };
+    const auto overlapSample = [&](std::size_t i, std::size_t j, double x, double y) -> std::optional<detail::MosaicSeamSample> {
+        MosaicPoint a, b;
+        if (!inverseTransformPoint(placements[i], float(x), float(y), a) ||
+            !inverseTransformPoint(placements[j], float(x), float(y), b) ||
+            sampleCoverage(images[i], a.x, a.y) < .99F || sampleCoverage(images[j], b.x, b.y) < .99F)
+            return {};
+        detail::MosaicSeamSample values{};
+        for (std::uint16_t c = 0; c < std::min<std::uint16_t>(3, images[i].channels); ++c) {
+            values[0][c] = sampleStraightColor(images[i], a.x, a.y, c);
+            values[1][c] = sampleStraightColor(images[j], b.x, b.y, c);
+            values[2][c] = values[0][c] * corrections[i].gains[c] + corrections[i].offsets[c];
+            values[3][c] = values[1][c] * corrections[j].gains[c] + corrections[j].offsets[c];
+            if (clampColor) {
+                values[2][c] = std::clamp(values[2][c], 0., 1.);
+                values[3][c] = std::clamp(values[3][c], 0., 1.);
+            }
+        }
+        if (field) applyField(x, y, a, b, values[2], values[3]);
+        return values;
+    };
+    if (options.adaptiveBackground && stellarMatched && options.blendMode == MosaicBlendMode::Feather) {
+        field = detail::fitMosaicBackground(overlapBounds(0, 1),
+            [&](double x, double y) { return overlapSample(0, 1, x, y); });
+    }
+
     std::optional<MosaicSeamDiagnostics> seams;
     if (options.seamDiagnostics) {
         seams.emplace();
@@ -1715,58 +1924,50 @@ MosaicResult composeMosaic(
         seams->encoding = images.front().colorEncoding == ColorEncoding::Linear ? "linear" :
                           images.front().colorEncoding == ColorEncoding::SRGB ? "srgb" : "unknown";
         seams->corrections = corrections;
-        std::vector<MosaicBounds> bounds;
-        for (std::size_t i = 0; i < images.size(); ++i) bounds.push_back(transformedBounds(images[i], placements[i]));
+        seams->backgroundMatch = field;
         for (std::size_t j = 1; j < images.size(); ++j) for (std::size_t i = 0; i < j; ++i) {
-            const double left = std::ceil(std::max(bounds[i].minX, bounds[j].minX));
-            const double top = std::ceil(std::max(bounds[i].minY, bounds[j].minY));
-            const double right = std::floor(std::min(bounds[i].maxX, bounds[j].maxX)) + 1;
-            const double bottom = std::floor(std::min(bounds[i].maxY, bounds[j].maxY)) + 1;
-            if (right <= left || bottom <= top) continue;
-            auto sample = [&](double x, double y) -> std::optional<detail::MosaicSeamSample> {
-                MosaicPoint a, b;
-                if (!inverseTransformPoint(placements[i], float(x), float(y), a) ||
-                    !inverseTransformPoint(placements[j], float(x), float(y), b) ||
-                    sampleCoverage(images[i], a.x, a.y) < .99F || sampleCoverage(images[j], b.x, b.y) < .99F)
-                    return std::nullopt;
-                detail::MosaicSeamSample values{};
-                for (std::uint16_t c = 0; c < seams->channels; ++c) {
-                    values[0][c] = sampleStraightColor(images[i], a.x, a.y, c);
-                    values[1][c] = sampleStraightColor(images[j], b.x, b.y, c);
-                    values[2][c] = values[0][c] * corrections[i].gains[c] + corrections[i].offsets[c];
-                    values[3][c] = values[1][c] * corrections[j].gains[c] + corrections[j].offsets[c];
-                    if (clampColor) {
-                        values[2][c] = std::clamp(values[2][c], 0., 1.);
-                        values[3][c] = std::clamp(values[3][c], 0., 1.);
-                    }
-                }
-                return values;
-            };
-            seams->pairs.push_back(detail::measureMosaicSeam(i, j, {left, top, right, bottom}, seams->channels, sample));
+            const auto bounds = overlapBounds(i, j);
+            if (bounds[2] <= bounds[0] || bounds[3] <= bounds[1]) continue;
+            seams->pairs.push_back(detail::measureMosaicSeam(i, j, bounds, seams->channels,
+                [&](double x, double y) { return overlapSample(i, j, x, y); }));
         }
     }
-    const auto inspectFinal=[&](MosaicResult& result) {
-        if(!result.ok||!seams)return;
-        for(auto& pair:seams->pairs){
-            const auto sample=[&](double x,double y)->std::optional<detail::MosaicFinalSample>{
-                if(sampleCoverage(result.image,float(x),float(y))<.99F)return std::nullopt;
+    const auto inspectFinal = [&](MosaicResult& result) {
+        if (!result.ok || !seams)
+            return;
+        for (auto& pair : seams->pairs) {
+            const auto sample = [&](double x, double y) -> std::optional<detail::MosaicFinalSample> {
+                if (sampleCoverage(result.image, float(x), float(y)) < .99F)
+                    return std::nullopt;
                 detail::MosaicFinalSample values{};
-                for(unsigned k=0;k<2;++k){const auto index=k==0?pair.first:pair.second;MosaicPoint source;
-                    if(!inverseTransformPoint(result.placements[index],float(x),float(y),source)||sampleCoverage(images[index],source.x,source.y)<.99F)return std::nullopt;
-                    for(unsigned c=0;c<seams->channels;++c){
-                        values[k][c]=sampleStraightColor(images[index],source.x,source.y,c)*corrections[index].gains[c]+corrections[index].offsets[c];
-                        if(clampColor)values[k][c]=std::clamp(values[k][c],0.,1.);
+                MosaicPoint local[2];
+                for (unsigned k = 0; k < 2; ++k) {
+                    const auto index = k == 0 ? pair.first : pair.second;
+                    auto& source = local[k];
+                    if (!inverseTransformPoint(result.placements[index], float(x), float(y), source) ||
+                        sampleCoverage(images[index], source.x, source.y) < .99F)
+                        return std::nullopt;
+                    std::array<float, 4> sampled;
+                    const bool reconstructed = samplers[index].sample(source.x, source.y, sampled);
+                    for (unsigned c = 0; c < seams->channels; ++c) {
+                        const double value =
+                            reconstructed ? sampled[c] : sampleStraightColor(images[index], source.x, source.y, c);
+                        values[k][c] = value * corrections[index].gains[c] + corrections[index].offsets[c];
+                        if (clampColor)
+                            values[k][c] = std::clamp(values[k][c], 0., 1.);
                     }
                 }
-                for(unsigned c=0;c<seams->channels;++c)values[2][c]=sampleStraightColor(result.image,float(x),float(y),c);
+                if (field) applyField(x, y, local[0], local[1], values[0], values[1]);
+                for (unsigned c = 0; c < seams->channels; ++c)
+                    values[2][c] = sampleStraightColor(result.image, float(x), float(y), c);
                 return values;
             };
-            pair.final=detail::measureFinalMosaicSeam(pair.summary.bounds,seams->channels,sample);
+            pair.final = detail::measureFinalMosaicSeam(pair.summary.bounds, seams->channels, sample);
         }
     };
     if (options.blendMode == MosaicBlendMode::Multiband) {
         auto result = composeMultiband(
-            images, std::move(placements), corrections, width, height, exposureMatched, progress, clampColor);
+            images, std::move(placements), corrections, width, height, exposureMatched, progress, samplers, clampColor);
         inspectFinal(result);
         result.seams = std::move(seams);
         return result;
@@ -1808,16 +2009,32 @@ MosaicResult composeMosaic(
         const double workEnd = 0.50 + 0.38 * static_cast<double>(imageIndex + 1) /
             static_cast<double>(images.size());
         progress.report(MosaicProgressStage::Blending, workStart, imageIndex + 1, 0, workRows);
+        // Integral translations need no interpolation, including the anchor panel.
+        const auto& place = placements[imageIndex];
+        const bool direct = !place.sky && place.residuals.empty() && place.a == 1 && place.d == 1 &&
+            place.b == 0 && place.c == 0 && place.x == std::floor(place.x) && place.y == std::floor(place.y);
         const bool valid = blendRows(top, workRows, right - left + 1, [&](int outY) {
+            std::size_t segment = 0;
             for (int outX = left; outX <= right; ++outX) {
                 MosaicPoint source;
-                if (!inverseTransformPoint(
-                        placements[imageIndex], static_cast<float>(outX), static_cast<float>(outY), source)) {
-                    continue;
+                std::array<float, 4> sampled;
+                const float* pixel = nullptr;
+                float alpha;
+                if (direct) {
+                    source = {outX - place.x, outY - place.y};
+                    if (source.x < 0 || source.y < 0 || source.x >= image.width || source.y >= image.height)
+                        continue;
+                    pixel = image.pixels.data() + (std::size_t(source.y)*image.width + std::size_t(source.x))*image.channels;
+                    alpha = hasAlpha(image) ? std::clamp(pixel[3],0.F,1.F) : 1.F;
+                } else {
+                    if (!inverseTransformPoint(place, float(outX), float(outY), source, &segment)) continue;
+                    alpha = sampleCoverage(image, source.x, source.y);
                 }
-                const float alpha = sampleCoverage(image, source.x, source.y);
                 if (alpha <= 1.0e-6F) {
                     continue;
+                }
+                if (!pixel && samplers[imageIndex].sample(source.x, source.y, sampled)) {
+                    pixel = sampled.data();
                 }
                 float blendWeight = 1.0F;
                 if (options.blendMode == MosaicBlendMode::Feather) {
@@ -1833,12 +2050,24 @@ MosaicResult composeMosaic(
                     ? output.pixels[outputOffset + 3]
                     : weights[outputPixel];
                 const double combinedColorWeight = previousColorWeight + colorWeight;
-                const double incomingFraction = colorWeight / combinedColorWeight;
+                const bool first = previousColorWeight == 0;
+                const double incomingFraction = first ? 1 : colorWeight / combinedColorWeight;
+                double shift = 0;
+                if (field && !first) {
+                    // This is the weighted sum of (-w * delta, (1-w) * delta).
+                    // No correction, extrapolation or clipping in one-panel pixels.
+                    MosaicPoint a;
+                    if (inverseTransformPoint(placements[0], float(outX), float(outY), a)) {
+                        const float alphaA = hasAlpha(output) ? weights[outputPixel] : 1.F;
+                        const double w = backgroundFraction(a, source, alphaA, alpha);
+                        shift = (incomingFraction - w) * field->evaluate(outX, outY);
+                    }
+                }
                 for (std::uint16_t channel = 0; channel < output.channels; ++channel) {
                     if (hasAlpha(output) && channel == 3) {
                         continue;
                     }
-                    double value = sampleStraightColor(image, source.x, source.y, channel);
+                    double value = pixel ? pixel[channel] : sampleStraightColor(image, source.x, source.y, channel);
                     if (channel < corrections[imageIndex].offsets.size()) {
                         value = value * corrections[imageIndex].gains[channel] +
                                 corrections[imageIndex].offsets[channel];
@@ -1847,7 +2076,7 @@ MosaicResult composeMosaic(
                         }
                     }
                     const double previous = output.pixels[outputOffset + channel];
-                    const double blended = previous + (value - previous) * incomingFraction;
+                    const double blended = first ? value : previous + (value - previous) * incomingFraction + shift;
                     if (!representableFloat(blended)) {
                         return false;
                     }
@@ -1872,7 +2101,7 @@ MosaicResult composeMosaic(
         if (!valid) return mosaicError("ImageValueInvalid", "Mosaic values exceed the Float32 range");
     }
 
-    for (std::uint32_t y = 0; y < output.height; ++y) {
+    const bool normalized = blendRows(0, output.height, output.width, [&](int y) {
         for (std::uint32_t x = 0; x < output.width; ++x) {
             const auto pixel = static_cast<std::size_t>(y) * output.width + x;
             const auto offset = pixel * output.channels;
@@ -1885,7 +2114,7 @@ MosaicResult composeMosaic(
                     continue;
                 }
                 if (!std::isfinite(output.pixels[offset + channel])) {
-                    return mosaicError("ImageValueInvalid", "Mosaic contains non-finite values");
+                    return false;
                 }
                 if (clampColor) {
                     output.pixels[offset + channel] =
@@ -1897,8 +2126,11 @@ MosaicResult composeMosaic(
                     ? weights[pixel] : std::clamp(normalizationWeight / weights[pixel], 0.0F, 1.0F);
             }
         }
-        progress.reportRow(MosaicProgressStage::Normalizing, y + 1, output.height, 0.88, 0.98);
-    }
+        return true;
+    }, [&](std::uint32_t completed) {
+        progress.reportRow(MosaicProgressStage::Normalizing, completed, output.height, 0.88, 0.98);
+    });
+    if (!normalized) return mosaicError("ImageValueInvalid", "Mosaic contains non-finite values");
 
     MosaicResult result;
     result.ok = true;
@@ -2125,6 +2357,9 @@ MosaicResult MosaicBuilder::stitchHorizontal(const std::vector<std::filesystem::
                 k.position *= placement.residualAlongY ? outputScaleY : outputScaleX;
                 k.x *= outputScaleX;
                 k.y *= outputScaleY;
+                const float cross = placement.residualAlongY ? outputScaleX : outputScaleY;
+                k.crossMin *= cross; k.crossMax *= cross;
+                k.slopeX *= outputScaleX / cross; k.slopeY *= outputScaleY / cross;
             }
             placement.dx *= outputScaleX;
             placement.dy *= outputScaleY;

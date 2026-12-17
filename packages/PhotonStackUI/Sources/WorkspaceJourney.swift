@@ -38,7 +38,7 @@ struct WorkspaceJourneyState {
 
     func completed(_ step: WorkspaceJourneyStep) -> Bool {
         switch step {
-        case .importPhotos: lightCount > 0
+        case .importPhotos: lightCount >= 3
         case .review: analysisCurrent
         case .stack: resultCurrent
         case .finish, .export: false // Editing and exporting are explicit user choices.
@@ -68,7 +68,9 @@ extension PhotonStackWorkspaceModel {
 struct JourneyStepStrip<Step: CaseIterable & Hashable & RawRepresentable>: View where Step.RawValue == Int {
     let current: Step
     let chinese: Bool
+    let showTitles: Bool
     let identifier: String
+    @State private var hovered: Step?
     let title: (Step) -> String
     let completed: (Step) -> Bool
     let unavailable: (Step) -> Bool
@@ -78,25 +80,34 @@ struct JourneyStepStrip<Step: CaseIterable & Hashable & RawRepresentable>: View 
     var body: some View {
         HStack(spacing: 4) {
             ForEach(Array(Step.allCases), id: \.self) { step in
+                let active = current == step
+                let disabled = unavailable(step)
+                let showTitle = active || showTitles
                 Button { onSelect(step) } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: completed(step) ? "checkmark.circle.fill" : "\(step.rawValue + 1).circle")
-                        if current == step {
-                            Text(title(step)).fontWeight(.semibold)
+                        Image(systemName: !active && completed(step) ? "checkmark.circle.fill" : "\(step.rawValue + 1).circle")
+                            .font(.system(size: 14, weight: .medium))
+                        if showTitle {
+                            Text(title(step)).fontWeight(active ? .semibold : .regular).lineLimit(1)
                         }
                     }
-                    .padding(.horizontal, current == step ? 6 : 2)
-                    .frame(minWidth: 22, minHeight: 24)
-                    .foregroundStyle(current == step ? PhotonStackTheme.accent : Color.secondary)
-                    .background(current == step ? PhotonStackTheme.accentSubtle : .clear, in: Capsule())
+                    .padding(.horizontal, showTitle ? 7 : 0)
+                    .frame(minWidth: 28, minHeight: 26)
+                    .foregroundStyle(active ? PhotonStackTheme.accent : Color.primary)
+                    .background(active ? PhotonStackTheme.accentSubtle : Color.clear, in: Capsule())
+                    .background(hovered == step && !disabled ? Color.primary.opacity(0.08) : .clear, in: Capsule())
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .onHover { inside in
+                    if inside { hovered = step } else if hovered == step { hovered = nil }
+                }
                 .help(help(step))
                 .accessibilityIdentifier("\(identifier).\(step.rawValue)")
                 .accessibilityLabel(title(step))
                 .accessibilityValue(current == step ? (chinese ? "当前阶段" : "Current step")
                     : completed(step) ? (chinese ? "已完成" : "Completed") : "")
-                .disabled(unavailable(step))
+                .disabled(disabled)
             }
         }
         .fixedSize(horizontal: true, vertical: false)
@@ -107,10 +118,11 @@ struct JourneyStepStrip<Step: CaseIterable & Hashable & RawRepresentable>: View 
 @MainActor
 struct WorkspaceJourneyPresentation {
     let model: PhotonStackWorkspaceModel
-    let finishingRequested: Bool
+    let state: WorkspaceJourneyState
     private var chinese: Bool { model.language == .simplifiedChinese }
-    var state: WorkspaceJourneyState {
-        WorkspaceJourneyState(lightCount: model.lightAssets.count,
+    init(model: PhotonStackWorkspaceModel, finishingRequested: Bool) {
+        self.model = model
+        state = WorkspaceJourneyState(lightCount: model.lightAssets.count,
             analysisCurrent: model.journeyAnalysisIsCurrent, resultCurrent: model.journeyResultIsCurrent,
             finishingRequested: finishingRequested)
     }
@@ -118,10 +130,10 @@ struct WorkspaceJourneyPresentation {
     func unavailable(_ step: WorkspaceJourneyStep) -> Bool {
         if model.hasActiveProcessing { return true }
         switch step {
-        case .importPhotos: return false
-        case .review, .stack: return state.lightCount < 3
+        case .importPhotos, .review: return false // Review also offers to import missing lights.
+        case .stack: return state.lightCount < 3
         case .finish: return !model.canProcessCurrentInput
-        case .export: return !model.canExportCurrentImage
+        case .export: return !model.canRequestImageExport
         }
     }
 
@@ -130,7 +142,7 @@ struct WorkspaceJourneyPresentation {
         case .importPhotos: chinese ? "继续导入照片…" : "Add photos…"
         case .review: chinese ? "分析与筛片…" : "Analyze & review…"
         case .stack: chinese ? "确认筛片并堆栈…" : "Review & stack…"
-        case .finish, .export: chinese ? "导出成片…" : "Export image…"
+        case .finish, .export: model.exportActionTitle
         }
     }
 
@@ -143,17 +155,18 @@ struct WorkspaceJourneyPresentation {
         if model.hasActiveProcessing { return chinese ? "任务进行中" : "A task is running." }
         if unavailable(step) {
             switch step {
-            case .review, .stack: return chinese ? "请先导入至少 3 张同一天体的亮场。" : "Import at least 3 lights of one target first."
+            case .stack: return chinese ? "请先导入至少 3 张同一天体的亮场。" : "Import at least 3 lights of one target first."
             case .finish: return chinese ? "请先选择可读取的图像。" : "Select an available image first."
             case .export: return chinese ? "当前图像尚未就绪，无法导出。" : "The current image is not ready to export."
-            case .importPhotos: break
+            case .importPhotos, .review: break
             }
         }
         switch step {
         case .importPhotos: return (chinese ? "导入照片" : "Import photos") + " (⌘I)"
-        case .review, .stack: return (chinese ? "分析、筛片并确认堆栈" : "Analyze, review and confirm stacking") + " (⇧⌘D)"
+        case .review: return (chinese ? "打开分析与筛片工作流" : "Open analysis and review") + " (⇧⌘D)"
+        case .stack: return chinese ? "打开工作流，检查筛片结果并确认堆栈。" : "Open the workflow to review frames and confirm stacking."
         case .finish: return chinese ? "调整当前图像；保留原片。" : "Edit the current image while keeping the original."
-        case .export: return chinese ? "导出当前成片…" : "Export the current image…"
+        case .export: return model.exportActionTitle + " · " + model.exportSourceTitle
         }
     }
 

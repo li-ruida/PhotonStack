@@ -71,14 +71,35 @@ actor PreviewTextureLoader {
               image.bitsPerComponent == 8, image.colorSpace?.name == CGColorSpace.sRGB,
               let device, let queue, let pipeline else { return nil }
         let budget = min(256 << 20, device.recommendedMaxWorkingSetSize / 16)
-        guard image.width * image.height * 6 <= budget, !Task.isCancelled else { return nil }
-        let loader = MTKTextureLoader(device: device)
-        let options: [MTKTextureLoader.Option: Any] = [
-            .generateMipmaps: true, .SRGB: true, .origin: MTKTextureLoader.Origin.topLeft.rawValue,
-            .textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue)
-        ]
-        guard let texture = try? loader.newTexture(cgImage: image, options: options),
-              texture.mipmapLevelCount > 1, !Task.isCancelled else { return nil }
+        // Four staging bytes plus the mipmapped 8-bit RGBA texture per pixel.
+        guard image.width * image.height * 10 <= budget, !Task.isCancelled else { return nil }
+        // ImageIO review TIFFs can be ARGB in default byte order. An inferred
+        // BGRA texture would put alpha in blue and treat sRGB bytes as linear.
+        // Match the canvas pixel sampler and declare both byte order and transfer.
+        let width = image.width, height = image.height
+        let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: space, bitmapInfo: format) else { return nil }
+        context.setBlendMode(.copy)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard !Task.isCancelled, let data = context.data else { return nil }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm_srgb,
+            width: width, height: height, mipmapped: true)
+        descriptor.storageMode = device.hasUnifiedMemory ? .shared : .managed
+        descriptor.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: descriptor), texture.mipmapLevelCount > 1 else { return nil }
+        withExtendedLifetime(context) {
+            texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+                            withBytes: data, bytesPerRow: context.bytesPerRow)
+        }
+        // Renders use this same queue, so no CPU wait for mip generation.
+        guard !Task.isCancelled, let command = queue.makeCommandBuffer(),
+              let blit = command.makeBlitCommandEncoder() else { return nil }
+        blit.generateMipmaps(for: texture)
+        blit.endEncoding()
+        command.commit()
         return PreviewTexture(texture: texture, pipeline: pipeline, queue: queue)
     }
 

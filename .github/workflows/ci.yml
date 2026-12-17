@@ -28,3 +28,20 @@ jobs:
       - name: Test
         run: ctest --preset debug
 
+      - name: Swift workspace, storage and CLI integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PHOTONSTACK_TEST_CLI="$PWD/build/debug/apps/PhotonStackCLI/photonstack"
+          test -x "$PHOTONSTACK_TEST_CLI"
+          tools/scripts/test-swift.sh 2>&1 | tee "$RUNNER_TEMP/swift-test.log"
+
+      - name: Report skipped Swift tests and suite totals
+        if: always()
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/swift-test.log"
+          if [[ -s "$log" ]]; then
+            echo '### Swift test coverage' >> "$GITHUB_STEP_SUMMARY"
+            grep -E '(Test run with | skipped[. ]|Issue recorded)' "$log" >> "$GITHUB_STEP_SUMMARY" || true
+          fi

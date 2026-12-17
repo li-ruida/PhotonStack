@@ -497,6 +497,15 @@ public struct PhotonStackProject: Identifiable, Codable, Equatable, Sendable {
         let oldName = oldURL.lastPathComponent
         let replacementName = replacementURL.lastPathComponent
 
+        // The report is invalidated by the first relink. Retain only its
+        // content identities so later folders can still be verified after
+        // saving and reopening. This never authorizes stack/result reuse.
+        if deepSkySettings?.lastReport != nil {
+            let digests = recoverySourceDigests
+            for index in assets.indices {
+                assets[index].recoverySHA256 = digests[assets[index].originalURL.path]
+            }
+        }
         for index in assets.indices {
             guard var folder = assets[index].mosaicFolder else { continue }
             folder.frames = folder.frames.map { Self.urlsReferenceSameFile($0, oldURL) ? replacementURL : $0 }
@@ -606,6 +615,52 @@ public struct PhotonStackProject: Identifiable, Codable, Equatable, Sendable {
         }
         updatedAt = Date()
         return true
+    }
+
+    public var recoverySourceDigests: [String: String] {
+        var hashes = [String: String]()
+        func validated(_ digest: String?) -> String? {
+            guard let digest, digest.utf8.count == 64, digest.allSatisfy(\.isHexDigit) else { return nil }
+            return digest.lowercased()
+        }
+        for asset in assets {
+            if let hash = validated(asset.recoverySHA256) { hashes[asset.originalURL.path] = hash }
+        }
+        // A newer report supersedes saved evidence for that exact input,
+        // including when it no longer supplies a digest.
+        for frame in deepSkySettings?.lastReport?.frames ?? [] {
+            hashes[frame.input] = validated(frame.sha256)
+        }
+        return hashes
+    }
+
+    /// The representative asset is handled by relinkAsset. Map the remaining
+    /// panel frames in one pass, preserving each recorded selection, order,
+    /// original pointing directory and signature. A move invalidates cached
+    /// panel products without changing the evidence attached to past edits.
+    public mutating func relinkMosaicFrames(_ replacements: [URL: URL]) throws {
+        var paths = [String: URL]()
+        for (old, new) in replacements { paths[old.standardizedFileURL.path] = new }
+        func relocate(_ folder: MosaicPanelFolder) -> MosaicPanelFolder {
+            var result = folder
+            result.frames = folder.frames.map { paths[$0.standardizedFileURL.path] ?? $0 }
+            return result
+        }
+        var changed = false
+        for i in assets.indices {
+            guard let folder = assets[i].mosaicFolder else { continue }
+            let current = relocate(folder)
+            if folder != current { assets[i].mosaicFolder = current; changed = true }
+        }
+        for i in editGraph.operations.indices where editGraph.operations[i].kind == .mosaic {
+            guard let selection = editGraph.operations[i].parameters["panelSources"] else { continue }
+            let original = try MosaicPanelFolder.decodeSelection(selection)
+            let current = original.mapValues(relocate)
+            guard current != original else { continue }
+            editGraph.operations[i].parameters["panelSources"] = try MosaicPanelFolder.encodeFolders(current)
+            changed = true
+        }
+        if changed { updatedAt = Date() }
     }
 
     private static func replacingExactPath(
@@ -1285,7 +1340,12 @@ public struct RawProcessingOptions: Codable, Equatable, Sendable {
 
 public struct PhotonStackAsset: Identifiable, Codable, Equatable, Sendable {
     public var id: UUID
-    public var originalURL: URL
+    public var originalURL: URL {
+        didSet { if oldValue != originalURL { recoverySHA256 = nil } }
+    }
+    /// Last measured content identity for a pending relink. Optional on
+    /// older projects and cleared when a different source is assigned.
+    public internal(set) var recoverySHA256: String?
     public var kind: AssetKind
     public var role: CalibrationFrameRole
     public var metadata: AssetMetadata?
@@ -1311,6 +1371,7 @@ public struct PhotonStackAsset: Identifiable, Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id
         case originalURL
+        case recoverySHA256
         case kind
         case role
         case metadata
@@ -1322,6 +1383,7 @@ public struct PhotonStackAsset: Identifiable, Codable, Equatable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
         originalURL = try container.decode(URL.self, forKey: .originalURL)
+        recoverySHA256 = try container.decodeIfPresent(String.self, forKey: .recoverySHA256)
         kind = try container.decode(AssetKind.self, forKey: .kind)
         role = try container.decodeIfPresent(CalibrationFrameRole.self, forKey: .role) ?? .light
         metadata = try container.decodeIfPresent(AssetMetadata.self, forKey: .metadata)
@@ -1852,6 +1914,7 @@ public struct ProcessingParameters: Codable, Equatable, Sendable {
     public var mosaicAlignment: MosaicAlignmentMode
     public var mosaicBlendMode: MosaicBlendMode
     public var mosaicExposureMatching: Bool
+    public var mosaicAdaptiveBackground: Bool
     public var mosaicColumns: Int
     public var mosaicPreviewWidth: Int
     public var rawProcessingOptions: RawProcessingOptions
@@ -1892,6 +1955,7 @@ public struct ProcessingParameters: Codable, Equatable, Sendable {
         mosaicAlignment: MosaicAlignmentMode = .auto,
         mosaicBlendMode: MosaicBlendMode = .feather,
         mosaicExposureMatching: Bool = true,
+        mosaicAdaptiveBackground: Bool = true,
         mosaicColumns: Int = 2,
         mosaicPreviewWidth: Int = 1200,
         rawProcessingOptions: RawProcessingOptions = RawProcessingOptions()
@@ -1936,6 +2000,7 @@ public struct ProcessingParameters: Codable, Equatable, Sendable {
         self.mosaicAlignment = mosaicAlignment
         self.mosaicBlendMode = mosaicBlendMode
         self.mosaicExposureMatching = mosaicExposureMatching
+        self.mosaicAdaptiveBackground = mosaicAdaptiveBackground
         self.mosaicColumns = mosaicColumns
         self.mosaicPreviewWidth = mosaicPreviewWidth
         self.rawProcessingOptions = rawProcessingOptions
@@ -1977,6 +2042,7 @@ public struct ProcessingParameters: Codable, Equatable, Sendable {
         case mosaicAlignment
         case mosaicBlendMode
         case mosaicExposureMatching
+        case mosaicAdaptiveBackground
         case mosaicColumns
         case mosaicPreviewWidth
         case rawProcessingOptions
@@ -2028,6 +2094,7 @@ public struct ProcessingParameters: Codable, Equatable, Sendable {
         mosaicAlignment = try container.decodeIfPresent(MosaicAlignmentMode.self, forKey: .mosaicAlignment) ?? .manual
         mosaicBlendMode = try container.decodeIfPresent(MosaicBlendMode.self, forKey: .mosaicBlendMode) ?? legacy.mosaicBlendMode
         mosaicExposureMatching = try container.decodeIfPresent(Bool.self, forKey: .mosaicExposureMatching) ?? legacy.mosaicExposureMatching
+        mosaicAdaptiveBackground = try container.decodeIfPresent(Bool.self, forKey: .mosaicAdaptiveBackground) ?? legacy.mosaicAdaptiveBackground
         mosaicColumns = try container.decodeIfPresent(Int.self, forKey: .mosaicColumns) ?? legacy.mosaicColumns
         mosaicPreviewWidth = try container.decodeIfPresent(Int.self, forKey: .mosaicPreviewWidth) ?? legacy.mosaicPreviewWidth
         rawProcessingOptions = try container.decodeIfPresent(RawProcessingOptions.self, forKey: .rawProcessingOptions) ?? legacy.rawProcessingOptions
@@ -2070,6 +2137,7 @@ public struct ProcessingParameters: Codable, Equatable, Sendable {
         try container.encode(mosaicAlignment, forKey: .mosaicAlignment)
         try container.encode(mosaicBlendMode, forKey: .mosaicBlendMode)
         try container.encode(mosaicExposureMatching, forKey: .mosaicExposureMatching)
+        try container.encode(mosaicAdaptiveBackground, forKey: .mosaicAdaptiveBackground)
         try container.encode(mosaicColumns, forKey: .mosaicColumns)
         try container.encode(mosaicPreviewWidth, forKey: .mosaicPreviewWidth)
         try container.encode(rawProcessingOptions, forKey: .rawProcessingOptions)

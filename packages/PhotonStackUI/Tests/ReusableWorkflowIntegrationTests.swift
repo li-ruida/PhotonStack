@@ -11,7 +11,7 @@ private func workflowTestRoot() throws -> URL {
     return root
 }
 
-private func workflowTestFrames(in folder: URL, count: Int = 3, sky: Double = 100, starAmplitude: Double = 30) throws -> [URL] {
+private func workflowTestFrames(in folder: URL, count: Int = 3, sky: Double = 100, starAmplitude: Double = 30, invalidTopRows: Int = 0) throws -> [URL] {
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     return try (0..<count).map { frame in
         let url = folder.appendingPathComponent("light-\(frame).fits")
@@ -24,7 +24,7 @@ private func workflowTestFrames(in folder: URL, count: Int = 3, sky: Double = 10
             for x in 0..<64 {
                 let r2 = Double((x - 32) * (x - 32) + (y - 32) * (y - 32))
                 let value = Float(sky + Double(frame * 2) + starAmplitude * exp(-r2 / 80) + Double((x * 13 + y * 17 + frame * 7) % 19) * 0.1)
-                var big = value.bitPattern.bigEndian
+                var big = (y < invalidTopRows ? Float.nan : value).bitPattern.bigEndian
                 withUnsafeBytes(of: &big) { data.append(contentsOf: $0) }
             }
         }
@@ -89,6 +89,13 @@ func reusableWorkflowLegacyStackSurvivesSourceRemovalAndRebindsCalibration(calib
     try #require(item.status == .succeeded, Comment(rawValue: item.message))
     let output = try #require(item.output)
     #expect(try workflowPixels(output) == workflowPixels(expected))
+    let run = try #require(batch.outputDirectory)
+    let reopened = WorkflowBatchRun()
+    try await reopened.run(workflow: loaded, folders: [target], output: run, resuming: true) { _, _, _, _ in
+        throw WorkflowError("A verified task must not be submitted again")
+    }
+    #expect(reopened.reusedCount == 1 && reopened.items.first?.output == output)
+    #expect(reopened.items.first?.sources?.filter { $0.role == "darks" }.count == (calibrated ? 3 : 0))
     #expect(try allInputs.map { try Data(contentsOf: $0) } == inputBytes)
 }
 
@@ -249,8 +256,8 @@ func reusableWorkflowDeepSkyCalibrationUsesNewFolderPathsAndMinimumFrames() asyn
     #expect(saved.map(\.status) == batch.items.map(\.status))
 }
 
-@Test(.enabled(if: ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"] != nil)) @MainActor
-func reusableWorkflowCapturesStackAndFinishingAndRunsNewTargetsAtFullResolution() async throws {
+@Test(.enabled(if: ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"] != nil), arguments: [false, true]) @MainActor
+func reusableWorkflowCapturesStackAndFinishingAndRunsNewTargetsAtFullResolution(developed: Bool) async throws {
     let root = try workflowTestRoot()
     defer { try? FileManager.default.removeItem(at: root) }
     let service = CLIProcessingService(executableURL: URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"])))
@@ -260,21 +267,42 @@ func reusableWorkflowCapturesStackAndFinishingAndRunsNewTargetsAtFullResolution(
     project.addAssets(from: sourceInputs)
     var settings = DeepSkySettings()
     settings.values = ["registration.mode": "none", "selection.measure-stars": "off", "background.model": "none", "develop.stellar-balance": "off", "develop.tone-scale": "10", "develop.white-point": "200", "stack.method": "maximum"]
+    settings.values["develop.enabled"] = developed ? "on" : "off"
     settings.setCompatibleValue("maximum", for: "stack.method", schema: try await service.deepSkySchema())
     project.deepSkySettings = settings
     let model = PhotonStackWorkspaceModel(project: project, autosaveEnabled: false, processingService: service,
                                         previewDirectory: root.appendingPathComponent("source-cache"))
     await model.runDeepSkyWorkflow(analyzeOnly: false)
-    #expect(model.errorMessage == nil)
+    try #require(model.errorMessage == nil, Comment(rawValue: model.errorMessage ?? ""))
+    if !developed {
+        let master = try #require(model.visibleScientificMaster)
+        #expect(master.lastPathComponent == "stack-cropped.fits")
+        model.fitsMode = .auto
+        model.canvas.displayedFITSReview = model.canvas.reviews.key(master.path, model: model, mode: .auto)
+        await model.createFITSReviewCopy()
+        let copy = try #require(model.project.editGraph.operations.last)
+        try #require(copy.isFITSReviewCopy && copy.parameters["sourceStackID"] != nil)
+        model.fitsMode = .linear
+    }
     await model.colorSaturatePreview(amount: 0.15)
-    #expect(model.errorMessage == nil)
+    try #require(model.errorMessage == nil, Comment(rawValue: model.errorMessage ?? ""))
     let workflow = try await model.captureReusableWorkflow(name: "Maximum + saturation")
-    #expect(workflow.steps.map(\.kind) == [.stack, .colorSaturate])
+    let kinds: [ProcessingOperationKind] = developed ? [.stack, .colorSaturate] : [.stack, .stretch, .colorSaturate]
+    try #require(workflow.steps.map(\.kind) == kinds)
+    if !developed {
+        #expect(workflow.steps[1].fitsPreviewMode == .auto)
+        #expect(workflow.steps[1].parameters["sourceStackID"] == nil)
+    }
+    let expected = root.appendingPathComponent("expected.tiff")
+    await model.exportCurrentImage(to: expected)
+    try #require(model.errorMessage == nil, Comment(rawValue: model.errorMessage ?? ""))
     #expect(workflow.steps.first?.deepSkyValues?["stack.method"] == "maximum")
     #expect(workflow.steps.last?.parameters["amount"] == "0.15")
     #expect(!String(decoding: try JSONEncoder().encode(workflow), as: UTF8.self).contains(root.path))
     let sourceProject = model.project
     let sourcePreview = model.previewURL
+    try FileManager.default.removeItem(at: source)
+    try FileManager.default.removeItem(at: root.appendingPathComponent("source-cache"))
     let targetA = root.appendingPathComponent("target-a")
     let targetB = root.appendingPathComponent("target-b")
     let targets = try workflowTestFrames(in: targetA, count: 7) + workflowTestFrames(in: targetB, count: 7)
@@ -297,6 +325,7 @@ func reusableWorkflowCapturesStackAndFinishingAndRunsNewTargetsAtFullResolution(
     let a = try #require(batch.items[0].output)
     let b = try #require(batch.items[1].output)
     #expect(try workflowPixels(a) == workflowPixels(b))
+    #expect(try workflowPixels(a) == workflowPixels(expected))
 }
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"] != nil)) @MainActor
@@ -323,4 +352,105 @@ func reusableWorkflowPostOnlyUsesEachNewImageAndRejectsFlatCapture() async throw
         _ = try await service.convert(input: stretched, output: expected, options: workflow.exportOptions)
         #expect(try workflowPixels(output) == workflowPixels(expected))
     }
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"] != nil)) @MainActor
+func reusableWorkflowFITSFinishingRebindsCoverageAndIgnoresTIFFProxies() async throws {
+    let root = try workflowTestRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let cli = try #require(ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"])
+    let service = CLIProcessingService(executableURL: URL(fileURLWithPath: cli))
+    let source = try workflowTestFrames(in: root.appendingPathComponent("source"), count: 1, invalidTopRows: 4)[0]
+    var project = PhotonStackProject(name: "FITS")
+    project.addAssets(from: [source])
+    let model = PhotonStackWorkspaceModel(project: project, autosaveEnabled: false,
+        processingService: service, previewDirectory: root.appendingPathComponent("cache"))
+    model.showSelectedOriginal()
+    model.setDeepSkyValue("1.25", for: "decode.cfa-red")
+    model.setDeepSkyValue("bilinear", for: "decode.demosaic")
+    _ = try await model.canvas.reviews.load(source.path, model: model)
+    model.canvas.displayedFITSReview = model.canvas.reviews.key(source.path, model: model)
+    try #require(model.canTrimFITSReview)
+    await model.createFITSReviewCopy(trimCoverage: true)
+    let recorded = try #require(model.project.editGraph.operations.last)
+    try #require(recorded.parameters["coverageCrop"] == "0,4,64,60")
+    let captured = try await model.captureReusableWorkflow(name: "FITS trim")
+    let repository = WorkflowRepository(url: root.appendingPathComponent("library.json"))
+    _ = try await repository.save(captured)
+    let workflow = try #require(try await repository.load().first)
+    try #require(workflow.steps.count == 1 && !workflow.combinesFrames)
+    let step = workflow.steps[0]
+    #expect(step.parameters["trimCoverage"] == "full" && step.parameters["coverageCrop"] == nil)
+    #expect(step.fitsReviewDecode == FITSReviewDecode(debayer: "on", demosaic: "bilinear", gains: "1.25,1,1"))
+    try FileManager.default.removeItem(at: source)
+    try FileManager.default.removeItem(at: root.appendingPathComponent("cache"))
+    model.fitsMode = .linear
+    model.setDeepSkyValue("2", for: "decode.cfa-red")
+
+    let folder = root.appendingPathComponent("target")
+    let target = try workflowTestFrames(in: folder, count: 1, sky: 80, invalidTopRows: 9)[0]
+    let original = try Data(contentsOf: target)
+    let proxy = folder.appendingPathComponent("stack-preview.tiff")
+    try Data([1]).write(to: proxy)
+    let batch = WorkflowBatchRun()
+    try await batch.run(workflow: workflow, folders: [folder], output: root) { plan, inputs, directory, progress in
+        try await model.executeReusableWorkflow(workflow, plan: plan, inputs: inputs, directory: directory, onStep: progress)
+    }
+    try #require(batch.items.count == 1)
+    let output = try #require(batch.items[0].output, Comment(rawValue: batch.items[0].message))
+    let expected = root.appendingPathComponent("target-trimmed.tiff")
+    _ = try await service.runCLI(arguments: ["review-preview", "--input", target.path, "--output", expected.path,
+        "--fits-preview", "neutral", "--fits-demosaic", "bilinear", "--fits-cfa-gains", "1.25,1,1",
+        "--preview-depth", "16", "--trim-coverage", "full"])
+    #expect(model.imagePixelSize(at: output)?.height == 55)
+    #expect(try workflowPixels(output) == workflowPixels(expected))
+    #expect(try Data(contentsOf: target) == original)
+    #expect(try Data(contentsOf: proxy) == Data([1]))
+}
+
+@Test @MainActor func reusableWorkflowResumeChecksInputsOutputsIdentityAndRetriesNewAttempts() async throws {
+    let root = try workflowTestRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let folder = root.appendingPathComponent("input")
+    let lights = try workflowTestFrames(in: folder)
+    let workflow = ReusableWorkflow(name: "resume", steps: [.init(kind: .stretch)])
+    let first = WorkflowBatchRun()
+    var calls: [String] = []
+    let execute: WorkflowBatchRun.Executor = { _, inputs, directory, progress in
+        calls.append(inputs[0].lastPathComponent)
+        if calls.count == 2 && calls.first == "light-0.fits" { throw CancellationError() }
+        progress(1, "export")
+        let url = directory.appendingPathComponent("result.tiff")
+        try Data([1, 2, 3]).write(to: url)
+        return url
+    }
+    await #expect(throws: CancellationError.self) {
+        try await first.run(workflow: workflow, folders: [folder], output: root, engineIdentity: "A", execute: execute)
+    }
+    let original = try #require(first.items[0].output)
+    let interrupted = try #require(first.items[1].directory)
+    let directory = try #require(first.outputDirectory)
+    let resumed = WorkflowBatchRun()
+    calls = []
+    await #expect(throws: (any Error).self) {
+        try await resumed.run(workflow: workflow, folders: [folder], output: directory, resuming: true, engineIdentity: "B", execute: execute)
+    }
+    let saved = try await WorkflowJournal.open(directory, engine: "A")
+    try await resumed.run(workflow: saved.workflow, folders: saved.journal.folders, output: directory, resuming: true, engineIdentity: "A", execute: execute)
+    #expect(calls == ["light-1.fits", "light-2.fits"])
+    #expect(resumed.reusedCount == 1 && resumed.items[1].directory != interrupted)
+    #expect(resumed.items.allSatisfy { $0.status == .succeeded })
+    let edited = Data([9, 8, 7])
+    try edited.write(to: original)
+    calls = []
+    try await resumed.run(workflow: workflow, folders: [folder], output: directory, resuming: true, engineIdentity: "A", execute: execute)
+    #expect(resumed.reusedCount == 2 && calls == ["light-0.fits"] && resumed.items[0].output != original)
+    #expect(try Data(contentsOf: original) == edited)
+    calls = []
+    try edited.write(to: lights[1])
+    try await resumed.run(workflow: workflow, folders: [folder], output: directory, resuming: true, engineIdentity: "A", execute: execute)
+    #expect(calls.isEmpty && resumed.items[1].status == .failed && resumed.reusedCount == 2)
+    let recipe = directory.appendingPathComponent("workflow.json")
+    try Data("{}".utf8).write(to: recipe)
+    await #expect(throws: (any Error).self) { try await WorkflowJournal.open(directory, engine: "A") }
 }

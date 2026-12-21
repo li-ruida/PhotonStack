@@ -14,6 +14,8 @@ struct WorkspaceWelcomeView: View {
     let onEditMaster: () -> Void
     let onOpenProject: () -> Void
     let onOpenRecentProject: (RecentProject) -> Void
+    var onForget: (RecentProject) -> Void = { _ in }
+    var onDelete: (RecentProject) -> Void = { _ in }
 
     private func text(_ zh: String, _ en: String) -> String { chinese ? zh : en }
     private func help(_ zh: String, _ en: String) -> String {
@@ -130,25 +132,39 @@ struct WorkspaceWelcomeView: View {
 
     private var recentProjectList: some View {
         VStack(spacing: 4) {
-            ForEach(recentProjects.prefix(5)) { recent in
-                Button { onOpenRecentProject(recent) } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "doc").foregroundStyle(PhotonStackTheme.textSecondary)
-                            .accessibilityHidden(true)
-                        Text(recent.name).lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength: 12)
-                        Text(recent.directory.deletingLastPathComponent().path)
-                            .font(.caption).foregroundStyle(PhotonStackTheme.textSecondary)
-                            .lineLimit(1).truncationMode(.middle).layoutPriority(-1)
+            ForEach(recentProjects) { recent in
+                HStack(spacing: 6) {
+                    Button { onOpenRecentProject(recent) } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "doc").foregroundStyle(PhotonStackTheme.textSecondary)
+                                .accessibilityHidden(true)
+                            Text(recent.name).lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 12)
+                            Text(recent.directory.deletingLastPathComponent().path)
+                                .font(.caption).foregroundStyle(PhotonStackTheme.textSecondary)
+                                .lineLimit(1).truncationMode(.middle).layoutPriority(-1)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
-                    .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.bordered)
+                    .disabled(busy)
+                    .help(busy ? help("", "") : recent.directory.path)
+                    .accessibilityLabel(text("打开项目：", "Open project: ") + recent.name)
+                    .accessibilityIdentifier("journey.recent-project.\(recent.id.uuidString)")
+                    Menu {
+                        Button(text("从最近项目移除", "Remove from Recent Projects")) { onForget(recent) }
+                        Divider()
+                        Button(role: .destructive) { onDelete(recent) } label: {
+                            Label(text("删除项目…", "Delete Project…"), systemImage: "trash")
+                        }
+                    } label: {
+                        Label(text("项目操作", "Project Actions"), systemImage: "ellipsis.circle")
+                    }
+                    .labelStyle(.iconOnly).menuStyle(.borderlessButton).menuIndicator(.hidden)
+                    .fixedSize().disabled(busy)
+                    .help(text("项目操作", "Project Actions"))
                 }
-                .buttonStyle(.bordered)
-                .disabled(busy)
-                .help(busy ? help("", "") : recent.directory.path)
-                .accessibilityLabel(text("打开项目：", "Open project: ") + recent.name)
-                .accessibilityIdentifier("journey.recent-project.\(recent.id.uuidString)")
             }
         }
     }

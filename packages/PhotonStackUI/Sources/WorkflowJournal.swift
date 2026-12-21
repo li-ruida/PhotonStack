@@ -73,7 +73,7 @@ struct WorkflowJournal: Codable, Sendable {
             }
         }
         for (i, item) in items.enumerated() {
-            guard item.inputs.count <= 2000, item.inputs.allSatisfy(\.isFileURL) else { throw bad }
+            guard item.inputs.count <= DeepSkyLightLimit.maximum, item.inputs.allSatisfy(\.isFileURL) else { throw bad }
             if let directory = item.directory {
                 let expected = root.appendingPathComponent(item.directoryName(index: i), isDirectory: true)
                 guard directory.isFileURL, directory.standardizedFileURL.path == expected.path else { throw bad }

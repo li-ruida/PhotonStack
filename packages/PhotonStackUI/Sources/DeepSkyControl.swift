@@ -19,6 +19,8 @@ struct DeepSkyControl: View {
 }
 
 struct DeepSkyRecipeSheet: View {
+    @AppStorage(DeepSkyLightLimit.key) private var configuredLimit = DeepSkyLightLimit.defaultValue
+    private var lightLimit: Int { DeepSkyLightLimit.normalized(configuredLimit) }
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var model: PhotonStackWorkspaceModel
     @Binding var presented: Bool
@@ -93,7 +95,7 @@ struct DeepSkyRecipeSheet: View {
                     SkyProfileControl(model: model, schema: schema)
                 }
                 StackModeControl(model: model)
-                DeepSkyPreflightView(model: model)
+                DeepSkyPreflightView(model: model).disabled(lightCount > lightLimit)
             }
         } content: {
             VStack(alignment: .leading, spacing: 12) {
@@ -125,7 +127,15 @@ struct DeepSkyRecipeSheet: View {
             if model.isProcessing && (report != nil || tab == 0) {
                 DeepSkyProcessingView(presentation: processingPresentation, compact: true)
             }
-            if let error = model.errorMessage {
+            if lightCount > lightLimit && !model.isProcessing {
+                HStack {
+                    Label(DeepSkyLightLimit.message(count: lightCount, limit: lightLimit, chinese: chinese),
+                          systemImage: "exclamationmark.triangle").foregroundStyle(PhotonStackTheme.warning)
+                    if lightCount <= DeepSkyLightLimit.maximum {
+                        SettingsLink { Text(chinese ? "打开设置" : "Open Settings") }
+                    }
+                }
+            } else if let error = model.errorMessage {
                 StatusBanner(kind: .error, message: model.localizedMessage(error), chinese: chinese)
             }
             ViewThatFits(in: .horizontal) {
@@ -204,7 +214,7 @@ struct DeepSkyRecipeSheet: View {
             }
             if reportIsCurrent {
                 Button(chinese ? "重新分析" : "Analyze again") { analyze() }
-                    .disabled(model.lightAssets.count < 3 || model.deepSkySchema == nil)
+                    .disabled(model.lightAssets.count < 3 || model.lightAssets.count > lightLimit || model.deepSkySchema == nil)
                     .help(model.lightAssets.count < 3 ? (chinese ? "请先导入至少三张亮场" : "Import at least three light frames") : model.deepSkySchema == nil ? (chinese ? "请等待处理参数读取完成" : "Wait for processing settings to load") : (chinese ? "重新分析当前素材" : "Analyze current inputs again"))
                 if resultIsCurrent {
                     Button(chinese ? "下一步：后期调整" : "Next: finish image") {
@@ -217,14 +227,14 @@ struct DeepSkyRecipeSheet: View {
                     Button(chinese ? "确认并堆栈 \(plannedCount) 张" : "Confirm & stack \(plannedCount) frames") {
                         selectTab(1); model.startDeepSkyWorkflow(analyzeOnly: false)
                     }
-                    .toolPrimaryAction().disabled(model.deepSkySchema == nil || tooFew)
+                    .toolPrimaryAction().disabled(model.deepSkySchema == nil || tooFew || model.lightAssets.count > lightLimit)
                     .accessibilityIdentifier("deep-sky.confirm-stack")
                     .help(model.deepSkySchema == nil ? (chinese ? "请等待处理参数读取完成" : "Wait for processing settings to load") : tooFew ? (chinese ? "保留帧数不足，请增加保留的亮场" : "Too few frames kept; keep more light frames") : (chinese ? "按当前标记运行（Return）；引擎会重新核验质量。" : "Run with current decisions (Return); the engine rechecks quality."))
                 }
             } else {
                 Button(chinese ? "开始分析照片" : "Analyze photos") { analyze() }
                     .toolPrimaryAction()
-                    .disabled(model.lightAssets.count < 3 || model.deepSkySchema == nil)
+                    .disabled(model.lightAssets.count < 3 || model.lightAssets.count > lightLimit || model.deepSkySchema == nil)
                     .accessibilityIdentifier("deep-sky.analyze")
                     .help(model.lightAssets.count < 3 ? (chinese ? "请先导入至少三张亮场" : "Import at least three light frames") : model.deepSkySchema == nil ? (chinese ? "请等待处理参数读取完成" : "Wait for processing settings to load") : (chinese ? "开始分析照片（Return）" : "Analyze photos (Return)"))
             }

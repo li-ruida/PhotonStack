@@ -33,7 +33,8 @@ public struct WorkflowInputPlan: Identifiable, Codable, Equatable, Sendable {
         let lightDirectory = folder.appendingPathComponent("lights", isDirectory: true)
         var isDirectory: ObjCBool = false
         let hasLights = FileManager.default.fileExists(atPath: lightDirectory.path, isDirectory: &isDirectory) && isDirectory.boolValue
-        var lights = try images(in: hasLights ? lightDirectory : folder)
+        let limit = workflow.steps.first?.deepSkyValues == nil ? 2_000 : DeepSkyLightLimit.current
+        var lights = try images(in: hasLights ? lightDirectory : folder, limit: limit)
         if workflow.steps.first?.isFITSReviewCopy == true {
             // A master folder may also contain proxy TIFFs and exports.
             lights = lights.filter { AssetKind.detect(from: $0) == .fits }
@@ -55,14 +56,14 @@ public struct WorkflowInputPlan: Identifiable, Codable, Equatable, Sendable {
         return Self(folder: folder, lights: lights, calibration: calibration)
     }
 
-    private static func images(in folder: URL) throws -> [URL] {
+    private static func images(in folder: URL, limit: Int = 2_000) throws -> [URL] {
         let entries = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
         let images = try entries.filter { url in
             try Task.checkCancellation()
             guard Self.imageExtensions.contains(url.pathExtension.lowercased()) else { return false }
             return try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
         }.map { $0.resolvingSymlinksInPath().standardizedFileURL }
-        guard images.count <= 2_000 else { throw WorkflowError("单个文件夹最多处理 2000 张照片 / Maximum 2000 images per folder") }
+        guard images.count <= limit else { throw WorkflowError("单个文件夹最多处理 \(limit) 张照片 / Maximum \(limit) images per folder") }
         guard Set(images).count == images.count else { throw WorkflowError("文件夹包含重复文件链接 / Duplicate image links") }
         return images.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }

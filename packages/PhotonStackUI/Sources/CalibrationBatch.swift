@@ -49,7 +49,7 @@ struct CalibrationBatch: Codable, Sendable {
                sources.allSatisfy(\.isValid) && Set(sources.map(\.jobSHA)).count == sources.count &&
                !items.isEmpty && items.allSatisfy({ item in
                    guard let ids = item.frameIndices else { return false }
-                   return ids.count == item.count && (3...2000).contains(item.count) &&
+                   return ids.count == item.count && (3...(grouping?.splitLimit ?? 2000)).contains(item.count) &&
                        ids.allSatisfy { (0..<4096).contains($0) } && Set(ids).count == ids.count
                })) else { return false }
         return directory.hasPrefix("/") && calibrationDirectory.hasPrefix("/") &&

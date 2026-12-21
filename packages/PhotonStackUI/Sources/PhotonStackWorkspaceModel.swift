@@ -78,6 +78,7 @@ public struct MaskBrushStroke: Codable, Equatable, Sendable {
 }
 
 public enum PendingProjectTransition: Equatable, Sendable {
+    case blankWorkspace
     case create(template: ProjectTemplate, name: String?, importAfterCreate: Bool)
     case createUsingCurrentAssets(template: ProjectTemplate, name: String?)
     case open(directory: URL)
@@ -362,6 +363,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     @Published public internal(set) var pendingArtifactRemovalID: ProcessingArtifact.ID?
     @Published public internal(set) var pendingPreviewCacheCleanupPlan: PreviewCacheCleanupPlan?
     @Published public private(set) var pendingProcessingInterruption: PendingProcessingInterruption?
+    @Published var pendingProjectDeletion: RecentProject?
     @Published public private(set) var pendingProjectTransition: PendingProjectTransition?
     @Published public internal(set) var hasUnsavedChanges = false
     @Published public private(set) var hasPendingUserSettingsPersistence = false
@@ -2233,6 +2235,57 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         persistUserSettings()
     }
 
+    func requestBlankWorkspace() {
+        guard !hasActiveProcessing else { return }
+        if hasUnsavedChanges || hasWorkspaceDrafts {
+            pendingProjectTransition = .blankWorkspace
+        } else {
+            startBlankWorkspace()
+        }
+    }
+
+    private func startBlankWorkspace() {
+        createProject(template: .deepSky)
+        // A pristine welcome screen has nothing to save.
+        hasUnsavedChanges = false
+    }
+
+    func forgetRecentProject(_ directory: URL) {
+        recentProjects.removeAll { Self.urlsReferenceSameFile($0.directory, directory) }
+        persistUserSettings()
+    }
+
+    func trashProject(_ item: RecentProject) {
+        guard !hasActiveProcessing, scene.available else { return }
+        let current = currentProjectDirectory.map { Self.urlsReferenceSameFile($0, item.directory) } == true
+        let owner = current ? project.id : nil
+        let protectedAssets = project.assets
+        if current {
+            cancelMetadataRefresh()
+            autosaveDelay?.cancel()
+            autosaveDelay = nil
+        }
+        var removed = false
+        scene.launch({
+            await self.autosaveTask?.value
+            do {
+                try Task.checkCancellation()
+                try await self.projectRepository.moveProjectToTrash(
+                    at: item.directory, expectedID: owner, protecting: protectedAssets)
+                removed = true
+                self.forgetRecentProject(item.directory)
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }, onIdle: {
+            if current {
+                if removed { self.startBlankWorkspace() }
+                else { self.scheduleAutosaveIfNeeded() }
+            }
+            self.importPendingAssetsIfPossible()
+        })
+    }
+
     public func createProjectFromSelectedTemplate() {
         _ = requestCreateProject(template: selectedTemplate)
     }
@@ -2366,6 +2419,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             return nil
         }
         switch transition {
+        case .blankWorkspace:
+            startBlankWorkspace()
         case let .create(template, name, _):
             createProject(template: template, name: name)
         case let .createUsingCurrentAssets(template, name):
@@ -2384,6 +2439,8 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         autosaveDelay?.cancel()
         autosaveDelay = nil
         switch transition {
+        case .blankWorkspace:
+            startBlankWorkspace()
         case let .create(template, name, _):
             createProject(template: template, name: name)
         case let .createUsingCurrentAssets(template, name):
@@ -2668,6 +2725,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         rawDecodeStatus = nil
         pendingAssetRemovalIDs.removeAll()
         pendingArtifactRemovalID = nil
+        pendingProjectDeletion = nil
         pendingPreviewCacheCleanupPlan = nil
         pendingProcessingInterruption = nil
         pendingProjectTransition = nil

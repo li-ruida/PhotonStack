@@ -163,7 +163,7 @@ DeepSkyAnalysisData readAnalysisCache(const fs::path& path, const std::string& f
     std::string magic, storedFingerprint; std::size_t count = 0;
     a(magic,storedFingerprint,count);
     check(magic == "PHOTONSTACK_ANALYSIS_1" && storedFingerprint == fingerprint,"Analysis cache inputs, settings or engine identity changed");
-    check(count == frameCount && count >= 3 && count <= 2000);
+    check(count == frameCount && count >= 3 && count <= maximumDeepSkyLights);
     DeepSkyAnalysisData data; a(data.reference); check(data.reference < count);
     data.frames.resize(count); data.samples.resize(count);
     for (std::size_t i=0;i<count;++i) {

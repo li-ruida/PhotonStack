@@ -1,4 +1,5 @@
 import Foundation
+import PhotonStackAppCore
 
 /// Calibration jobs retain their immutable UTC groups. This plan only groups
 /// the calibrated science planes that will become project inputs.
@@ -10,7 +11,13 @@ struct CalibrationStackGrouping: Codable, Equatable, Sendable {
     var splitJobs = false
     var splitLarge = false
     var holdShort = false
-    var isValid: Bool { (-720...840).contains(utcOffsetMinutes) }
+    // Persist the split threshold so resuming never repartitions an approved batch.
+    // Older journals omitted it and always used 2,000.
+    var lightLimit: Int?
+    var splitLimit: Int { min(4096, max(3, lightLimit ?? 2000)) }
+    var isValid: Bool {
+        (-720...840).contains(utcOffsetMinutes) && (3...DeepSkyLightLimit.maximum).contains(lightLimit ?? 2000)
+    }
 }
 
 struct CalibrationStackSource: Codable, Equatable, Sendable {
@@ -78,6 +85,7 @@ struct CalibrationStackPreview: Identifiable, Sendable {
     let rows: [CalibrationStackField]
     let nights: [String]
     let part: String
+    let lightLimit: Int
     var a: CalibrationAcquisition { rows[0].evidence.acquisition }
     var panel: String? { rows[0].evidence.panel }
     var filter: String { a.text["filter"] ?? "?" }
@@ -91,7 +99,7 @@ struct CalibrationStackPreview: Identifiable, Sendable {
         CalibrationStackField.Criteria(a) != nil && rows.allSatisfy { $0.ready && $0.evidence.panelConflict != true }
         && CalibrationLibrary.validLabel(title)
     }
-    var valid: Bool { validMetadata && (3...2000).contains(rows.count) }
+    var valid: Bool { validMetadata && (3...lightLimit).contains(rows.count) }
     var item: CalibrationBatch.Item {
         .init(id: id, groups: Set(rows.map(\.group)).sorted(), title: title, count: rows.count, filter: filter,
               target: target, frameIndices: rows.map(\.index), panel: panel)
@@ -151,11 +159,11 @@ struct CalibrationStackPlanner: Sendable {
         var results: [CalibrationStackPreview] = []
         for bin in bins {
             // Equal-sized independent stacks, never a stack-of-stacks or a 1–2 frame tail.
-            let n = settings.splitLarge ? (bin.count + 1999) / 2000 : 1
+            let n = settings.splitLarge ? (bin.count + settings.splitLimit - 1) / settings.splitLimit : 1
             for i in 0..<n {
                 let chunk = Array(bin[(i * bin.count / n)..<((i + 1) * bin.count / n)])
                 let nights = Set(chunk.compactMap { dates[$0.index] }).sorted()
-                results.append(.init(id: results.count, rows: chunk, nights: nights, part: n == 1 ? "" : "\(i + 1)/\(n)"))
+                results.append(.init(id: results.count, rows: chunk, nights: nights, part: n == 1 ? "" : "\(i + 1)/\(n)", lightLimit: settings.splitLimit))
             }
         }
         return results
@@ -164,7 +172,7 @@ struct CalibrationStackPlanner: Sendable {
     static func items(_ preview: [CalibrationStackPreview], settings: CalibrationStackGrouping) throws -> [CalibrationBatch.Item] {
         let active = preview.filter { !settings.holdShort || $0.rows.count >= 3 }
         guard settings.isValid, !active.isEmpty, active.allSatisfy(\.valid) else {
-            throw CalibrationAcquisition.failure("Review missing metadata, panel conflicts and groups outside the 3–2000 frame range before stacking.")
+            throw CalibrationAcquisition.failure("Review missing metadata, panel conflicts and groups outside the 3–\(settings.splitLimit) frame range before stacking.")
         }
         return active.enumerated().map { index, row in var item = row.item; item.id = index; return item }
     }

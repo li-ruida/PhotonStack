@@ -5,6 +5,7 @@ public struct PhotonStackSettingsView: View {
     @ObservedObject private var commandState: PhotonStackApplicationCommandState
 
     @ObservedObject private var updateChecker: PhotonStackUpdateChecker
+    @AppStorage(DeepSkyLightLimit.key) private var lightLimit = DeepSkyLightLimit.defaultValue
     @State private var expandedStages: Set<String> = []
 
     public init(commandState: PhotonStackApplicationCommandState, updateChecker: PhotonStackUpdateChecker = PhotonStackUpdateChecker()) {
@@ -94,6 +95,19 @@ public struct PhotonStackSettingsView: View {
             updateSection
 
             Section {
+                LabeledContent(language == .simplifiedChinese ? "每栈亮场上限" : "Light frames per stack") {
+                    TextField("3–10000", value: Binding(
+                        get: { DeepSkyLightLimit.normalized(lightLimit) },
+                        set: { lightLimit = min(DeepSkyLightLimit.maximum, max(3, $0)) }
+                    ), format: .number.grouping(.never))
+                    .multilineTextAlignment(.trailing).frame(width: 86)
+                    .accessibilityIdentifier("settings.lightLimit")
+                    .help(language == .simplifiedChinese ? "每次分析和堆栈允许 3 至 10,000 张亮场" : "Allow 3 to 10,000 light frames per analysis and stack")
+                    Button(language == .simplifiedChinese ? "恢复默认" : "Reset") {
+                        lightLimit = DeepSkyLightLimit.defaultValue
+                    }
+                    .disabled(lightLimit == DeepSkyLightLimit.defaultValue)
+                }
                 Picker(
                     language == .simplifiedChinese ? "分析与筛片并发" : "Analysis concurrency",
                     selection: analysisWorkerCount

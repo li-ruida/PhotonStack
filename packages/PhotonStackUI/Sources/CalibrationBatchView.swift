@@ -117,7 +117,7 @@ struct CalibrationBatchView: View {
                 DisclosureGroup(t("关于此方法", "About this method")) {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(t("先校准，再按目标分组堆栈。每组保存为独立项目。", "Resume calibration → group matching targets and settings → register, select, stack and develop → save editable projects."))
-                        Text(t("使用默认堆栈设置。同目标、同拍摄条件可跨日期合并，每组需 3–2000 张。", "Uses default deep-sky settings without applying calibration twice. Matching targets/settings across dates combine; groups outside 3–2000 frames remain with an explanation."))
+                        Text(t("使用默认堆栈设置。同目标、同拍摄条件可跨日期合并，每组需 3–\(CalibrationStackPlan.limit) 张。", "Uses default deep-sky settings without applying calibration twice. Matching targets/settings across dates combine; groups outside 3–\(CalibrationStackPlan.limit) frames remain with an explanation."))
                         Text(t("可从校准库继续任务。已完成的组会跳过，失败的组可重试。", "Reopen from the calibration library. Completed products are verified and skipped; failed/interrupted groups retry in new directories."))
                     }.font(.caption).foregroundStyle(.secondary)
                 }

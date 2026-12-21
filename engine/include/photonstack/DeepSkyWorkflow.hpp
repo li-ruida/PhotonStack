@@ -19,6 +19,10 @@ namespace photonstack {
 enum class DeepSkyBackground { None, Polynomial, Grid, PolynomialAndGrid };
 enum class DeepSkyNoiseModel { Scene, IndependentLuminance };
 
+// Execution preference, independent of recipe identity and saved analyses.
+inline constexpr std::size_t defaultDeepSkyLights = 5000;
+inline constexpr std::size_t maximumDeepSkyLights = 10000;
+
 struct DeepSkyWorkflowOptions {
     StackOptions stack;
     SequenceQualityOptions quality;
@@ -35,6 +39,7 @@ struct DeepSkyWorkflowOptions {
     // Execution limit for frame measurement and alignment. Zero selects a budget from
     // hardware and FITS geometry; one forces serial scheduling. Not a recipe field.
     std::size_t analysisWorkers = 0;
+    std::size_t lightLimit = defaultDeepSkyLights;
     // Legacy override for Apple Core Image RAW rendering.
     bool gpuAcceleration = true;
     ComputeBackend computeBackend = ComputeBackend::Automatic;

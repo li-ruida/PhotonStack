@@ -63,8 +63,8 @@ public enum DeepSkyResultReuse {
                            buildIdentity: String, engine: URL) throws -> PendingRun {
         let logicalPaths = Set(paths.map { URL(fileURLWithPath: $0).standardizedFileURL.path }).sorted()
         let logicalInputs = inputs.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
-        guard !logicalPaths.isEmpty, logicalPaths.count <= 8_000,
-              !logicalInputs.isEmpty, logicalInputs.count <= 2_000,
+        guard !logicalPaths.isEmpty, logicalPaths.count <= DeepSkyLightLimit.maximumSources,
+              !logicalInputs.isEmpty, logicalInputs.count <= DeepSkyLightLimit.maximum,
               Set(logicalInputs).count == logicalInputs.count,
               Set(logicalInputs).isSubset(of: Set(logicalPaths)),
               try inputPaths(inRecipe: recipe).map({ URL(fileURLWithPath: $0).standardizedFileURL.path }) == logicalInputs,
@@ -212,7 +212,7 @@ public enum DeepSkyResultReuse {
     static func prepare(recipe: String, paths: [String], buildIdentity: String, engine: URL,
                         verified: VerifiedSources? = nil) async throws -> Prepared {
         let logicalPaths = Set(paths.map { URL(fileURLWithPath: $0).standardizedFileURL.path }).sorted()
-        guard !logicalPaths.isEmpty, logicalPaths.count <= 8_000 else { throw DeepSkyRecipeError.invalidReport }
+        guard !logicalPaths.isEmpty, logicalPaths.count <= DeepSkyLightLimit.maximumSources else { throw DeepSkyRecipeError.invalidReport }
         let fingerprints: [Source]
         if let verified, verified.sources.map(\.path) == logicalPaths {
             fingerprints = verified.sources
@@ -295,7 +295,7 @@ public enum DeepSkyResultReuse {
             }
             guard receipt.outputPath == output.standardizedFileURL.path ||
                   packagedOutput(output, reportURL: reportURL, receipt: receipt),
-                  !receipt.sources.isEmpty, receipt.sources.count <= 8_000,
+                  !receipt.sources.isEmpty, receipt.sources.count <= DeepSkyLightLimit.maximumSources,
                   Set(receipt.sources.map(\.path)).count == receipt.sources.count,
                   try digest(reportURL) == receipt.reportSHA256,
                   try await sources(receipt.sources.map(\.path)) == receipt.sources,
@@ -322,7 +322,7 @@ public enum DeepSkyResultReuse {
         guard version == 2 else { throw DeepSkyRecipeError.invalidReport }
         let receipt = try JSONDecoder().decode(Receipt.self, from: data)
         guard receipt.recipe == report.recipe,
-              !receipt.sources.isEmpty, receipt.sources.count <= 8_000,
+              !receipt.sources.isEmpty, receipt.sources.count <= DeepSkyLightLimit.maximumSources,
               Set(receipt.sources.map(\.path)).count == receipt.sources.count,
               try digest(reportURL) == receipt.reportSHA256,
               try matchesReport(JSONDecoder().decode(DeepSkyReport.self, from: boundedReceipt(reportURL, limit: 32 * 1_024 * 1_024)),

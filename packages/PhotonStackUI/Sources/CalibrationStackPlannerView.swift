@@ -1,4 +1,5 @@
 import AppKit
+import PhotonStackAppCore
 import SwiftUI
 
 struct CalibrationStackPlannerView: View {
@@ -8,7 +9,7 @@ struct CalibrationStackPlannerView: View {
     var sources: [CalibrationStackSource] = []
     var existing: CalibrationBatch?
     var accept: ((CalibrationStackGrouping, [CalibrationStackSource]) -> Void)?
-    @State private var settings = CalibrationStackGrouping()
+    @State private var settings = CalibrationStackGrouping(lightLimit: DeepSkyLightLimit.current)
     @State private var additional: [CalibrationStackSource] = []
     @State private var planner: CalibrationStackPlanner?
     @State private var rows: [CalibrationStackPreview] = []
@@ -46,7 +47,7 @@ struct CalibrationStackPlannerView: View {
             HStack {
                 Toggle(t("母版不同分开", "Split by masters"), isOn: $settings.splitMasters)
                 if draft == nil { Toggle(t("按任务分开", "Split by job"), isOn: $settings.splitJobs) }
-                Toggle(t("超过 2000 帧均分为独立栈", "Balance >2000 into separate stacks"), isOn: $settings.splitLarge)
+                Toggle(t("超过 \(settings.splitLimit) 帧均分为独立栈", "Balance >\(settings.splitLimit) into separate stacks"), isOn: $settings.splitLarge)
                 Toggle(t("暂存不足 3 帧的组", "Hold groups under 3"), isOn: $settings.holdShort)
             }.toggleStyle(.checkbox)
         }.disabled(loading)
@@ -154,9 +155,9 @@ private struct CalibrationStackPreviewRow: View {
             }
             if !row.validMetadata {
                 Text(t("检查分配、缺失字段或面板标记冲突。", "Review assignments, missing metadata or conflicting panel IDs.")).foregroundStyle(PhotonStackTheme.error)
-            } else if count > 2000 || count < 3 {
+            } else if count > settings.splitLimit || count < 3 {
                 Text(count < 3 ? (settings.holdShort ? t("暂存，追加观测夜后再核对", "Held until another night is added") : t("至少 3 帧，请追加或暂存", "Add more frames or hold this group (minimum 3)")) :
-                    t("每栈最多 2000 帧，可选择均分独立输出。", "Limit 2000 per stack. Enable separate balanced outputs.")).foregroundStyle(PhotonStackTheme.warning)
+                    t("每栈最多 \(settings.splitLimit) 帧，可选择均分独立输出。", "Limit \(settings.splitLimit) per stack. Enable separate balanced outputs.")).foregroundStyle(PhotonStackTheme.warning)
             } else if reused { Text(t("可复用已核验的结果", "Can reuse verified result")).font(.caption) }
         }.padding(.vertical, 4)
     }

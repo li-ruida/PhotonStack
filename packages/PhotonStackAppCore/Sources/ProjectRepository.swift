@@ -129,6 +129,48 @@ public actor ProjectRepository {
         try data.write(to: legacy, options: .atomic)
     }
 
+    #if os(macOS)
+    /// Only a native package owns its directory. Legacy folders can contain
+    /// arbitrary user files, including the original exposures.
+    public func moveProjectToTrash(at directory: URL, expectedID: UUID?, protecting assets: [PhotonStackAsset]) throws {
+        let root = directory.standardizedFileURL
+        guard root.isFileURL, root.path != "/",
+              try fileManager.attributesOfItem(atPath: root.path)[.type] as? FileAttributeType == .typeDirectory
+        else { throw CocoaError(.fileReadInvalidFileName) }
+
+        let package = root.pathExtension.lowercased() == Self.packageExtension
+        let database = root.appendingPathComponent(Self.databaseName)
+        let manifest = package ? database : root.appendingPathComponent(Self.projectFileName)
+        guard (package || !fileManager.fileExists(atPath: database.path)),
+              try fileManager.attributesOfItem(atPath: manifest.path)[.type] as? FileAttributeType == .typeRegular
+        else { throw CocoaError(.fileReadCorruptFile) }
+
+        let stored: PhotonStackProject
+        if package {
+            // Inspect the saved identity without restoring or hashing the products.
+            let data = try ProjectJournal(at: database, create: false, limit: maximumDocumentBytes).read()
+            stored = try decoder.decode(ProjectPackage.self, from: data).project
+        } else {
+            stored = try load(from: root)
+        }
+        guard expectedID == nil || stored.id == expectedID else { throw JournalError.wrongProject }
+        let target = package ? root : manifest
+        let targetPath = target.resolvingSymlinksInPath().path
+        for asset in stored.assets + assets {
+            for url in [asset.originalURL] + (asset.mosaicFolder?.frames ?? []) {
+                try Task.checkCancellation()
+                let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+                if path == targetPath || (package && path.hasPrefix(targetPath + "/")) {
+                    throw CocoaError(.fileWriteNoPermission, userInfo: [NSLocalizedDescriptionKey:
+                        "项目中包含原片，无法移到废纸篓。 / The project contains original images and cannot be moved to Trash."])
+                }
+            }
+        }
+        try Task.checkCancellation()
+        try fileManager.trashItem(at: target, resultingItemURL: nil)
+    }
+    #endif
+
     public func history(in directory: URL) throws -> [Revision] {
         let url = directory.appendingPathComponent(Self.databaseName)
         guard fileManager.fileExists(atPath: url.path) else { return [] }

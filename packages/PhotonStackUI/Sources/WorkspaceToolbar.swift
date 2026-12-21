@@ -44,6 +44,14 @@ struct WorkspaceToolbar: ToolbarContent {
 
     var body: some ToolbarContent {
         ToolbarItemGroup(placement: .navigation) {
+            Button { model.requestBlankWorkspace() } label: {
+                Label(chinese ? "新建空白工作区" : "New Blank Workspace", systemImage: "doc.badge.plus")
+            }
+            .labelStyle(.iconOnly)
+            .keyboardShortcut("n", modifiers: [.command])
+            .accessibilityIdentifier("workspace.newBlank")
+            .help(taskHelp(chinese ? "新建空白工作区 (⌘N)" : "New Blank Workspace (⌘N)"))
+            .disabled(model.hasActiveProcessing)
             projectMenu
                 .task(id: model.usesMosaicWorkflow) {
                     if !model.usesMosaicWorkflow { await model.loadDeepSkySchema() }
@@ -113,10 +121,10 @@ struct WorkspaceToolbar: ToolbarContent {
             Button(action: onNewProject) {
                 Label(model.localized(.newProject), systemImage: "doc.badge.plus")
             }
-            .keyboardShortcut("n", modifiers: [.command])
+            .keyboardShortcut("n", modifiers: [.command, .shift])
             .accessibilityIdentifier("workspace.newProject")
             .disabled(model.hasActiveProcessing)
-            .help(taskHelp(model.localized(.newProject) + " (⌘N)"))
+            .help(taskHelp(model.localized(.newProject) + " (⇧⌘N)"))
 
             Button(action: onOpenProject) {
                 Label(model.localized(.openAction), systemImage: "folder")
@@ -185,6 +193,16 @@ struct WorkspaceToolbar: ToolbarContent {
 
             Divider()
             imageToolsMenu
+            if let directory = model.currentProjectDirectory {
+                Divider()
+                Button(role: .destructive) {
+                    model.pendingProjectDeletion = RecentProject(name: model.project.name, directory: directory)
+                } label: {
+                    Label(chinese ? "删除当前项目…" : "Delete Current Project…", systemImage: "trash")
+                }
+                .disabled(model.hasActiveProcessing)
+                .accessibilityIdentifier("workspace.deleteProject")
+            }
         } label: {
             if compactMenus { Text(model.localized(.projectMenu)) }
             else { Label(model.localized(.projectMenu), systemImage: "folder") }

@@ -151,7 +151,7 @@ std::vector<Binding> fields(DeepSkyWorkflowOptions& o) {
     f.bindings.back().field.choices = {"none", "translation", "similarity", "affine", "distortion"};
     f.choice<RegistrationInterpolation>("registration.interpolation", "Interpolation", "插值方式", "registration", o.stack.interpolation,
         {{"bilinear", RegistrationInterpolation::Bilinear}, {"bicubic", RegistrationInterpolation::Bicubic}});
-    f.numeric("registration.reference", "Reference index (-1 auto)", "参考帧序号（-1 自动）", "registration", o.referenceIndex, -1, 1999);
+    f.numeric("registration.reference", "Reference index (-1 auto)", "参考帧序号（-1 自动）", "registration", o.referenceIndex, -1, maximumDeepSkyLights - 1);
     f.boolean("calibration.sensor-pattern", "Sensor fixed-pattern correction", "固定纹理校正（需视场位移，实验性）", "calibration", o.sensorPattern);
     f.numeric("registration.minimum-matches", "Minimum star matches", "最少匹配星点", "registration", o.stack.registration.minimumMatches, 3, 10000);
     f.numeric("registration.match-tolerance", "Match tolerance", "星点匹配容差", "registration", o.stack.registration.matchTolerance, .1, 100);
@@ -189,8 +189,8 @@ std::vector<Binding> fields(DeepSkyWorkflowOptions& o) {
     f.numeric("selection.maximum-eccentricity", "Eccentricity review threshold", "星点偏心率复查阈值", "selection", o.quality.maximumEccentricity, 0, 1);
     f.numeric("selection.minimum-star-ratio", "Minimum relative star count", "最低相对星点数量", "selection", o.quality.minimumStarRatio, 0, 1);
     f.numeric("selection.maximum-residual-fraction", "Broad residual fraction", "大范围残差比例阈值", "selection", o.quality.maximumResidualFraction, 0, 1);
-    f.numeric("selection.minimum-peers", "Minimum temporal peers", "时序比较所需的最少帧数", "selection", o.quality.minimumTemporalPeers, 4, 1999);
-    f.numeric("selection.minimum-kept", "Minimum retained frames", "最少保留帧数", "selection", o.quality.minimumKeptFrames, 3, 2000);
+    f.numeric("selection.minimum-peers", "Minimum temporal peers", "时序比较所需的最少帧数", "selection", o.quality.minimumTemporalPeers, 4, maximumDeepSkyLights - 1);
+    f.numeric("selection.minimum-kept", "Minimum retained frames", "最少保留帧数", "selection", o.quality.minimumKeptFrames, 3, maximumDeepSkyLights);
     f.numeric("selection.minimum-kept-fraction", "Minimum retained fraction", "最低保留比例", "selection", o.quality.minimumKeptFraction, 0, 1);
     f.text("selection.overrides", "Per-frame auto/keep/reject", "逐帧 auto/keep/reject 覆盖", "selection", [&o] {
         std::string out; for (auto v : o.quality.overrides) { if (!out.empty()) out += ','; out += v == FrameSelectionOverride::Keep ? "keep" : v == FrameSelectionOverride::Reject ? "reject" : "auto"; } return out;
@@ -293,7 +293,8 @@ DeepSkyRecipe DeepSkyRecipe::parse(const std::string& text, const std::filesyste
         if (key == "input") {
             if (value.empty()) throw std::invalid_argument("Input path cannot be empty");
             recipe.inputs.push_back(std::filesystem::absolute(base / value).lexically_normal());
-            if (recipe.inputs.size() > 2000) throw std::invalid_argument("Too many recipe inputs");
+            if (recipe.inputs.size() > maximumDeepSkyLights)
+                throw std::invalid_argument("Recipe exceeds " + std::to_string(maximumDeepSkyLights) + " light frames");
         } else {
             if (!seen.insert(key).second) throw std::invalid_argument("Duplicate recipe field: " + key);
             const auto found = lookup.find(key);

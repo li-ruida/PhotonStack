@@ -315,7 +315,9 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                "ArgumentInvalid", "Invalid luminance noise model");
         ensure(!independentNoise || (o.denoiseH==0 && o.stack.method==StackMethod::SigmaClip),
                "NoiseReferenceUnsupported", "Independent luminance estimation requires sigma stacking and NLM disabled");
-        ensure(inputs.size() >= 3 && inputs.size() <= 2000, "ArgumentInvalid", "Deep-sky workflow requires 3 to 2000 lights");
+        ensure(o.lightLimit >= 3 && o.lightLimit <= maximumDeepSkyLights, "ArgumentInvalid", "Invalid deep-sky light limit");
+        ensure(inputs.size() >= 3 && inputs.size() <= o.lightLimit, "ArgumentInvalid",
+               "Deep-sky workflow requires 3 to " + std::to_string(o.lightLimit) + " lights");
         ensure(!directory.empty() && (!fs::exists(directory) || (fs::is_directory(directory) && fs::is_empty(directory))),
             "OutputExists", "Output directory must be new or empty");
         ensure(o.referenceIndex >= -1 && o.referenceIndex < int(inputs.size()) &&

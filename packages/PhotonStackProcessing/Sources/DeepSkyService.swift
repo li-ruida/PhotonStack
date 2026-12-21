@@ -145,8 +145,10 @@ public extension ProcessingService {
             // explicitly owned intermediates; retain reports and final masters.
             try? FileManager.default.removeItem(at: outputDirectory.appendingPathComponent(".aligned-work"))
         }
+        let lightLimit = DeepSkyLightLimit.current
         let pendingReuse = try await prepareDeepSkyRunReuse(recipe: recipe, buildIdentity: analyzeOnly ? nil : buildIdentity)
-        var args = ["deep-sky", "--recipe", recipe.path, "--output-dir", outputDirectory.path]
+        var args = ["deep-sky", "--recipe", recipe.path, "--output-dir", outputDirectory.path,
+                    "--light-limit", String(lightLimit)]
         if let analysisCache { args += ["--analysis-cache", analysisCache.path] }
         if analyzeOnly { args.append("--analyze-only") }
         if analysisWorkers > 0 { args += ["--analysis-workers", String(analysisWorkers)] }

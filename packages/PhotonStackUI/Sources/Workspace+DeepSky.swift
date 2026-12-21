@@ -378,6 +378,11 @@ extension PhotonStackWorkspaceModel {
     }
 
     public func runDeepSkyWorkflow(analyzeOnly: Bool) async {
+        let count = lightAssets.count, limit = DeepSkyLightLimit.current
+        guard count <= limit else {
+            errorMessage = DeepSkyLightLimit.message(count: count, limit: limit, chinese: language == .simplifiedChinese)
+            return
+        }
         guard !rejectMissingAsset(in: lightAssets) else { return }
         await runJob(title: analyzeOnly ? "Deep Sky Frame Assessment" : "Deep Sky Recipe", kind: .stack) {
             let jobID = self.activeProgressJobID

@@ -3,6 +3,7 @@ import Foundation
 import PhotonStackAppCore
 
 struct CalibrationStackPlan: Sendable {
+    static var limit: Int { min(4096, DeepSkyLightLimit.current) }
     struct Group: Identifiable, Sendable {
         var id: Int
         var frames: [Int]
@@ -22,8 +23,8 @@ struct CalibrationStackPlan: Sendable {
             throw CalibrationAcquisition.failure("Select complete calibration groups.")
         }
         let frames = included.flatMap(\.frames).sorted()
-        guard (3...2000).contains(frames.count), let first = acquisitions[frames[0]] else {
-            throw CalibrationAcquisition.failure("A stack requires 3–2000 completed frames.")
+        guard (3...CalibrationStackPlan.limit).contains(frames.count), let first = acquisitions[frames[0]] else {
+            throw CalibrationAcquisition.failure("A stack requires 3–\(CalibrationStackPlan.limit) completed frames.")
         }
         for index in frames {
             guard let other = acquisitions[index], Self.compatible(first, other),
@@ -86,8 +87,8 @@ extension CalibrationLibrary {
 
     /// Each source job keeps its own immutable configuration, report and local frame indices.
     func createStackProject(parts: [(CalibrationStackPlan, [Int])], name: String, destination: URL) async throws -> URL {
-        guard Self.validLabel(name), (3...2000).contains(parts.reduce(0) { $0 + $1.1.count }) else {
-            throw fail("A stack requires a project name and 3–2000 completed frames.")
+        guard Self.validLabel(name), (3...CalibrationStackPlan.limit).contains(parts.reduce(0) { $0 + $1.1.count }) else {
+            throw fail("A stack requires a project name and 3–\(CalibrationStackPlan.limit) completed frames.")
         }
         let target = destination.standardizedFileURL.resolvingSymlinksInPath()
         guard !fm.fileExists(atPath: target.path) else { throw fail("Choose a new stack project folder.") }

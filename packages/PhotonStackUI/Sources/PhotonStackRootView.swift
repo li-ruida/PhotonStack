@@ -172,7 +172,9 @@ public struct PhotonStackRootView: View {
                         onImportMosaicMasters: { importWelcomeSelection(mosaic: true, folders: false) },
                         onEditMaster: startImportMaster,
                         onOpenProject: openProject,
-                        onOpenRecentProject: { model.openRecentProject($0) })
+                        onOpenRecentProject: { model.openRecentProject($0) },
+                        onForget: { model.forgetRecentProject($0.directory) },
+                        onDelete: { model.pendingProjectDeletion = $0 })
                 } else {
                     HStack(spacing: 0) {
                         PhotonStackPreview(model: model, externallyComparing: comparingFromInspector,
@@ -491,6 +493,7 @@ public struct PhotonStackRootView: View {
         } message: { _ in
             Text(model.project.name + "\n\n" + model.localized(.unsavedChangesMessage) + model.unsavedDraftWarning)
         }
+        .modifier(ProjectDeletionConfirmation(model: model))
         .modifier(PreviewCacheCleanupConfirmationModifier(model: model))
         .modifier(
             ProcessingInterruptionConfirmationModifier(
@@ -897,7 +900,7 @@ public struct PhotonStackRootView: View {
                     startImportFiles()
                 }
             }
-        case .open, .createUsingCurrentAssets:
+        case .open, .createUsingCurrentAssets, .blankWorkspace:
             break
         case .closeWindow:
             #if os(macOS)

@@ -1,5 +1,28 @@
 import Foundation
 
+/// A run preference, never part of the recipe or a validity check for saved work.
+public enum DeepSkyLightLimit {
+    public static let key = "deepSky.lightLimit"
+    public static let defaultValue = 5_000
+    public static let maximum = 10_000
+    public static let maximumSources = maximum + 3 * 2_000 // darks, flats and biases
+
+    public static func normalized(_ value: Int) -> Int {
+        (3...maximum).contains(value) ? value : defaultValue
+    }
+
+    public static var current: Int { normalized(UserDefaults.standard.integer(forKey: key)) }
+
+    public static func message(count: Int, limit: Int, chinese: Bool) -> String {
+        if count > maximum {
+            return chinese ? "共 \(count) 张亮场，单次最多支持 \(maximum) 张。请分批处理。"
+                           : "\(count) lights exceed the maximum of \(maximum). Split the inputs into batches."
+        }
+        return chinese ? "共 \(count) 张亮场，当前上限为 \(limit) 张。请在「设置 → 性能」中调高上限，或减少亮场。"
+                       : "\(count) lights exceed the limit of \(limit). Raise it in Settings → Performance or use fewer lights."
+    }
+}
+
 /// Defaults and limits are supplied by the bundled engine's versioned schema.
 public struct DeepSkySchema: Codable, Equatable, Sendable {
     public var version: Int
@@ -319,7 +342,7 @@ public struct DeepSkyReport: Codable, Equatable, Sendable {
                 throw DeepSkyRecipeError.invalidReport
             }
         }
-        guard version == 1, inputCount >= 0, inputCount <= 2000, inputCount == frames.count,
+        guard version == 1, inputCount >= 0, inputCount <= DeepSkyLightLimit.maximum, inputCount == frames.count,
               Set(frames.map(\.index)) == Set(0..<inputCount),
               Set(frames.map(\.input)).count == inputCount,
               selectedCount == frames.filter(\.selected).count,

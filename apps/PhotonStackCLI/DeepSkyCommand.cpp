@@ -62,6 +62,7 @@ void help() {
 Usage:
   photonstack deep-sky --input <light-directory> --output-dir <new-directory> [--analyze-only]
   photonstack deep-sky --recipe <recipe.txt> --output-dir <new-directory> [--analyze-only]
+                       [--light-limit 3..10000] (default 5000)
                        [--analysis-workers 0..8] [--stack-workers 0..16]
                        [--gpu-acceleration on|off]
   photonstack deep-sky --recipe <recipe.txt> --output-dir <work-directory> --preflight
@@ -328,7 +329,7 @@ int runDeepSkyCommand(const std::vector<std::string>& args) {
         }
         fs::path recipePath, output, inputDirectory, defaultPath, fromMaster, analysisCache;
         bool analysisOnly = false, preflight = false;
-        std::optional<std::size_t> analysisWorkers, stackWorkers;
+        std::optional<std::size_t> analysisWorkers, stackWorkers, lightLimit;
         std::optional<bool> gpuAcceleration;
         std::optional<ComputeBackend> computeBackend;
         std::set<std::string> seen;
@@ -345,6 +346,10 @@ int runDeepSkyCommand(const std::vector<std::string>& args) {
             else if (key == "--output-dir") output = value;
             else if (key == "--input") inputDirectory = value;
             else if (key == "--write-default-recipe") defaultPath = value;
+            else if (key == "--light-limit") {
+                lightLimit = workerCount(value, maximumDeepSkyLights, key);
+                if (*lightLimit < 3) throw std::invalid_argument("--light-limit requires at least 3 lights");
+            }
             else if (key == "--analysis-workers") analysisWorkers = workerCount(value, 8, key);
             else if (key == "--stack-workers") stackWorkers = workerCount(value, 16, key);
             else if (key == "--compute-backend") {
@@ -368,7 +373,7 @@ int runDeepSkyCommand(const std::vector<std::string>& args) {
             recipe.inputs = directoryInputs(inputDirectory);
         }
         if (!defaultPath.empty()) {
-            if (!recipePath.empty() || !output.empty() || analysisOnly || preflight || !fromMaster.empty() || !analysisCache.empty() ||
+            if (lightLimit || !recipePath.empty() || !output.empty() || analysisOnly || preflight || !fromMaster.empty() || !analysisCache.empty() ||
                 analysisWorkers.has_value() || stackWorkers.has_value() || (gpuAcceleration.has_value() || computeBackend.has_value()))
                 throw std::invalid_argument("Default recipe writing cannot be combined with a run");
             saveNew(defaultPath, recipe.serialize());
@@ -379,6 +384,10 @@ int runDeepSkyCommand(const std::vector<std::string>& args) {
         // Re-parse defaults plus directory inputs too, so every entry point uses
         // identical validation, including per-frame vectors and cross-field rules.
         recipe = DeepSkyRecipe::parse(recipe.serialize(), fs::current_path());
+        recipe.options.lightLimit = lightLimit.value_or(defaultDeepSkyLights);
+        if (fromMaster.empty() && recipe.inputs.size() > recipe.options.lightLimit)
+            throw std::invalid_argument("Received " + std::to_string(recipe.inputs.size()) +
+                " lights, exceeding the configured limit of " + std::to_string(recipe.options.lightLimit));
         output = fs::absolute(output).lexically_normal();
         if (preflight) {
             if (analysisOnly || !fromMaster.empty() || !analysisCache.empty() || analysisWorkers.has_value() || stackWorkers.has_value() ||

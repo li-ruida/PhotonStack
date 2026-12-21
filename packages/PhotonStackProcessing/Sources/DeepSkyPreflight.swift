@@ -51,7 +51,7 @@ public extension ProcessingService {
         defer { try? FileManager.default.removeItem(at: scratch) }
         let recipe = scratch.appendingPathComponent("recipe.txt")
         try recipeText.write(to: recipe, atomically: true, encoding: .utf8)
-        let result = try await runCLI(arguments: ["deep-sky", "--preflight", "--recipe", recipe.path, "--output-dir", destination.path])
+        let result = try await runCLI(arguments: ["deep-sky", "--preflight", "--light-limit", String(DeepSkyLightLimit.current), "--recipe", recipe.path, "--output-dir", destination.path])
         try Task.checkCancellation()
         guard let line = result.standardOutput.split(separator: "\n").last else { throw DeepSkyRecipeError.invalidReport }
         let plan = try JSONDecoder().decode(DeepSkyResourcePlan.self, from: Data(line.utf8))

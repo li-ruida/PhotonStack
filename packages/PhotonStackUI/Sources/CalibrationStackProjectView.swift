@@ -88,7 +88,7 @@ struct CalibrationStackProjectView: View {
                     } else {
                         Spacer()
                     }
-                    Text(model.frameCount.map { t("将复制 \($0) 张科学图及校准记录，保留负值与无效像素。", "Copies \($0) science frames and calibration records, preserving signed and missing samples.") } ?? t("请选择共 3–2000 张已完成且拍摄条件相容的亮场。", "Select 3–2000 completed lights with compatible acquisition settings."))
+                    Text(model.frameCount.map { t("将复制 \($0) 张科学图及校准记录，保留负值与无效像素。", "Copies \($0) science frames and calibration records, preserving signed and missing samples.") } ?? t("请选择共 3–\(CalibrationStackPlan.limit) 张已完成且拍摄条件相容的亮场。", "Select 3–\(CalibrationStackPlan.limit) completed lights with compatible acquisition settings."))
                         .font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("calibration.stack-count")
                     DisclosureGroup(t("关于此方法", "About this method")) {
                         VStack(alignment: .leading, spacing: 8) {
@@ -117,7 +117,7 @@ struct CalibrationStackProjectView: View {
                         Button(t("保存新堆栈项目…", "Save new stack project…")) { save() }
                             .disabled(model.busy || model.frameCount == nil).toolPrimaryAction()
                             .accessibilityIdentifier("calibration.stack-save")
-                            .help(model.busy ? t("任务进行中", "A task is running") : model.frameCount == nil ? t("请选择 3–2000 张已完成且拍摄条件相容的亮场", "Select 3–2000 completed lights with compatible acquisition settings") : t("保存新堆栈项目（Return）", "Save new stack project (Return)"))
+                            .help(model.busy ? t("任务进行中", "A task is running") : model.frameCount == nil ? t("请选择 3–\(CalibrationStackPlan.limit) 张已完成且拍摄条件相容的亮场", "Select 3–\(CalibrationStackPlan.limit) completed lights with compatible acquisition settings") : t("保存新堆栈项目（Return）", "Save new stack project (Return)"))
                     }
                 }
             }

@@ -7,7 +7,15 @@ import Combine
 
 struct WorkspaceExportToast: Identifiable {
     let id: UUID
-    let url: URL
+    let files: [URL]
+
+    func message(chinese: Bool) -> String {
+        if files.count == 1, let output = files.first {
+            return chinese ? "已导出 \(output.lastPathComponent)" : "Exported \(output.lastPathComponent)"
+        }
+        let formats = files.map { $0.pathExtension.uppercased() }.joined(separator: " · ")
+        return chinese ? "已导出 \(files.count) 个文件  \(formats)" : "Exported \(files.count) files  \(formats)"
+    }
 }
 
 #if os(macOS)

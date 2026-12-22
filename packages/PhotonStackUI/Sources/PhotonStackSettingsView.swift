@@ -92,6 +92,8 @@ public struct PhotonStackSettingsView: View {
                 )
             }
 
+            ExportDefaultsSection(chinese: language == .simplifiedChinese)
+
             updateSection
 
             Section {

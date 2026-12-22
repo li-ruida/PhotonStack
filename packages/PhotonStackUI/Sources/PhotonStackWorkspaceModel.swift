@@ -423,6 +423,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     @Published var pendingTool: AdjustmentTool?
     @Published var committedExportChoice: PendingAdjustment?
     var pendingFITSExportChoice: FITSExportChoice?
+    var lastMultiFormatExport: (jobID: UUID, files: [URL])?
 
     func resetPhotoDraft() {
         photoDraft.cancelPicker()
@@ -1738,6 +1739,12 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     public func startExportCurrentImage(to output: URL) {
+        let target = WorkspaceExportTarget(output: output, choice: pendingFITSExportChoice)
+        pendingFITSExportChoice = nil
+        startImageExport([target])
+    }
+
+    func startImageExport(_ targets: [WorkspaceExportTarget]) {
         guard validateExportVersion(), scene.available else { return }
         guard editGraphNeedsReplay == false else {
             errorMessage = localized(.editGraphNeedsReplay)
@@ -1749,7 +1756,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         }
         launch(preservingPreview: true) {
             defer { self.endExportChoice() }
-            await self.exportCurrentImage(to: output)
+            await self.exportImages(targets)
         }
     }
 

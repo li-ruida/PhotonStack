@@ -23,6 +23,34 @@ struct FITSExportChoice {
     }
 }
 
+struct WorkspaceExportSelection {
+    let format: WorkspaceExportFormat
+    let choice: FITSExportChoice?
+}
+
+struct WorkspaceExportTarget {
+    let output: URL
+    let choice: FITSExportChoice?
+}
+
+private struct PreparedImageExport {
+    let target: WorkspaceExportTarget
+    let plan: WorkspaceFITSExport?
+    let spectralRecipe: URL?
+    let options: ExportOptions
+}
+
+private final class ExportInputs {
+    var reconstructed: URL?
+    var review: URL?
+    var temporaryReview: URL?
+}
+
+private struct ExportFailure: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
 extension PhotonStackWorkspaceModel {
     /// Use the image being exported, even if a different frame is selected in
     /// the sidebar or the canvas is showing a temporary full-size render.
@@ -98,7 +126,11 @@ extension PhotonStackWorkspaceModel {
     public func exportCurrentImage(to output: URL) async {
         let choice = pendingFITSExportChoice
         pendingFITSExportChoice = nil
-        guard validateExportVersion() else { return }
+        await exportImages([WorkspaceExportTarget(output: output, choice: choice)])
+    }
+
+    func exportImages(_ targets: [WorkspaceExportTarget]) async {
+        guard let first = targets.first, validateExportVersion() else { return }
         guard editGraphNeedsReplay == false else {
             errorMessage = localized(.editGraphNeedsReplay)
             return
@@ -120,13 +152,38 @@ extension PhotonStackWorkspaceModel {
             return
         }
 
+        var items: [PreparedImageExport] = []
+        for target in targets {
+            guard let item = prepareExport(target) else { return }
+            items.append(item)
+        }
+        let multiple = items.count > 1
+        let directory = first.output.deletingLastPathComponent()
+        let jobItems = items
+        await runProcessingJob(title: "Export Image", kind: .export, outputURL: multiple ? directory : first.output) {
+            let inputs = ExportInputs()
+            defer {
+                if let review = inputs.temporaryReview { try? FileManager.default.removeItem(at: review) }
+                self.clearReplayTemporaryDirectories()
+            }
+            self.updateProgress(0, message: self.language == .simplifiedChinese ? "检查导出位置…" : "Checking export destination…")
+            if !multiple {
+                return try await self.writeImage(jobItems[0], to: first.output, inputs: inputs, multiple: false, progress: 0)
+            }
+            return try await self.writeMultipleImages(jobItems, in: directory, inputs: inputs)
+        }
+    }
+
+    private func prepareExport(_ target: WorkspaceExportTarget) -> PreparedImageExport? {
+        let output = target.output
+        let choice = target.choice
         let taskRequestedExportOptions = exportOptions
         let plan = fitsExportPlan(outputIsFITS: AssetKind.detect(from: output) == .fits)
         if let choice, !choice.matches(plan, output: output, requested: taskRequestedExportOptions) {
             errorMessage = language == .simplifiedChinese
                 ? "来源、导出格式或设置已更改。请重新打开导出面板。"
                 : "The source, format or settings changed. Reopen the export sheet."
-            return
+            return nil
         }
         let mode = plan?.mode ?? fitsMode
         let spectralRecipe = mode.requiresSpectralRecipe ? plan.flatMap {
@@ -142,95 +199,168 @@ extension PhotonStackWorkspaceModel {
                     errorMessage = language == .simplifiedChinese
                         ? "SPCC 校准结果已更改或缺少文件。请重新打开完整的校准结果，再导出。"
                         : "The SPCC result changed or is incomplete. Reopen the complete calibration before exporting."
-                    return
+                    return nil
                 }
             }
         }
         let taskExportOptions = Self.effectiveExportOptions(taskRequestedExportOptions, for: output,
                                                            values: choice?.copyOriginal == true ? .scientific : plan?.effectiveValues)
-        let taskRawOptions = parameters.rawProcessingOptions
+        return PreparedImageExport(target: target, plan: plan, spectralRecipe: spectralRecipe, options: taskExportOptions)
+    }
 
-        await runProcessingJob(title: "Export Image", kind: .export, outputURL: output) {
-            defer {
-                self.clearReplayTemporaryDirectories()
-            }
-            self.updateProgress(0, message: self.language == .simplifiedChinese ? "检查导出位置…" : "Checking export destination…")
-            try await self.validateExportDestinationInBackground(output)
-            let replacingImage = FileManager.default.fileExists(atPath: output.path)
-            self.updateProgress(0, message: self.language == .simplifiedChinese ? "准备全分辨率图像…" : "Preparing full-resolution image…")
-            let input: URL?
-            var temporaryDisplay: URL?
-            var renderReport: ProcessingCommandResult?
-            var copyReport: ProcessingCommandResult?
-            defer { if let temporaryDisplay { try? FileManager.default.removeItem(at: temporaryDisplay) } }
-            if let plan {
-                switch plan.transfer {
-                case .scientific, .normalized:
-                    input = plan.source
-                    if spectralRecipe != nil || choice?.copyOriginal == true {
-                        // A saved calibration must always verify its complete
-                        // package. Byte copy is only offered for ordinary FITS.
-                        try await self.validateExportDestinationInBackground(output, additionalSource: plan.source)
-                        let destination = replacingImage
-                            ? output.deletingLastPathComponent().appendingPathComponent(".\(UUID()).fits") : output
-                        if let spectralRecipe {
-                            renderReport = try await self.processingService.runCLI(arguments: [
-                                "spcc-export", "--recipe", spectralRecipe.path, "--output", destination.path
-                            ])
-                        } else {
-                            copyReport = try await self.processingService.copyOriginalFITS(input: plan.source, output: destination)
-                        }
-                        if replacingImage {
-                            defer { try? FileManager.default.removeItem(at: destination) }
-                            try await self.validateExportDestinationInBackground(output, additionalSource: plan.source)
-                            try Task.checkCancellation()
-                            _ = try FileManager.default.replaceItemAt(output, withItemAt: destination)
-                        }
-                    }
-                case .review(let reviewMode):
-                    // review-preview already emits a full-resolution sRGB TIFF.
-                    // For a new matching file use its atomic, create-only
-                    // transaction. Never clean the published file as a proxy.
-                    let display: URL
-                    if Self.canWriteReviewDirectly(source: plan.source, output: output, options: taskExportOptions) {
-                        try await self.validateExportDestinationInBackground(output, additionalSource: plan.source)
-                        display = output
-                    } else {
-                        display = self.makePreviewOutput(prefix: "export-scientific", extension: "tiff")
-                        try FileManager.default.createDirectory(at: display.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        temporaryDisplay = display
-                    }
-                    renderReport = try await self.makeDeepSkyReviewPreview(
-                        input: plan.source, output: display, mode: reviewMode, fullPrecision: true)
-                    input = display
+    private func writeMultipleImages(_ items: [PreparedImageExport], in directory: URL,
+                                     inputs: ExportInputs) async throws -> ProcessingCommandResult {
+        let manager = FileManager.default
+        let staging = directory.appendingPathComponent(".photonstack-\(UUID())", isDirectory: true)
+        try manager.createDirectory(at: staging, withIntermediateDirectories: false)
+        defer { try? manager.removeItem(at: staging) }
+        let chinese = language == .simplifiedChinese
+        var files: [(staged: URL, destination: URL)] = []
+        var published: [URL] = []
+        var current = ""
+        do {
+            for (index, item) in items.enumerated() {
+                try Task.checkCancellation()
+                let requested = item.target.output
+                current = requested.lastPathComponent
+                let output = Self.availableOutput(requested)
+                try await validateExportDestinationInBackground(output, additionalSource: item.plan?.source)
+                let staged = staging.appendingPathComponent(current)
+                let progress = Double(index) / Double(items.count)
+                let scope = ProcessingProgressScope(lowerBound: progress, upperBound: Double(index + 1) / Double(items.count))
+                _ = try await ProcessingProgressContext.$progressScope.withValue(scope) {
+                    try await self.writeImage(item, to: staged, inputs: inputs, multiple: true, progress: progress)
                 }
-            } else if self.canReplayFullResolutionForExport {
-                input = try await self.replayEditGraphForExport()
-            } else {
-                input = try await self.exportInputURL()
+                files.append((staged, output))
             }
-            guard let input else {
-                throw LayerStackPreviewError.noVisibleLayers
-            }
-            let result: ProcessingCommandResult
-            if let copyReport {
-                result = copyReport
-            } else if let renderReport, temporaryDisplay == nil {
-                result = renderReport
-            } else {
-                try await self.validateExportDestinationInBackground(output, additionalSource: plan?.source ?? input)
-                self.updateProgress(0, message: self.language == .simplifiedChinese ? "写出图像…" : "Writing image…")
-                if let sha = choice?.approvedSHA {
-                    result = try await self.processingService.convertConfirmedFITS(
-                        input: input, output: output, options: taskExportOptions, approvedSHA: sha)
-                } else {
-                    result = try await self.processingService.convert(
-                        input: input, output: output, options: taskExportOptions, rawOptions: taskRawOptions)
-                }
-            }
+            // Publish only after all encoders finish. A name claimed while
+            // encoding must not replace another file, including a new original.
             try Task.checkCancellation()
-            return result
+            for file in files {
+                current = file.destination.lastPathComponent
+                try manager.moveItem(at: file.staged, to: file.destination)
+                published.append(file.destination)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            let saved = published.map(\.lastPathComponent).joined(separator: ", ")
+            let detail = published.isEmpty ? "" : (chinese ? "\n已保存 \(saved)" : "\nSaved \(saved)")
+            let reason = processingErrorMessage(error)
+            throw ExportFailure(message: (chinese ? "导出 \(current) 失败。\(reason)" : "Failed to export \(current). \(reason)") + detail)
         }
+        if let activeProgressJobID {
+            lastMultiFormatExport = (activeProgressJobID, published)
+        }
+        let summary = (chinese ? "已导出 \(published.count) 个文件" : "Exported \(published.count) files")
+            + "\n" + directory.path + "\n" + published.map(\.lastPathComponent).joined(separator: "\n")
+        return ProcessingCommandResult(command: [], exitCode: 0, standardOutput: summary, standardError: "")
+    }
+
+    private static func availableOutput(_ requested: URL) -> URL {
+        var output = requested
+        var index = 2
+        while FileManager.default.fileExists(atPath: output.path) {
+            let stem = requested.deletingPathExtension().lastPathComponent
+            output = requested.deletingLastPathComponent()
+                .appendingPathComponent("\(stem)-\(index).\(requested.pathExtension)")
+            index += 1
+        }
+        return output
+    }
+
+    private func writeImage(_ item: PreparedImageExport, to output: URL, inputs: ExportInputs,
+                            multiple: Bool, progress: Double) async throws -> ProcessingCommandResult {
+        let choice = item.target.choice
+        let plan = item.plan
+        let spectralRecipe = item.spectralRecipe
+        let taskExportOptions = item.options
+        let taskRawOptions = parameters.rawProcessingOptions
+        try await validateExportDestinationInBackground(output)
+        let replacingImage = FileManager.default.fileExists(atPath: output.path)
+        let prefix = multiple ? output.pathExtension.uppercased() + " · " : ""
+        updateProgress(progress, message: prefix + (language == .simplifiedChinese ? "准备全分辨率图像…" : "Preparing full-resolution image…"))
+        let input: URL?
+        var renderReport: ProcessingCommandResult?
+        var copyReport: ProcessingCommandResult?
+        if let plan {
+            switch plan.transfer {
+            case .scientific, .normalized:
+                input = plan.source
+                if spectralRecipe != nil || choice?.copyOriginal == true {
+                    // A saved calibration must always verify its complete
+                    // package. Byte copy is only offered for ordinary FITS.
+                    try await self.validateExportDestinationInBackground(output, additionalSource: plan.source)
+                    let destination = replacingImage
+                        ? output.deletingLastPathComponent().appendingPathComponent(".\(UUID()).fits") : output
+                    if let spectralRecipe {
+                        renderReport = try await self.processingService.runCLI(arguments: [
+                            "spcc-export", "--recipe", spectralRecipe.path, "--output", destination.path
+                        ])
+                    } else {
+                        copyReport = try await self.processingService.copyOriginalFITS(input: plan.source, output: destination)
+                    }
+                    if replacingImage {
+                        defer { try? FileManager.default.removeItem(at: destination) }
+                        try await self.validateExportDestinationInBackground(output, additionalSource: plan.source)
+                        try Task.checkCancellation()
+                        _ = try FileManager.default.replaceItemAt(output, withItemAt: destination)
+                    }
+                }
+            case .review(let reviewMode):
+                // review-preview already emits a full-resolution sRGB TIFF.
+                // For a new matching file use its atomic, create-only
+                // transaction. Never clean the published file as a proxy.
+                if let review = inputs.review {
+                    input = review
+                    break
+                }
+                let display: URL
+                if Self.canWriteReviewDirectly(source: plan.source, output: output, options: taskExportOptions) {
+                    try await validateExportDestinationInBackground(output, additionalSource: plan.source)
+                    display = output
+                } else {
+                    display = makePreviewOutput(prefix: "export-scientific", extension: "tiff")
+                    try FileManager.default.createDirectory(at: display.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    inputs.temporaryReview = display
+                }
+                let report = try await makeDeepSkyReviewPreview(
+                    input: plan.source, output: display, mode: reviewMode, fullPrecision: true)
+                if display == output { renderReport = report }
+                inputs.review = display
+                input = display
+            }
+        } else if let reconstructed = inputs.reconstructed {
+            input = reconstructed
+        } else {
+            if canReplayFullResolutionForExport {
+                input = try await replayEditGraphForExport()
+            } else {
+                input = try await exportInputURL()
+            }
+            inputs.reconstructed = input
+        }
+        guard let input else {
+            throw LayerStackPreviewError.noVisibleLayers
+        }
+        let result: ProcessingCommandResult
+        if let copyReport {
+            result = copyReport
+        } else if let renderReport {
+            result = renderReport
+        } else {
+            try await self.validateExportDestinationInBackground(output, additionalSource: plan?.source ?? input)
+            updateProgress(progress, message: prefix + (language == .simplifiedChinese ? "写出图像…" : "Writing image…"))
+            if let sha = choice?.approvedSHA {
+                result = try await self.processingService.convertConfirmedFITS(
+                    input: input, output: output, options: taskExportOptions, approvedSHA: sha)
+            } else {
+                result = try await self.processingService.convert(
+                    input: input, output: output, options: taskExportOptions, rawOptions: taskRawOptions)
+            }
+        }
+        try Task.checkCancellation()
+        return result
     }
 
     static func canWriteReviewDirectly(source: URL, output: URL, options: ExportOptions) -> Bool {

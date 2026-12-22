@@ -3,15 +3,6 @@ import PhotonStackAppCore
 import PhotonStackProcessing
 import SwiftUI
 
-/// Presentation choice only. The root presents the save panel after dismissing
-/// this sheet; the existing workspace export transaction owns all file writes.
-enum WorkspaceExportFormat: String, CaseIterable, Identifiable {
-    case tiff, png, jpeg, fits
-    var id: String { rawValue }
-    var title: String { rawValue.uppercased() }
-    var filenameExtension: String { rawValue }
-}
-
 private struct FITSRangeRequest: Equatable {
     let input: URL
     let format: WorkspaceExportFormat
@@ -29,27 +20,35 @@ private struct FITSRangeRequest: Equatable {
 
 struct WorkspaceExportSheet: View {
     @ObservedObject var model: PhotonStackWorkspaceModel
-    let onChooseDestination: (WorkspaceExportFormat) -> Void
+    let onChooseDestination: ([WorkspaceExportSelection]) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var format: WorkspaceExportFormat = .tiff
+    @State private var selected = WorkspaceExportFormat.defaults(
+        from: UserDefaults.standard.string(forKey: WorkspaceExportFormat.defaultsKey))
     @State private var originalSource: URL?
-    @State private var checked: FITSRangeRequest?
-    @State private var report: FITSIntegerPreflight?
+    @State private var checked: [FITSRangeRequest] = []
+    @State private var reports: [WorkspaceExportFormat: FITSIntegerPreflight] = [:]
     @State private var failure: String?
-    @State private var acceptsClipping = false
+    @State private var approved: Set<WorkspaceExportFormat> = []
     private var chinese: Bool { model.language == .simplifiedChinese }
+    private var formats: [WorkspaceExportFormat] { WorkspaceExportFormat.allCases.filter(selected.contains) }
 
     var body: some View {
         let canExport = model.canExportCurrentImage
-        let plan = model.isProcessing ? nil : model.fitsExportPlan(outputIsFITS: format == .fits)
-        let request = FITSRangeRequest(plan, format: format, options: model.exportOptions)
-        let original = copyEnabled(plan)
-        let rangeReady = request == nil || (checked == request && canConvert)
-        let help = rangeReady ? exportHelp(canExport: canExport)
+        let images = formats.filter { $0 != .fits }
+        let imagePlan = model.isProcessing || images.isEmpty ? nil : model.fitsExportPlan(outputIsFITS: false)
+        let fitsPlan = model.isProcessing || !selected.contains(.fits) ? nil : model.fitsExportPlan(outputIsFITS: true)
+        let requests = images.compactMap { FITSRangeRequest(imagePlan, format: $0, options: model.exportOptions) }
+        let original = copyEnabled(fitsPlan)
+        let ready = requests.isEmpty || (checked == requests && requests.allSatisfy { request in
+            guard let range = reports[request.format]?.range, range.visible > 0 else { return false }
+            return !range.needsConfirmation || approved.contains(request.format)
+        })
+        let help = selected.isEmpty ? (chinese ? "请至少选择一种格式" : "Select at least one format")
+            : ready ? exportHelp(canExport: canExport)
             : (chinese ? "请先检查原值转换范围" : "Check the direct conversion range first")
         ToolSheetShell(id: "workspace-export", title: chinese ? "导出图像" : "Export image",
                        size: .compact, chinese: chinese, onClose: { dismiss() }) {
-            if let input = plan?.source ?? model.currentInputURL {
+            if let input = imagePlan?.source ?? fitsPlan?.source ?? model.currentInputURL {
                 Text(model.exportSourceTitle).font(.caption.weight(.medium))
                     .accessibilityIdentifier("export.source")
                 Text(input.lastPathComponent)
@@ -60,37 +59,53 @@ struct WorkspaceExportSheet: View {
         } content: {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Picker(chinese ? "格式" : "Format", selection: $format) {
-                        ForEach(WorkspaceExportFormat.allCases) { format in
-                            Text(format.title).tag(format)
+                    ExportFormatCheckboxes(selection: $selected, settings: false, chinese: chinese)
+                    if selected.count > 1 {
+                        Text(chinese ? "保存到同一文件夹，遇到同名文件自动编号。" : "Save to one folder. Existing names get a numbered suffix.")
+                            .font(.caption).foregroundStyle(PhotonStackTheme.textSecondary)
+                    }
+                    if let format = images.first {
+                        if selected.contains(.fits) { Text(images.map(\.title).joined(separator: " · ")).font(.headline) }
+                        if let imagePlan { fitsOutput(imagePlan, format: format) }
+                        encodingSettings(plan: imagePlan, format: format, includeValues: true)
+                            .disabled(!model.canModifyProcessingConfiguration)
+                        if !requests.isEmpty {
+                            if checked != requests {
+                                ProgressView(chinese ? "正在检查全分辨率数值…" : "Checking full-resolution values…")
+                            } else if let failure {
+                                Text(failure).foregroundStyle(.orange)
+                            } else {
+                                ForEach(images) { image in
+                                    if let report = reports[image] {
+                                        rangeDetails(format: image, range: report.range)
+                                    }
+                                }
+                            }
                         }
                     }
-                    .pickerStyle(.segmented)
-                    .accessibilityIdentifier("export.format")
-
-                    if let plan {
-                        if format == .fits && !plan.mode.requiresSpectralRecipe {
-                            Toggle(chinese ? "原样复制整个 FITS" : "Copy the entire FITS file", isOn: Binding(
-                                get: { original }, set: { originalSource = $0 ? plan.source : nil }))
-                                .accessibilityIdentifier("export.fits-original")
+                    if selected.contains(.fits) {
+                        if !images.isEmpty { Divider(); Text("FITS").font(.headline) }
+                        if let plan = fitsPlan {
+                            if !plan.mode.requiresSpectralRecipe {
+                                Toggle(chinese ? "原样复制整个 FITS" : "Copy the entire FITS file", isOn: Binding(
+                                    get: { original }, set: { originalSource = $0 ? plan.source : nil }))
+                                    .accessibilityIdentifier("export.fits-original")
+                            }
+                            if original {
+                                Text(chinese ? "逐字节复制，校验 SHA-256。保留原始位深、全部文件头和扩展，不应用预览效果。"
+                                     : "Copy the original bytes and verify SHA-256. Keep the original depth, headers and extensions without applying preview settings.")
+                                    .font(.caption).foregroundStyle(PhotonStackTheme.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else {
+                                fitsOutput(plan, format: .fits)
+                            }
                         }
-                        if original {
-                            Text(chinese ? "逐字节复制，校验 SHA-256。保留原始位深、全部文件头和扩展，不应用预览效果。"
-                                 : "Copy the original bytes and verify SHA-256. Keep the original depth, headers and extensions without applying preview settings.")
-                                .font(.caption).foregroundStyle(PhotonStackTheme.textSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } else {
-                            fitsOutput(plan)
+                        if !original {
+                            encodingSettings(plan: fitsPlan, format: .fits, includeValues: images.isEmpty)
+                                .disabled(!model.canModifyProcessingConfiguration)
                         }
                     }
-
-                    encodingSettings(plan: plan)
-                        .disabled(!model.canModifyProcessingConfiguration)
-                        .help(model.canModifyProcessingConfiguration
-                              ? (chinese ? "设置当前导出选项" : "Set export options")
-                              : (chinese ? "任务进行中" : "A task is running"))
-                    if request != nil { rangeDetails(ready: checked == request) }
-                    if !original { sizeEstimate }
+                    if formats.count == 1, !original, let format = formats.first { sizeEstimate(format) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -100,52 +115,59 @@ struct WorkspaceExportSheet: View {
                     .font(.caption).foregroundStyle(PhotonStackTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
-                Button(chinese ? "选择保存位置…" : "Choose destination…") {
-                    model.pendingFITSExportChoice = nil
-                    if let plan, original || request != nil {
-                        model.pendingFITSExportChoice = FITSExportChoice(source: plan.source, format: format,
-                            options: model.exportOptions, copyOriginal: original,
-                            approvedSHA: request != nil && acceptsClipping ? report?.sourceSHA : nil)
-                    }
-                    onChooseDestination(format)
+                Button(destinationLabel) {
+                    onChooseDestination(formats.map { format in
+                        let copy = format == .fits && original
+                        var choice: FITSExportChoice?
+                        if let plan = format == .fits ? fitsPlan : imagePlan,
+                           copy || requests.contains(where: { $0.format == format }) {
+                            choice = FITSExportChoice(source: plan.source, format: format, options: model.exportOptions,
+                                copyOriginal: copy, approvedSHA: approved.contains(format) ? reports[format]?.sourceSHA : nil)
+                        }
+                        return WorkspaceExportSelection(format: format, choice: choice)
+                    })
                 }
                 .toolPrimaryAction()
                 .fixedSize()
-                .disabled(!canExport || !rangeReady)
-                .help(help + (canExport && rangeReady ? " (Return)" : ""))
+                .disabled(selected.isEmpty || !canExport || !ready)
+                .help(help)
                 .accessibilityIdentifier("export.choose-destination")
             }
         }
-        .onChange(of: format) { _, _ in originalSource = nil }
-        .task(id: request) {
-            checked = nil
-            report = nil
+        .onChange(of: selected) { _, value in if !value.contains(.fits) { originalSource = nil } }
+        .task(id: requests) {
+            checked = []
+            reports = [:]
             failure = nil
-            acceptsClipping = false
-            guard let request else { return }
+            approved = []
+            guard !requests.isEmpty else { return }
             let options = model.exportOptions
             do {
                 try await Task.sleep(for: .milliseconds(120))
-                let result = try await model.processingService.preflightScientificFITS(
-                    input: request.input, format: request.format.rawValue, options: options)
-                try Task.checkCancellation()
-                report = result
+                for request in requests {
+                    let result = try await model.processingService.preflightScientificFITS(
+                        input: request.input, format: request.format.rawValue, options: options)
+                    try Task.checkCancellation()
+                    reports[request.format] = result
+                }
             } catch {
                 if Task.isCancelled { return }
                 failure = model.processingErrorMessage(error)
             }
-            checked = request
+            checked = requests
         }
     }
 
-    private func copyEnabled(_ plan: WorkspaceFITSExport?) -> Bool {
-        guard let plan, format == .fits, !plan.mode.requiresSpectralRecipe else { return false }
-        return plan.source == originalSource
+    private var destinationLabel: String {
+        if selected.count > 1 {
+            return chinese ? "导出 \(selected.count) 种格式…" : "Export \(selected.count) formats…"
+        }
+        return chinese ? "选择保存位置…" : "Choose destination…"
     }
 
-    private var canConvert: Bool {
-        guard let range = report?.range, range.visible > 0 else { return false }
-        return !range.needsConfirmation || acceptsClipping
+    private func copyEnabled(_ plan: WorkspaceFITSExport?) -> Bool {
+        guard let plan, !plan.mode.requiresSpectralRecipe else { return false }
+        return plan.source == originalSource
     }
 
     private func percent(_ count: Int, _ denominator: Int) -> String {
@@ -156,44 +178,40 @@ struct WorkspaceExportSheet: View {
         return String(format: "%.2f%%", percentage)
     }
 
-    @ViewBuilder private func rangeDetails(ready: Bool) -> some View {
+    private func rangeDetails(format: WorkspaceExportFormat, range: FITSIntegerPreflight.Range) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            if !ready {
-                ProgressView(chinese ? "正在检查全分辨率数值…" : "Checking full-resolution values…")
-                    .controlSize(.small)
-            } else if let failure {
-                Text(failure).foregroundStyle(.orange)
-            } else if let range = report?.range {
-                let coverage = percent(range.covered, range.total)
-                let clipping = percent(range.clipped, range.covered)
-                let white = percent(range.nearWhite, range.visible)
-                let black = percent(range.nearBlack, range.visible)
-                Text(chinese ? "有效覆盖 \(coverage) · 超界 \(clipping)（\(range.clipped) 像素）"
-                     : "Coverage \(coverage) · Out of range \(clipping) (\(range.clipped) pixels)")
-                    .font(.callout.weight(.medium))
-                Text(chinese ? "近白 \(white) · 近黑 \(black)" : "Near white \(white) · Near black \(black)")
-                if range.visible == 0 {
-                    Text(chinese ? "当前位深下没有可见像素，无法直接转换。" : "No visible pixels at this bit depth.")
-                        .foregroundStyle(.orange)
-                } else if range.needsConfirmation {
-                    Text(chinese ? "可能丢失亮部或暗部细节。建议选择「显示范围」导出预览效果，或另存为 FITS 保留信号。"
-                         : "Highlights or shadows may be lost. Choose Display range for the preview or FITS to preserve signal.")
-                        .foregroundStyle(.orange)
-                    Toggle(chinese ? "已了解风险，本次仍按原值转换" : "Proceed with direct conversion for this export",
-                           isOn: $acceptsClipping)
-                        .accessibilityIdentifier("export.confirm-clipping")
-                }
-                Text(chinese ? "超界按有效像素中任一 RGB 通道超出 0 到 1 统计。近白和近黑指压缩前可见像素的三个通道均距端点不超过 1/255。"
-                     : "Clipping counts covered pixels with any RGB channel outside 0–1. Near white or black counts visible pixels with all three channels within 1/255 of the endpoint before compression.")
-                    .foregroundStyle(PhotonStackTheme.textSecondary)
+            Text(format.title).font(.headline)
+            let coverage = percent(range.covered, range.total)
+            let clipping = percent(range.clipped, range.covered)
+            let white = percent(range.nearWhite, range.visible)
+            let black = percent(range.nearBlack, range.visible)
+            Text(chinese ? "有效覆盖 \(coverage) · 超界 \(clipping)（\(range.clipped) 像素）"
+                 : "Coverage \(coverage) · Out of range \(clipping) (\(range.clipped) pixels)")
+                .font(.callout.weight(.medium))
+            Text(chinese ? "近白 \(white) · 近黑 \(black)" : "Near white \(white) · Near black \(black)")
+            if range.visible == 0 {
+                Text(chinese ? "当前位深下没有可见像素，无法直接转换。" : "No visible pixels at this bit depth.")
+                    .foregroundStyle(.orange)
+            } else if range.needsConfirmation {
+                Text(chinese ? "可能丢失亮部或暗部细节。建议选择「显示范围」导出预览效果，或另存为 FITS 保留信号。"
+                     : "Highlights or shadows may be lost. Choose Display range for the preview or FITS to preserve signal.")
+                    .foregroundStyle(.orange)
+                Toggle(chinese ? "已了解风险，本次仍按原值转换" : "Proceed with direct conversion for this export",
+                       isOn: Binding(get: { approved.contains(format) }, set: { value in
+                           if value { approved.insert(format) } else { approved.remove(format) }
+                       }))
+                    .accessibilityIdentifier("export.confirm-clipping")
             }
+            Text(chinese ? "超界按有效像素中任一 RGB 通道超出 0 到 1 统计。近白和近黑指压缩前可见像素的三个通道均距端点不超过 1/255。"
+                 : "Clipping counts covered pixels with any RGB channel outside 0–1. Near white or black counts visible pixels with all three channels within 1/255 of the endpoint before compression.")
+                .foregroundStyle(PhotonStackTheme.textSecondary)
         }
         .font(.caption).monospacedDigit()
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityIdentifier("export.range")
     }
 
-    private func fitsOutput(_ plan: WorkspaceFITSExport) -> some View {
+    private func fitsOutput(_ plan: WorkspaceFITSExport, format: WorkspaceExportFormat) -> some View {
         let title: String
         let detail: String
         switch plan.transfer {
@@ -242,11 +260,9 @@ struct WorkspaceExportSheet: View {
         .accessibilityIdentifier("export.fits-output")
     }
 
-    private func encodingSettings(plan: WorkspaceFITSExport?) -> some View {
+    private func encodingSettings(plan: WorkspaceFITSExport?, format: WorkspaceExportFormat, includeValues: Bool) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            if copyEnabled(plan) {
-                EmptyView()
-            } else if format == .fits {
+            if format == .fits {
                 LabeledContent(model.localized(.exportBitDepth), value: chinese ? "32 位浮点" : "32-bit float")
                 if plan?.transfer == .scientific {
                     LabeledContent(model.localized(.exportColorSpace), value: chinese ? "沿用源数据编码" : "Source encoding")
@@ -287,7 +303,11 @@ struct WorkspaceExportSheet: View {
                 .accessibilityIdentifier("export.color-space")
             }
 
-            if format == .jpeg {
+            if format != .fits && selected.contains(.jpeg) {
+                if format != .jpeg {
+                    Text(chinese ? "JPEG 固定为 8 位" : "JPEG always uses 8-bit samples")
+                        .font(.caption).foregroundStyle(PhotonStackTheme.textSecondary)
+                }
                 ParameterRow(title: model.localized(.jpegQuality), value: Binding(
                     get: { model.exportOptions.jpegQuality },
                     set: { model.setExportJPEGQuality($0) }
@@ -297,7 +317,7 @@ struct WorkspaceExportSheet: View {
             }
             // Replaying an edit may also supply FITS to the final converter.
             // A generated master already has a fixed policy for each format.
-            if (plan.map { !$0.isMaster } ?? model.exportMayReadFITS) && !copyEnabled(plan) {
+            if includeValues && (plan.map { !$0.isMaster } ?? model.exportMayReadFITS) {
                 Picker(chinese ? "FITS 输入数值" : "FITS input values", selection: Binding(
                     get: { model.exportOptions.fitsValueMode },
                     set: { model.setFITSValueMode($0) }
@@ -316,11 +336,11 @@ struct WorkspaceExportSheet: View {
         }
     }
 
-    private var sizeEstimate: some View {
+    private func sizeEstimate(_ format: WorkspaceExportFormat) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(chinese ? "预计文件大小" : "Estimated file size")
                 .font(.caption.weight(.semibold)).foregroundStyle(PhotonStackTheme.textSecondary)
-            if let bytes = uncompressedPixelBytes {
+            if let bytes = uncompressedPixelBytes(format) {
                 Text((chinese ? "未压缩像素约 " : "Uncompressed pixels: about ")
                      + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
                     .monospacedDigit()
@@ -338,7 +358,7 @@ struct WorkspaceExportSheet: View {
     /// Never substitute preview dimensions for export dimensions. A simple,
     /// unchanged original with complete metadata permits only a pixel-payload
     /// reference; replay, crop, layer composition and RAW decoding do not.
-    private var uncompressedPixelBytes: Int64? {
+    private func uncompressedPixelBytes(_ format: WorkspaceExportFormat) -> Int64? {
         guard model.canvasMode == .sourcePreview,
               model.project.editGraph.operations.isEmpty,
               model.photoDraft.settings.isNeutral,

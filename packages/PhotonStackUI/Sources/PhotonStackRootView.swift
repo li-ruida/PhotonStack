@@ -120,7 +120,7 @@ public struct PhotonStackRootView: View {
     @State private var comparisonAvailable = false
     @State private var isExportSettingsPresented = false
     @State private var choosingExportVersion = false
-    @State private var pendingExportFormat: WorkspaceExportFormat?
+    @State private var pendingExports: [WorkspaceExportSelection] = []
     @State private var focusMode = false
     @State private var sidebarBeforeFocus: NavigationSplitViewVisibility = .all
     @State private var inspectorBeforeFocus = true
@@ -201,13 +201,12 @@ public struct PhotonStackRootView: View {
             }
             .overlay(alignment: .bottom) {
                 if let exportToast {
-                    Toast(message: model.language == .simplifiedChinese
-                          ? "已导出 \(exportToast.url.lastPathComponent)" : "Exported \(exportToast.url.lastPathComponent)",
+                    Toast(message: exportToast.message(chinese: model.language == .simplifiedChinese),
                           chinese: model.language == .simplifiedChinese,
                           actionTitle: model.language == .simplifiedChinese ? "在 Finder 中显示" : "Show in Finder",
                           action: {
                               #if os(macOS)
-                              NSWorkspace.shared.activateFileViewerSelecting([exportToast.url])
+                              NSWorkspace.shared.activateFileViewerSelecting(exportToast.files)
                               #endif
                           }, onDismiss: { self.exportToast = nil })
                         .id(exportToast.id)
@@ -269,7 +268,9 @@ public struct PhotonStackRootView: View {
             if let job = jobs.last(where: { $0.title == "Export Image" && $0.status == .succeeded }),
                let prior = previous.first(where: { $0.id == job.id }), prior.status != .succeeded,
                let output = job.outputURL {
-                exportToast = WorkspaceExportToast(id: job.id, url: output)
+                let batch = model.lastMultiFormatExport
+                let files = batch.flatMap { $0.jobID == job.id ? $0.files : nil } ?? [output]
+                exportToast = WorkspaceExportToast(id: job.id, files: files)
             }
         }
         .onChange(of: inspectorVisible) { _, visible in
@@ -372,8 +373,8 @@ public struct PhotonStackRootView: View {
             })
         }
         .sheet(isPresented: $isExportSettingsPresented, onDismiss: chooseExportDestination) {
-            WorkspaceExportSheet(model: model) { format in
-                pendingExportFormat = format
+            WorkspaceExportSheet(model: model) { selections in
+                pendingExports = selections
                 isExportSettingsPresented = false
             }
         }
@@ -567,7 +568,7 @@ public struct PhotonStackRootView: View {
             isWorkflowLibraryPresented = false
             pendingProductManifestExport = false
             pendingLayerStackPreview = false
-            pendingExportFormat = nil
+            pendingExports = []
             choosingExportVersion = false
             isExportSettingsPresented = false
             comparingFromInspector = false
@@ -689,31 +690,45 @@ public struct PhotonStackRootView: View {
 
     private func showExportSettings() {
         guard model.canExportCurrentImage, !model.hasActiveProcessing else { model.endExportChoice(); return }
-        pendingExportFormat = nil
+        pendingExports = []
         isExportSettingsPresented = true
     }
 
     private func chooseExportDestination() {
-        guard let format = pendingExportFormat else {
+        let selections = pendingExports
+        pendingExports = []
+        guard model.canExportCurrentImage, let first = selections.first else {
             model.endExportChoice()
-            model.pendingFITSExportChoice = nil
             return
         }
-        pendingExportFormat = nil
         #if os(macOS)
-        guard model.canExportCurrentImage,
-              let output = NativeFilePanels.exportImageURL(message: model.localized(.exportImageMessage),
-                                                          format: format, baseName: model.exportBaseName(for: format))
-        else {
-            model.endExportChoice()
-            model.pendingFITSExportChoice = nil
-            return
+        let targets: [WorkspaceExportTarget]
+        if selections.count == 1 {
+            guard let output = NativeFilePanels.exportImageURL(message: model.localized(.exportImageMessage),
+                format: first.format, baseName: model.exportBaseName(for: first.format)) else {
+                model.endExportChoice()
+                return
+            }
+            targets = [WorkspaceExportTarget(output: output, choice: first.choice)]
+        } else {
+            let names = selections.map { $0.format.title }.joined(separator: model.language == .simplifiedChinese ? "、" : ", ")
+            let message = model.language == .simplifiedChinese
+                ? "选择文件夹以导出 \(names)。同名文件将自动编号。"
+                : "Choose a folder for \(names). Existing names get a numbered suffix."
+            guard let directory = NativeFilePanels.openBatchOutputDirectory(message: message) else {
+                model.endExportChoice()
+                return
+            }
+            targets = selections.map { item in
+                let name = model.exportBaseName(for: item.format) + "." + item.format.filenameExtension
+                return WorkspaceExportTarget(output: directory.appendingPathComponent(name), choice: item.choice)
+            }
         }
         if model.usesMosaicWorkflow {
             finishingRequested = true
             inspectorPage = .processing
         }
-        model.startExportCurrentImage(to: output)
+        model.startImageExport(targets)
         #endif
     }
 

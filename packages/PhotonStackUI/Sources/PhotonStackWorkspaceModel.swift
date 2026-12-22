@@ -423,7 +423,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     @Published var pendingTool: AdjustmentTool?
     @Published var committedExportChoice: PendingAdjustment?
     var pendingFITSExportChoice: FITSExportChoice?
-    var lastMultiFormatExport: (jobID: UUID, files: [URL])?
+    var lastFolderExport: (jobID: UUID, files: [URL])?
 
     func resetPhotoDraft() {
         photoDraft.cancelPicker()
@@ -4373,6 +4373,10 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
             return
         }
 
+        if status == .succeeded, jobs[index].title == "Export Image", let outputURL {
+            let directory = lastFolderExport?.jobID == id ? outputURL : outputURL.deletingLastPathComponent()
+            UserDefaults.standard.set(directory.path, forKey: WorkspaceExportRequest.directoryKey)
+        }
         jobs[index].status = status
         jobs[index].finishedAt = Date()
         jobs[index].message = message

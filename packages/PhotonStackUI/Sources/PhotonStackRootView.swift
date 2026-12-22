@@ -120,7 +120,7 @@ public struct PhotonStackRootView: View {
     @State private var comparisonAvailable = false
     @State private var isExportSettingsPresented = false
     @State private var choosingExportVersion = false
-    @State private var pendingExports: [WorkspaceExportSelection] = []
+    @State private var pendingExport: WorkspaceExportRequest?
     @State private var focusMode = false
     @State private var sidebarBeforeFocus: NavigationSplitViewVisibility = .all
     @State private var inspectorBeforeFocus = true
@@ -268,7 +268,7 @@ public struct PhotonStackRootView: View {
             if let job = jobs.last(where: { $0.title == "Export Image" && $0.status == .succeeded }),
                let prior = previous.first(where: { $0.id == job.id }), prior.status != .succeeded,
                let output = job.outputURL {
-                let batch = model.lastMultiFormatExport
+                let batch = model.lastFolderExport
                 let files = batch.flatMap { $0.jobID == job.id ? $0.files : nil } ?? [output]
                 exportToast = WorkspaceExportToast(id: job.id, files: files)
             }
@@ -373,8 +373,8 @@ public struct PhotonStackRootView: View {
             })
         }
         .sheet(isPresented: $isExportSettingsPresented, onDismiss: chooseExportDestination) {
-            WorkspaceExportSheet(model: model) { selections in
-                pendingExports = selections
+            WorkspaceExportSheet(model: model) { request in
+                pendingExport = request
                 isExportSettingsPresented = false
             }
         }
@@ -568,7 +568,7 @@ public struct PhotonStackRootView: View {
             isWorkflowLibraryPresented = false
             pendingProductManifestExport = false
             pendingLayerStackPreview = false
-            pendingExports = []
+            pendingExport = nil
             choosingExportVersion = false
             isExportSettingsPresented = false
             comparingFromInspector = false
@@ -690,38 +690,44 @@ public struct PhotonStackRootView: View {
 
     private func showExportSettings() {
         guard model.canExportCurrentImage, !model.hasActiveProcessing else { model.endExportChoice(); return }
-        pendingExports = []
+        pendingExport = nil
         isExportSettingsPresented = true
     }
 
     private func chooseExportDestination() {
-        let selections = pendingExports
-        pendingExports = []
-        guard model.canExportCurrentImage, let first = selections.first else {
+        let request = pendingExport
+        pendingExport = nil
+        guard model.canExportCurrentImage, let request, let first = request.selections.first else {
             model.endExportChoice()
             return
         }
         #if os(macOS)
+        let selections = request.selections
+        let preferred = request.writableDirectory
+        let chinese = model.language == .simplifiedChinese
+        let warning = request.preferredDirectory != nil && preferred == nil
+            ? (chinese ? "上次的导出目录不可用，请重新选择。\n" : "The previous folder is unavailable. Choose another location.\n") : ""
         let targets: [WorkspaceExportTarget]
-        if selections.count == 1 {
-            guard let output = NativeFilePanels.exportImageURL(message: model.localized(.exportImageMessage),
+        if selections.count == 1, preferred == nil {
+            guard let output = NativeFilePanels.exportImageURL(message: warning + model.localized(.exportImageMessage),
                 format: first.format, baseName: model.exportBaseName(for: first.format)) else {
                 model.endExportChoice()
                 return
             }
             targets = [WorkspaceExportTarget(output: output, choice: first.choice)]
         } else {
-            let names = selections.map { $0.format.title }.joined(separator: model.language == .simplifiedChinese ? "、" : ", ")
-            let message = model.language == .simplifiedChinese
+            let names = selections.map { $0.format.title }.joined(separator: chinese ? "、" : ", ")
+            let message = chinese
                 ? "选择文件夹以导出 \(names)。同名文件将自动编号。"
                 : "Choose a folder for \(names). Existing names get a numbered suffix."
-            guard let directory = NativeFilePanels.openBatchOutputDirectory(message: message) else {
+            guard let directory = preferred ?? NativeFilePanels.openBatchOutputDirectory(message: warning + message) else {
                 model.endExportChoice()
                 return
             }
             targets = selections.map { item in
                 let name = model.exportBaseName(for: item.format) + "." + item.format.filenameExtension
-                return WorkspaceExportTarget(output: directory.appendingPathComponent(name), choice: item.choice)
+                return WorkspaceExportTarget(output: directory.appendingPathComponent(name), choice: item.choice,
+                                             automaticallyNamed: true)
             }
         }
         if model.usesMosaicWorkflow {

@@ -23,6 +23,24 @@ struct FITSExportChoice {
     }
 }
 
+struct WorkspaceExportRequest {
+    static let reuseKey = "PhotonStack.reuseExportDirectory"
+    static let directoryKey = "PhotonStack.lastExportDirectory"
+
+    let selections: [WorkspaceExportSelection]
+    let preferredDirectory: URL?
+
+    var writableDirectory: URL? {
+        guard let directory = preferredDirectory, directory.isFileURL else { return nil }
+        let manager = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard manager.fileExists(atPath: directory.path, isDirectory: &isDirectory),
+              isDirectory.boolValue, manager.isWritableFile(atPath: directory.path),
+              manager.isExecutableFile(atPath: directory.path) else { return nil }
+        return directory
+    }
+}
+
 struct WorkspaceExportSelection {
     let format: WorkspaceExportFormat
     let choice: FITSExportChoice?
@@ -31,6 +49,8 @@ struct WorkspaceExportSelection {
 struct WorkspaceExportTarget {
     let output: URL
     let choice: FITSExportChoice?
+    // Only a save panel can authorize replacing a specific file.
+    var automaticallyNamed = false
 }
 
 private struct PreparedImageExport {
@@ -157,20 +177,20 @@ extension PhotonStackWorkspaceModel {
             guard let item = prepareExport(target) else { return }
             items.append(item)
         }
-        let multiple = items.count > 1
+        let useFolder = items.count > 1 || first.automaticallyNamed
         let directory = first.output.deletingLastPathComponent()
         let jobItems = items
-        await runProcessingJob(title: "Export Image", kind: .export, outputURL: multiple ? directory : first.output) {
+        await runProcessingJob(title: "Export Image", kind: .export, outputURL: useFolder ? directory : first.output) {
             let inputs = ExportInputs()
             defer {
                 if let review = inputs.temporaryReview { try? FileManager.default.removeItem(at: review) }
                 self.clearReplayTemporaryDirectories()
             }
             self.updateProgress(0, message: self.language == .simplifiedChinese ? "检查导出位置…" : "Checking export destination…")
-            if !multiple {
+            if !useFolder {
                 return try await self.writeImage(jobItems[0], to: first.output, inputs: inputs, multiple: false, progress: 0)
             }
-            return try await self.writeMultipleImages(jobItems, in: directory, inputs: inputs)
+            return try await self.writeImagesInFolder(jobItems, in: directory, inputs: inputs)
         }
     }
 
@@ -208,7 +228,7 @@ extension PhotonStackWorkspaceModel {
         return PreparedImageExport(target: target, plan: plan, spectralRecipe: spectralRecipe, options: taskExportOptions)
     }
 
-    private func writeMultipleImages(_ items: [PreparedImageExport], in directory: URL,
+    private func writeImagesInFolder(_ items: [PreparedImageExport], in directory: URL,
                                      inputs: ExportInputs) async throws -> ProcessingCommandResult {
         let manager = FileManager.default
         let staging = directory.appendingPathComponent(".photonstack-\(UUID())", isDirectory: true)
@@ -250,7 +270,7 @@ extension PhotonStackWorkspaceModel {
             throw ExportFailure(message: (chinese ? "导出 \(current) 失败。\(reason)" : "Failed to export \(current). \(reason)") + detail)
         }
         if let activeProgressJobID {
-            lastMultiFormatExport = (activeProgressJobID, published)
+            lastFolderExport = (activeProgressJobID, published)
         }
         let summary = (chinese ? "已导出 \(published.count) 个文件" : "Exported \(published.count) files")
             + "\n" + directory.path + "\n" + published.map(\.lastPathComponent).joined(separator: "\n")

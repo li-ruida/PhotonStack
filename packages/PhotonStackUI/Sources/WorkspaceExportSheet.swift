@@ -20,7 +20,9 @@ private struct FITSRangeRequest: Equatable {
 
 struct WorkspaceExportSheet: View {
     @ObservedObject var model: PhotonStackWorkspaceModel
-    let onChooseDestination: ([WorkspaceExportSelection]) -> Void
+    let onChooseDestination: (WorkspaceExportRequest) -> Void
+    @AppStorage(WorkspaceExportRequest.reuseKey) private var reuseDirectory = false
+    @AppStorage(WorkspaceExportRequest.directoryKey) private var lastDirectory = ""
     @Environment(\.dismiss) private var dismiss
     @State private var selected = WorkspaceExportFormat.defaults(
         from: UserDefaults.standard.string(forKey: WorkspaceExportFormat.defaultsKey))
@@ -60,8 +62,8 @@ struct WorkspaceExportSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     ExportFormatCheckboxes(selection: $selected, settings: false, chinese: chinese)
-                    if selected.count > 1 {
-                        Text(chinese ? "保存到同一文件夹，遇到同名文件自动编号。" : "Save to one folder. Existing names get a numbered suffix.")
+                    if selected.count > 1 || preferredDirectory != nil {
+                        Text(chinese ? "遇到同名文件自动编号，保留已有文件。" : "Existing files are kept. New files get a numbered suffix.")
                             .font(.caption).foregroundStyle(PhotonStackTheme.textSecondary)
                     }
                     if let format = images.first {
@@ -110,28 +112,43 @@ struct WorkspaceExportSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         } footer: {
-            HStack(spacing: 12) {
-                Text(help)
-                    .font(.caption).foregroundStyle(PhotonStackTheme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 8)
-                Button(destinationLabel) {
-                    onChooseDestination(formats.map { format in
-                        let copy = format == .fits && original
-                        var choice: FITSExportChoice?
-                        if let plan = format == .fits ? fitsPlan : imagePlan,
-                           copy || requests.contains(where: { $0.format == format }) {
-                            choice = FITSExportChoice(source: plan.source, format: format, options: model.exportOptions,
-                                copyOriginal: copy, approvedSHA: approved.contains(format) ? reports[format]?.sourceSHA : nil)
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle(chinese ? "默认导出到上次的目录" : "Export to the last folder by default", isOn: $reuseDirectory)
+                    .toggleStyle(.checkbox)
+                    .accessibilityIdentifier("export.reuse-directory")
+                HStack(spacing: 10) {
+                    Group {
+                        if selected.isEmpty || !canExport || !ready {
+                            Text(help).fixedSize(horizontal: false, vertical: true)
+                        } else if let directory = preferredDirectory {
+                            Label(directory.path, systemImage: "folder")
+                                .lineLimit(1).truncationMode(.middle)
+                                .help(directory.path)
+                                .accessibilityIdentifier("export.last-directory")
+                        } else if reuseDirectory {
+                            Text(chinese ? "首次导出请选择保存位置" : "Choose a location for the first export")
+                        } else {
+                            Text(help)
                         }
-                        return WorkspaceExportSelection(format: format, choice: choice)
-                    })
+                    }
+                    .font(.caption).foregroundStyle(PhotonStackTheme.textSecondary)
+                    Spacer(minLength: 4)
+                    if preferredDirectory != nil {
+                        Button(chinese ? "另选位置…" : "Save elsewhere…") {
+                            submit(directory: nil, original: original, imagePlan: imagePlan, fitsPlan: fitsPlan, requests: requests)
+                        }
+                        .disabled(selected.isEmpty || !canExport || !ready)
+                        .accessibilityIdentifier("export.choose-other-directory")
+                    }
+                    Button(destinationLabel) {
+                        submit(directory: preferredDirectory, original: original, imagePlan: imagePlan, fitsPlan: fitsPlan, requests: requests)
+                    }
+                    .toolPrimaryAction()
+                    .fixedSize()
+                    .disabled(selected.isEmpty || !canExport || !ready)
+                    .help(help)
+                    .accessibilityIdentifier("export.choose-destination")
                 }
-                .toolPrimaryAction()
-                .fixedSize()
-                .disabled(selected.isEmpty || !canExport || !ready)
-                .help(help)
-                .accessibilityIdentifier("export.choose-destination")
             }
         }
         .onChange(of: selected) { _, value in if !value.contains(.fits) { originalSource = nil } }
@@ -158,7 +175,33 @@ struct WorkspaceExportSheet: View {
         }
     }
 
+    private var preferredDirectory: URL? {
+        guard reuseDirectory, lastDirectory.hasPrefix("/") else { return nil }
+        return URL(fileURLWithPath: lastDirectory, isDirectory: true)
+    }
+
+    private func submit(directory: URL?, original: Bool, imagePlan: WorkspaceFITSExport?,
+                        fitsPlan: WorkspaceFITSExport?, requests: [FITSRangeRequest]) {
+        let selections = formats.map { format in
+            let copy = format == .fits && original
+            var choice: FITSExportChoice?
+            if let plan = format == .fits ? fitsPlan : imagePlan,
+               copy || requests.contains(where: { $0.format == format }) {
+                choice = FITSExportChoice(source: plan.source, format: format, options: model.exportOptions,
+                    copyOriginal: copy, approvedSHA: approved.contains(format) ? reports[format]?.sourceSHA : nil)
+            }
+            return WorkspaceExportSelection(format: format, choice: choice)
+        }
+        onChooseDestination(WorkspaceExportRequest(selections: selections, preferredDirectory: directory))
+    }
+
     private var destinationLabel: String {
+        if preferredDirectory != nil {
+            if selected.count > 1 {
+                return chinese ? "导出 \(selected.count) 种格式" : "Export \(selected.count) formats"
+            }
+            return chinese ? "导出" : "Export"
+        }
         if selected.count > 1 {
             return chinese ? "导出 \(selected.count) 种格式…" : "Export \(selected.count) formats…"
         }

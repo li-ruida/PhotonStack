@@ -154,8 +154,24 @@ struct ToolSheetWindowSizing: NSViewRepresentable {
         private var attachmentGeneration = 0
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            stopObserving()
+            super.viewWillMove(toWindow: newWindow)
+        }
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            guard let window else { return }
+            // Register only on attachment. SwiftUI may still issue updateNSView
+            // during NSWindow.dealloc, when a new weak reference would abort.
+            observedWindow = window
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(sheetWillBegin(_:)),
+                               name: NSWindow.willBeginSheetNotification, object: nil)
+            center.addObserver(self, selector: #selector(didResize(_:)),
+                               name: NSWindow.didResizeNotification, object: window)
+            center.addObserver(self, selector: #selector(sheetDidBecomeKey(_:)),
+                               name: NSWindow.didBecomeKeyNotification, object: window)
             configureWhenAttached()
         }
 
@@ -165,22 +181,7 @@ struct ToolSheetWindowSizing: NSViewRepresentable {
         }
 
         func configureWhenAttached() {
-            guard let window else {
-                stopObserving()
-                return
-            }
-            if observedWindow !== window {
-                stopObserving()
-                observedWindow = window
-                // SwiftUI may attach the view before beginSheet establishes
-                // sheetParent. A single dispatch is not sufficient then.
-                NotificationCenter.default.addObserver(self, selector: #selector(sheetWillBegin(_:)),
-                                                       name: NSWindow.willBeginSheetNotification, object: nil)
-                NotificationCenter.default.addObserver(self, selector: #selector(didResize(_:)),
-                                                       name: NSWindow.didResizeNotification, object: window)
-                NotificationCenter.default.addObserver(self, selector: #selector(sheetDidBecomeKey(_:)),
-                                                       name: NSWindow.didBecomeKeyNotification, object: window)
-            }
+            guard let window = observedWindow, window === self.window else { return }
             // SwiftUI can replace its window constraints after attachment.
             // Reassert only a missing constraint; restoring the preferred size
             // again would fight a user's resize and reproduce the delta loop.
@@ -193,7 +194,7 @@ struct ToolSheetWindowSizing: NSViewRepresentable {
                 guard let self, generation == self.attachmentGeneration else { return }
                 self.configurationScheduled = false
                 // In #Preview this can be a normal host window: leave it alone.
-                guard let window = self.window, window.sheetParent != nil,
+                guard let window = self.observedWindow, window === self.window, window.sheetParent != nil,
                       self.minimumSize.width > 0, self.minimumSize.height > 0 else { return }
                 let firstAttachment = self.configuredWindow !== window
                 self.configuredWindow = window

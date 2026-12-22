@@ -4,6 +4,7 @@ import PhotonStackProcessing
 import PhotonStackUI
 import SwiftUI
 
+private let workspaceSceneID = "main"
 private let photonStackMacLogger = Logger(subsystem: "dev.photonstack.app", category: "mac")
 
 @main
@@ -15,14 +16,16 @@ struct PhotonStackMacApp: App {
     @StateObject private var updateChecker = PhotonStackUpdateChecker()
 
     var body: some Scene {
-        Window("PhotonStack", id: "main") {
+        Window("PhotonStack", id: workspaceSceneID) {
             PhotonStackRootView(
                 processingService: CLIProcessingService.makeDefault(),
                 applicationCommandState: commandState
             )
                 .checkPhotonStackUpdatesOnLaunch(updateChecker, chinese: commandState.snapshot.language == .simplifiedChinese)
                 .frame(minWidth: 1120, minHeight: minimumWindowContentHeight)
-                .background(PhotonStackWindowSize(minimumContentHeight: $minimumWindowContentHeight))
+                .background(PhotonStackWindowSize(minimumContentHeight: $minimumWindowContentHeight) { window, openWindow in
+                    appDelegate.attachWorkspace(window, openWindow: openWindow)
+                })
                 .onOpenURL { url in
                     guard url.isFileURL else { return }
                     appDelegate.importExternalFiles([url])
@@ -53,6 +56,44 @@ struct PhotonStackMacApp: App {
 
 @MainActor
 final class PhotonStackMacAppDelegate: NSObject, NSApplicationDelegate {
+    private weak var workspace: NSWindow?
+    private var openWindow: OpenWindowAction?
+
+    func attachWorkspace(_ window: NSWindow, openWindow: OpenWindowAction) {
+        workspace = window
+        self.openWindow = openWindow
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // Settings, detached tools and minimized windows all count as visible.
+        // Let AppKit handle early launch until SwiftUI has supplied its action.
+        guard openWindow != nil else { return true }
+        showWorkspace()
+        return false
+    }
+
+    private func showWorkspace() {
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        NSApp.activate(ignoringOtherApps: true)
+        if let modal = NSApp.modalWindow {
+            modal.makeKeyAndOrderFront(nil)
+            return
+        }
+        guard let workspace, workspace.isVisible || workspace.isMiniaturized else {
+            // A closed NSWindow can outlive its SwiftUI content. Ask the unique
+            // scene to recreate it instead of ordering that stale window front.
+            openWindow?(id: workspaceSceneID)
+            return
+        }
+        if workspace.isMiniaturized { workspace.deminiaturize(nil) }
+        if !workspace.styleMask.contains(.fullScreen), !NSScreen.screens.isEmpty,
+           !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(workspace.frame) }) {
+            workspace.center()
+        }
+        workspace.makeKeyAndOrderFront(nil)
+        workspace.attachedSheet?.makeKey()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
@@ -120,9 +161,9 @@ final class PhotonStackMacAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        NSApp.activate(ignoringOtherApps: true)
         photonStackMacLogger.notice("Queueing \(urls.count, privacy: .public) external import URL(s)")
         PhotonStackApplicationActivity.enqueueExternalFileImports(urls)
+        showWorkspace()
         DispatchQueue.main.async {
             photonStackMacLogger.notice("Posting import notification for \(urls.count, privacy: .public) URL(s)")
             NotificationCenter.default.post(name: .photonStackImportAssetURLs, object: urls)

@@ -1,25 +1,32 @@
 import Foundation
 import CryptoKit
-import PhotonStackProcessing
 
-struct XisfExchangeOptions:Sendable {
-    var input:URL
-    var importing=true
-    var image=0
-    var compression="zlib"
-    var isValid:Bool {
+package struct XisfExchangeOptions:Sendable {
+    package var input: URL
+    package var importing: Bool
+    package var image: Int
+    package var compression: String
+
+    package init(input: URL, importing: Bool = true, image: Int = 0, compression: String = "zlib") {
+        self.input = input
+        self.importing = importing
+        self.image = image
+        self.compression = compression
+    }
+
+    package var isValid: Bool {
         input.isFileURL && (importing ? (0..<1024).contains(image) : ["none", "zlib"].contains(compression))
     }
-    var arguments:[String] {
+    package var arguments:[String] {
         [importing ? "xisf-import":"xisf-export","--input",input.path] +
         (importing ? ["--image",String(image)]:["--compression",compression])
     }
 }
-struct XisfExchangeProducts:Decodable,Sendable {
+package struct XisfExchangeProducts:Decodable,Sendable {
     var version,image,width,height,channels:Int
     var source,sourceSHA256,command,sampleFormat,product,productSHA256,metadataSHA256:String
     var pixelValuesPreserved,displayFunctionsApplied:Bool
-    static func verify(at directory:URL,options:XisfExchangeOptions) async throws -> URL {
+    package static func verify(at directory:URL,options:XisfExchangeOptions) async throws -> URL {
         let task=Task.detached(priority:.userInitiated) {
             let manifest=directory.appendingPathComponent("exchange.json")
             guard (try manifest.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max)<=1024*1024 else {throw ProcessingServiceError.invalidReport(command:"xisf")}

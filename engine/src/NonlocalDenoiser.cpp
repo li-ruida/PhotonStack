@@ -44,7 +44,7 @@ ImageBuffer conservativeRGB(const ImageBuffer& image, const ImageBuffer& blend,
         std::array<Edge, 60> edges;
     };
     const image::TileLayout layout(image.width, image.height, 128, 128, 16);
-    runtime::runWindows<Scratch>(layout, 20ULL << 20, detail::workingMemoryBudget(),
+    runtime::runWindows<Scratch>(layout, 20ULL << 20, detail::optionalMemoryBudget(),
         [&](image::Window window, Scratch& scratch) {
             const std::size_t tx = window.output.x, ty = window.output.y;
             const auto right = tx + window.output.width, bottom = ty + window.output.height;
@@ -183,7 +183,7 @@ NonlocalDenoiseResult NonlocalDenoiser::apply(const ImageBuffer& image, const Im
         std::vector<double> luminance, norm, integral;
     };
     const image::TileLayout layout(image.width, image.height, 128, 128);
-    runtime::runWindows<Scratch>(layout, 4ULL << 20, detail::workingMemoryBudget(),
+    runtime::runWindows<Scratch>(layout, 4ULL << 20, detail::optionalMemoryBudget(),
         [&](image::Window window, Scratch& scratch) {
             const std::size_t tx = window.output.x, ty = window.output.y;
             const std::size_t w = window.output.width, h = window.output.height;

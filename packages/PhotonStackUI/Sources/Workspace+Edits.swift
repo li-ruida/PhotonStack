@@ -3,103 +3,6 @@ import PhotonStackAppCore
 import PhotonStackProcessing
 
 extension PhotonStackWorkspaceModel {
-    private func editOperationBranch(containing operationID: EditOperation.ID) -> EditOperationBranch? {
-        let operations = project.editGraph.operations
-        guard let startIndex = operations.firstIndex(where: { $0.id == operationID }) else {
-            return nil
-        }
-
-        var component: Set<Int> = [startIndex]
-        var pending = [startIndex]
-        while let index = pending.popLast() {
-            let operation = operations[index]
-            for candidateIndex in operations.indices where component.contains(candidateIndex) == false {
-                let candidate = operations[candidateIndex]
-                let operationInput = operation.upstreamInputPath
-                let operationOutput = operation.parameters["output"]
-                let candidateInput = candidate.upstreamInputPath
-                let candidateOutput = candidate.parameters["output"]
-                let isConnected = Self.storedPathsReferenceSameFile(operationInput, candidateOutput) ||
-                    Self.storedPathsReferenceSameFile(operationOutput, candidateInput)
-                if isConnected {
-                    component.insert(candidateIndex)
-                    pending.append(candidateIndex)
-                }
-            }
-        }
-
-        let roots = component.filter { index in
-            guard let inputPath = operations[index].upstreamInputPath else {
-                return true
-            }
-            return component.contains { candidateIndex in
-                Self.storedPath(
-                    operations[candidateIndex].parameters["output"],
-                    references: URL(fileURLWithPath: inputPath)
-                )
-            } == false
-        }
-        guard roots.count == 1, let rootIndex = roots.first else {
-            return nil
-        }
-
-        var orderedIndices: [Int] = []
-        var visited: Set<Int> = []
-        var cursor: Int? = rootIndex
-        while let index = cursor {
-            guard visited.insert(index).inserted else {
-                return nil
-            }
-            orderedIndices.append(index)
-            guard let outputPath = operations[index].parameters["output"] else {
-                cursor = nil
-                continue
-            }
-            let successors = component.filter { candidateIndex in
-                Self.storedPath(
-                    operations[candidateIndex].upstreamInputPath,
-                    references: URL(fileURLWithPath: outputPath)
-                )
-            }
-            guard successors.count <= 1 else {
-                return nil
-            }
-            cursor = successors.first
-        }
-
-        guard visited == component else {
-            return nil
-        }
-        return EditOperationBranch(
-            operationIDs: orderedIndices.map { operations[$0].id },
-            rootInputPath: operations[rootIndex].parameters["input"]
-        )
-    }
-
-    private func rewiredEditOperations(
-        operationIDs: [EditOperation.ID],
-        rootInputPath: String?
-    ) -> [EditOperation]? {
-        var result: [EditOperation] = []
-        var inputPath = rootInputPath
-        for (index, operationID) in operationIDs.enumerated() {
-            guard var operation = project.editGraph.operations.first(where: { $0.id == operationID }) else {
-                return nil
-            }
-            if let inputPath {
-                operation.parameters["input"] = inputPath
-            } else {
-                operation.parameters.removeValue(forKey: "input")
-            }
-            result.append(operation)
-            inputPath = operation.parameters["output"]
-            if index < operationIDs.index(before: operationIDs.endIndex), inputPath == nil {
-                return nil
-            }
-        }
-        return result
-    }
-
     public func stepBackPreview() {
         guard canModifyWorkspaceProducts else {
             return
@@ -135,7 +38,7 @@ extension PhotonStackWorkspaceModel {
             return
         }
 
-        let affectedBranch = editOperationBranch(containing: operationID)?.operationIDs ?? [operationID]
+        let affectedBranch = project.editGraph.linearBranch(containing: operationID)?.operationIDs ?? [operationID]
         let affectsCurrentWorkspace = editGraphBranchAffectsCurrentWorkspace(affectedBranch)
         recordEditGraphUndoSnapshot(includePreview: true)
         project.editGraph.operations[index].isEnabled.toggle()
@@ -155,7 +58,7 @@ extension PhotonStackWorkspaceModel {
 
     public func canMoveEditOperation(_ operationID: EditOperation.ID, direction: EditOperationMoveDirection) -> Bool {
         guard canModifyWorkspaceProducts,
-              let branch = editOperationBranch(containing: operationID),
+              let branch = project.editGraph.linearBranch(containing: operationID),
               let index = branch.operationIDs.firstIndex(of: operationID)
         else {
             return false
@@ -176,7 +79,7 @@ extension PhotonStackWorkspaceModel {
 
     public func moveEditOperation(_ operationID: EditOperation.ID, direction: EditOperationMoveDirection) {
         guard canMoveEditOperation(operationID, direction: direction),
-              let branch = editOperationBranch(containing: operationID),
+              let branch = project.editGraph.linearBranch(containing: operationID),
               let index = branch.operationIDs.firstIndex(of: operationID)
         else {
             return
@@ -196,16 +99,17 @@ extension PhotonStackWorkspaceModel {
 
         var reorderedIDs = branch.operationIDs
         reorderedIDs.swapAt(index, targetIndex)
-        guard let reordered = rewiredEditOperations(
+        guard let reordered = project.editGraph.rewiredOperations(
             operationIDs: reorderedIDs,
             rootInputPath: branch.rootInputPath
         ) else {
             return
         }
 
-        let branchPositions = branch.operationIDs.compactMap { operationID in
-            project.editGraph.operations.firstIndex(where: { $0.id == operationID })
-        }.sorted()
+        let members = Set(branch.operationIDs)
+        let branchPositions = project.editGraph.operations.indices.filter {
+            members.contains(project.editGraph.operations[$0].id)
+        }
         guard branchPositions.count == reordered.count else {
             return
         }
@@ -229,7 +133,7 @@ extension PhotonStackWorkspaceModel {
     public func deleteEditOperation(_ operationID: EditOperation.ID) {
         guard canModifyWorkspaceProducts,
               !project.editGraph.operations.contains(where: { $0.id == operationID && $0.isFITSReviewCopy }),
-              let branch = editOperationBranch(containing: operationID)
+              let branch = project.editGraph.linearBranch(containing: operationID)
         else {
             return
         }
@@ -240,7 +144,7 @@ extension PhotonStackWorkspaceModel {
         if remainingIDs.isEmpty {
             rewired = []
         } else {
-            guard let remainingOperations = rewiredEditOperations(
+            guard let remainingOperations = project.editGraph.rewiredOperations(
                 operationIDs: remainingIDs,
                 rootInputPath: branch.rootInputPath
             ) else {
@@ -250,13 +154,10 @@ extension PhotonStackWorkspaceModel {
         }
 
         recordEditGraphUndoSnapshot(includePreview: true)
-        for operation in rewired {
-            guard let index = project.editGraph.operations.firstIndex(where: { $0.id == operation.id }) else {
-                continue
-            }
-            project.editGraph.operations[index] = operation
+        let replacements = Dictionary(uniqueKeysWithValues: rewired.map { ($0.id, $0) })
+        project.editGraph.operations = project.editGraph.operations.compactMap { operation in
+            operation.id == operationID ? nil : replacements[operation.id] ?? operation
         }
-        project.editGraph.operations.removeAll { $0.id == operationID }
         removeLayersLinked(toOperationID: operationID)
         if let currentPreviewOperationID = previewOperationID,
            branch.operationIDs.contains(currentPreviewOperationID) {
@@ -458,14 +359,7 @@ extension PhotonStackWorkspaceModel {
     func editableEditOperationParameters(
         for operation: EditOperation
     ) -> [EditableEditOperationParameter] {
-        let rules = Self.editOperationParameterRules(for: operation)
-        return operation.parameters.compactMap { key, value in
-            guard let rule = rules[key] else {
-                return nil
-            }
-            return EditableEditOperationParameter(key: key, value: value, editor: rule.editor)
-        }
-        .sorted { $0.key < $1.key }
+        operation.definition.editableParameters
     }
 
     @discardableResult
@@ -481,16 +375,7 @@ extension PhotonStackWorkspaceModel {
         }
 
         let operation = project.editGraph.operations[index]
-        guard let rule = Self.editOperationParameterRules(for: operation)[key],
-              let normalizedValue = rule.normalizedValue(value)
-        else {
-            showEditOperationParameterValidationError(key: key)
-            return false
-        }
-
-        var candidateParameters = operation.parameters
-        candidateParameters[key] = normalizedValue
-        guard Self.editOperationParametersAreValid(candidateParameters, for: operation.kind) else {
+        guard let normalizedValue = operation.definition.replacement(key: key, value: value) else {
             showEditOperationParameterValidationError(key: key)
             return false
         }
@@ -504,7 +389,7 @@ extension PhotonStackWorkspaceModel {
             return true
         }
 
-        let affectedBranch = editOperationBranch(containing: operationID)?.operationIDs ?? [operationID]
+        let affectedBranch = project.editGraph.linearBranch(containing: operationID)?.operationIDs ?? [operationID]
         let affectsCurrentWorkspace = editGraphBranchAffectsCurrentWorkspace(affectedBranch)
         recordEditGraphUndoSnapshot(includePreview: true)
         project.editGraph.operations[index].parameters[key] = normalizedValue
@@ -523,282 +408,6 @@ extension PhotonStackWorkspaceModel {
         let message = "\(localized(.invalidEditOperationParameter)): \(key)"
         editParameterValidationErrorMessage = message
         errorMessage = message
-    }
-
-    private static func editOperationParameterRules(
-        for operation: EditOperation
-    ) -> [String: EditOperationParameterRule] {
-        let alignment = EditOperationParameterRule.options(AlignmentMethod.allCases.map(\.rawValue))
-        let stackMethod = EditOperationParameterRule.options(StackMethod.allCases.map(\.rawValue))
-        let masterMethod = EditOperationParameterRule.options([
-            StackMethod.average.rawValue,
-            StackMethod.median.rawValue,
-        ])
-        let calibrationBiasState = EditOperationParameterRule.options(CalibrationBiasState.allCases.map(\.rawValue))
-        let rawRules: [String: EditOperationParameterRule] = [
-            "rawWhiteBalance": .options(RawWhiteBalanceMode.allCases.map(\.rawValue)),
-            "rawExposureBias": .decimal(-2...2),
-            "rawBlackLevel": .options(RawBlackLevelMode.allCases.map(\.rawValue)),
-            "rawDemosaic": .options(RawDemosaicQuality.allCases.map(\.rawValue)),
-            "rawLinear": .toggle,
-        ]
-
-        switch operation.kind {
-        case .rawDecode:
-            return rawRules.merging(["width": .integer(320...4096)]) { current, _ in current }
-        case .preview:
-            return ["width": .integer(320...4096)]
-        case .crop:
-            return [
-                "aspect": .aspectRatio,
-                "margin": .decimal(0...0.45),
-            ]
-        case .calibrate:
-            return [
-                "masterMethod": masterMethod,
-                "darkBiasState": calibrationBiasState,
-                "flatBiasState": calibrationBiasState,
-            ]
-        case .register:
-            return ["alignment": alignment]
-        case .stack:
-            return rawRules.merging([
-                "masterMethod": masterMethod,
-                "stackMethod": stackMethod,
-                "method": stackMethod,
-                "alignment": alignment,
-            ]) { current, _ in current }
-        case .drizzle:
-            return [
-                "scale": .integer(1...4),
-                "pixfrac": .decimal(0.1...1),
-                "alignment": alignment,
-            ]
-        case .cloudRemove:
-            return ["strength": .decimal(0...1)]
-        case .background:
-            return [
-                "model": .options(["global", "grid"]),
-                "mode": .options(["subtract", "divide"]),
-                "strength": .decimal(0...1),
-                "preserveBrightness": .toggle,
-                "protectBrightTargets": .toggle,
-            ]
-        case .normalize:
-            return [
-                "targetBackground": .decimal(0.02...0.6),
-                "targetScale": .decimal(0.5...2),
-            ]
-        case .stretch:
-            if operation.isFITSReviewCopy { return [:] }
-            if operation.parameters["mode"] == "astro-v1" {
-                return ["mode": .options(["astro-v1"]), "linearDisplayColor": .toggle, "stellarBalance": .toggle,
-                        "toneCurve": .options(["rational", "asinh"]), "toneScale": .decimal(0...1_000_000_000), "whitePoint": .decimal(0...1_000_000_000),
-                        "brightness": .decimal(0.3...4), "background": .decimal(0.01...0.12), "starExposure": .decimal(0.1...1), "starPeakThreshold": .decimal(0...1), "starColorCleanup": .decimal(0...1),
-                        "saturation": .decimal(0...1.5), "redGain": .decimal(0.6...1.4), "blueGain": .decimal(0.6...1.4)]
-            }
-            return ["targetBackground": .decimal(0.05...0.65)]
-        case .curves:
-            return [
-                "black": .decimal(0...1),
-                "midInput": .decimal(0...1),
-                "midOutput": .decimal(0...1),
-                "white": .decimal(0...1),
-                "channel": .options(CurveChannel.allCases.map(\.rawValue)),
-                "points": .curvePoints,
-            ]
-        case .localContrast:
-            if operation.parameters["mode"] == "continuum-v1" {
-                return ["amount": .decimal(0...2), "fineRadius": .integer(1...63), "radius": .integer(2...64),
-                        "starChroma": .decimal(0...1), "points": .curvePoints]
-            }
-            return [
-                "amount": .decimal(0...1),
-                "radius": .integer(1...64),
-            ]
-        case .denoise:
-            if operation.parameters["mode"] == "display-grid-v1" {
-                return ["amount": .decimal(0...1)]
-            }
-            return [
-                "amount": .decimal(0...1),
-                "chromaAmount": .decimal(0...1),
-                "radius": .integer(1...8),
-            ]
-        case .sharpen:
-            return [
-                "amount": .decimal(0...1),
-                "radius": .integer(1...8),
-            ]
-        case .deconvolve:
-            return [
-                "iterations": .integer(1...32),
-                "radius": .integer(1...8),
-                "sigma": .decimal(0.5...3.5),
-            ]
-        case .colorNeutralize:
-            if operation.parameters["mode"] == "removeGreen" {
-                if operation.parameters["greenMethod"] != nil {
-                    return ["amount": .decimal(0...1), "backgroundLimit": .decimal(0...1),
-                            "greenMethod": .options(GreenCastSettings.Method.allCases.map(\.rawValue)),
-                            "greenThreshold": .decimal(0...1), "preserveLightness": .toggle]
-                }
-                return [
-                    "amount": .decimal(0...1),
-                    "backgroundLimit": .decimal(0...1),
-                ]
-            }
-            return ["strength": .decimal(0...1)]
-        case .photoAdjust:
-            var rules = Dictionary(uniqueKeysWithValues: PhotoAdjustments.Control.allCases.map {
-                ($0.rawValue, EditOperationParameterRule.decimal($0.range))
-            })
-            rules["aspect"] = .options(PhotoAdjustments.Aspect.allCases.map(\.rawValue))
-            rules["quarterTurns"] = .integer(0...3)
-            rules["cropScale"] = .decimal(1...3)
-            rules["mirror"] = .toggle
-            rules["horizontalPosition"] = .decimal(0...1)
-            rules["verticalPosition"] = .decimal(0...1)
-            return rules
-        case .colorSaturate:
-            return ["amount": .decimal(-0.5...1.5)]
-        case .starDetect:
-            return [
-                "sigmaThreshold": .decimal(0.1...20),
-                "minPeak": .decimal(0...1),
-                "maxStars": .integer(1...100_000),
-            ]
-        case .starMask:
-            return [
-                "radius": .integer(1...32),
-                "largeRadius": .integer(1...64),
-                "layered": .toggle,
-                "sigmaThreshold": .decimal(0.1...20),
-                "minPeak": .decimal(0...1),
-                "maxStars": .integer(1...100_000),
-            ]
-        case .starReduce:
-            return [
-                "amount": .decimal(0...1),
-                "profileAware": .toggle,
-                "edgeAware": .toggle,
-            ]
-        case .comaReduce:
-            return [
-                "amount": .decimal(0...1),
-                "radius": .integer(2...16),
-                "eccentricity": .decimal(0.1...0.9),
-                "edgeAware": .toggle,
-            ]
-        case .artifactRemove:
-            if operation.parameters["mode"] == "cleanSequence" {
-                return [
-                    "outputFormat": .options(["png", "tiff"]),
-                    "minWeight": .decimal(0...1),
-                    "recurrenceThreshold": .integer(1...64),
-                ]
-            }
-            return [
-                "removeAirplanes": .toggle,
-                "removeDrones": .toggle,
-                "removeSatellites": .toggle,
-                "removeMeteors": .toggle,
-            ]
-        case .mosaic:
-            return [
-                "overlapPixels": .integer(0...4096),
-                "projection": .options(MosaicProjection.allCases.map(\.rawValue)),
-                "layout": .options(MosaicLayoutMode.allCases.map(\.rawValue)),
-                "alignment": .options(MosaicAlignmentMode.allCases.map(\.rawValue)),
-                "blend": .options(MosaicBlendMode.allCases.map(\.rawValue)),
-                "exposureMatching": .toggle,
-                "adaptiveBackground": .toggle,
-                "columns": .integer(1...12),
-            ]
-        case .inspect, .meteorRestore, .histogram, .artifactDetect, .cloudDetect, .export:
-            return [:]
-        }
-    }
-
-    private static func editOperationParametersAreValid(
-        _ parameters: [String: String],
-        for kind: ProcessingOperationKind
-    ) -> Bool {
-        switch kind {
-        case .photoAdjust:
-            return PhotoAdjustments(operationParameters: parameters) != nil
-        case .denoise:
-            return parameters["mode"] == nil || DisplayGridSettings(operationParameters: parameters) != nil
-        case .localContrast:
-            if parameters["mode"] != nil {
-                return ContinuumToneSettings(operationParameters: parameters) != nil
-            }
-            return true
-        case .starMask:
-            guard let radiusValue = parameters["radius"],
-                  let largeRadiusValue = parameters["largeRadius"],
-                  let radius = Int(radiusValue),
-                  let largeRadius = Int(largeRadiusValue)
-            else {
-                return true
-            }
-            return largeRadius >= radius
-        default:
-            return true
-        }
-    }
-
-    static func invalidEditOperationParameterKey(in operation: EditOperation) -> String? {
-        let rules = editOperationParameterRules(for: operation).merging(
-            structuralEditOperationParameterRules(for: operation)
-        ) { visible, _ in visible }
-        for key in rules.keys.sorted() {
-            guard let value = operation.parameters[key],
-                  rules[key]?.normalizedValue(value) == nil
-            else {
-                continue
-            }
-            return key
-        }
-        guard editOperationParametersAreValid(operation.parameters, for: operation.kind) else {
-            return operation.kind == .starMask ? "largeRadius" : "parameters"
-        }
-        return nil
-    }
-
-    private static func structuralEditOperationParameterRules(
-        for operation: EditOperation
-    ) -> [String: EditOperationParameterRule] {
-        switch operation.kind {
-        case .register:
-            return ["batch": .toggle]
-        case .denoise:
-            return operation.parameters["mode"] == nil ? [:] : ["mode": .options(["display-grid-v1"])]
-        case .localContrast:
-            return operation.parameters["mode"] == nil ? [:] : ["mode": .options(["continuum-v1"])]
-        case .stack:
-            return [
-                "calibrationApplied": .toggle,
-                "inputs": .integer(1...100_000),
-            ]
-        case .drizzle:
-            return ["alignTranslation": .toggle]
-        case .colorNeutralize:
-            return operation.parameters["mode"] == nil
-                ? [:]
-                : ["mode": .options(["removeGreen"])]
-        case .artifactRemove:
-            return operation.parameters["mode"] == nil
-                ? [:]
-                : ["mode": .options(["cleanSequence"])]
-        case .meteorRestore:
-            return [
-                "mode": .options(["extract", "restore", "restoreSequence"]),
-                "sources": .integer(1...100_000),
-            ]
-        default:
-            return [:]
-        }
     }
 
     public func undoEditGraphChange() {

@@ -8,14 +8,25 @@ extension QAAutomation {
     /// scientific image quality. The AX driver first opens the real Curves tab.
     func verifyFITSCurve(window: NSWindow, output: URL, name: String) async throws -> [String: Any] {
         #if DEBUG || PHOTONSTACK_QA
-        guard let input = model.currentInputURL, ["fit", "fits", "fts"].contains(input.pathExtension.lowercased()),
+        guard let source = model.currentInputURL, ["fit", "fits", "fts"].contains(source.pathExtension.lowercased()),
               window.attachedSheet == nil else { throw failure("FITS curve probe needs the main scientific canvas") }
         let assets = model.project.assets
         let projectID = model.project.id
+        // The scientific canvas is read-only. Exercise the same explicit 16-bit
+        // display copy as the editor, then verify transient edits on that copy.
+        let originalBytes = try Data(contentsOf: source)
+        let originalOperations = model.project.editGraph.operations
+        await model.createFITSReviewCopy()
+        guard let input = model.currentInputURL, input.pathExtension == "tiff", input != source,
+              model.project.editGraph.operations.count == originalOperations.count + 1,
+              model.project.editGraph.operations.last?.isFITSReviewCopy == true else {
+            throw failure(model.errorMessage ?? "FITS review copy was not created")
+        }
+        try await settle(window: window, needsImage: true)
         let operations = model.project.editGraph.operations
         let previewURL = model.previewURL
         func checkUnchanged() throws {
-            guard model.currentInputURL == input, model.previewURL == previewURL,
+            guard try Data(contentsOf: source) == originalBytes, model.currentInputURL == input, model.previewURL == previewURL,
                   model.project.id == projectID, model.project.assets == assets,
                   model.project.editGraph.operations == operations else {
                 throw failure("Interactive FITS curve changed the input, preview URL, assets, or edit graph")
@@ -27,13 +38,13 @@ extension QAAutomation {
                       CurveEditorPoint(input: 1, output: 1)]
         let reportURL = output.appendingPathComponent(name + ".fits-curve.json")
         var report: [String: Any] = [
-            "passed": false, "scope": "Native FITS curve rendering and non-destructive reset; not scientific quality evidence",
+            "passed": false, "scope": "Native FITS display copy, curve rendering and non-destructive reset; not scientific quality evidence",
             "pixelHashFormat": "SHA256 of width x height followed by normalized sRGB RGBA8 pixels",
-            "inputURL": input.path, "previewURL": previewURL?.path ?? NSNull(),
+            "sourceFITS": source.path, "inputURL": input.path, "previewURL": previewURL?.path ?? NSNull(),
             "assetIDs": assets.map { $0.id.uuidString }, "editOperationCount": operations.count,
             "curve": points.map { ["input": $0.input, "output": $0.output] }
         ]
-        let before = try await waitForCurveCanvas(window: window, stage: "initial FITS display") {
+        let before = try await waitForCurveCanvas(window: window, stage: "initial display copy") {
             !$0.provenance.isEmpty && $0.provenance != previewProvenance
         }
         try checkUnchanged()
@@ -51,7 +62,7 @@ extension QAAutomation {
         try writeJSON(report, to: reportURL)
 
         model.resetCurveEditor()
-        let reverted = try await waitForCurveCanvas(window: window, stage: "reset to the initial FITS display") {
+        let reverted = try await waitForCurveCanvas(window: window, stage: "reset to the initial display copy") {
             $0.sha256 == before.sha256 && $0.provenance == before.provenance
         }
         try checkUnchanged()

@@ -1,5 +1,6 @@
 #include "photonstack/SensorPatternBuilder.hpp"
 #include "photonstack/FileDigest.hpp"
+#include "photonstack/WorkingMemory.hpp"
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -57,10 +58,22 @@ int main() {
     card(paths[0], "XBAYROFF", "-2"); card(paths[0], "YBAYROFF", "4");
     require(sensor.sameAcquisition(FitsCodec().inspectSensor(paths[0])));
     double previous = 0;
-    options.progress = [&](double p) {require(p >= previous && p <= 1);previous=p;};
+    const auto budget = detail::optionalMemoryBudget();
+    std::size_t cached = 0;
+    options.progress = [&](double p) {
+        require(p >= previous && p <= 1);
+        if (previous < .6 && p >= .6) {
+            for (const auto& entry : fs::recursive_directory_iterator(root))
+                if (entry.path().extension() == ".bin") cached += entry.file_size();
+        }
+        previous = p;
+    };
     const auto result = SensorPatternBuilder().build(paths, options);
     if (!result.ok) throw std::runtime_error(result.message);
     require(previous == 1 && result.sources.size() == frames);
+    if (budget >= (128ULL << 20)) require(cached == 0);
+    if (!budget) require(cached == frames * w * h * 2 * sizeof(float));
+    std::cout << "Sensor residual cache bytes " << cached << '\n';
     double original = 0, corrected = 0; unsigned samples = 0;
     for (unsigned f = 0; f < frames; ++f) {
         const auto& model = result.models[f % 3];

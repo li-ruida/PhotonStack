@@ -649,11 +649,7 @@ extension PhotonStackWorkspaceModel {
             return
         }
         await runProcessingJob(title: "Detect Clouds Across Frames", kind: .cloudDetect, outputURL: nil) {
-            var arguments = ["clouds", "temporal-detect", "--input", input.path]
-            for reference in references {
-                arguments.append(contentsOf: ["--reference", reference.path])
-            }
-            let result = try await self.processingService.runCLI(arguments: arguments)
+            let result = try await self.processingService.execute(.detectClouds(input: input, references: references))
             try Task.checkCancellation()
             var report = try WorkspaceReportDecoder.parseCloudRegionReport(result)
             report.sourceURL = input.standardizedFileURL
@@ -740,14 +736,10 @@ extension PhotonStackWorkspaceModel {
             }
             let result: ProcessingCommandResult
             if usesTemporalDetection {
-                var arguments = ["clouds", "temporal-remove", "--input", input.path, "--output", output.path, "--strength", String(clampedStrength)]
-                if let selected, selected.isEmpty == false {
-                    arguments.append(contentsOf: ["--selected-indices", selected.map(String.init).joined(separator: ",")])
-                }
-                for reference in temporalReferences {
-                    arguments.append(contentsOf: ["--reference", reference.path])
-                }
-                result = try await self.processingService.runCLI(arguments: arguments)
+                result = try await self.processingService.execute(
+                    .removeClouds(input: input, output: output, strength: clampedStrength,
+                                  indices: selected ?? [], references: temporalReferences)
+                )
             } else {
                 result = try await self.processingService.removeClouds(
                     input: input,

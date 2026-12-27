@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import PhotonStorage
 
 /// The original asset URLs stay external. Only rendered products and the
@@ -25,12 +24,10 @@ struct ProjectPackage: Codable {
     let products: [String: Product]
 
     private static func archiveGeneration(_ file: URL) throws -> String {
-        var info = stat()
-        guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+        guard let version = FileVersionStamp(file.path, followSymlinks: false) else {
             throw JournalError.damagedRevision
         }
-        let changed = info.st_ctimespec
-        return "\(info.st_dev):\(info.st_ino):\(info.st_size):\(changed.tv_sec):\(changed.tv_nsec)"
+        return version.archiveSignature
     }
 
     private static func generation(_ file: URL) throws -> String {
@@ -41,21 +38,15 @@ struct ProjectPackage: Codable {
     }
 
     static func digest(_ file: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: file)
-        defer { try? handle.close() }
-        var hash = SHA256()
-        while let part = try handle.read(upToCount: 1 << 20), !part.isEmpty {
-            try Task.checkCancellation()
-            hash.update(data: part)
-        }
-        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+        try StorageDigest.fileHex(file)
     }
 
     static func productURL(_ source: String, folder: UUID, in root: URL) throws -> URL {
-        let name = URL(fileURLWithPath: source).lastPathComponent
-        guard source.hasPrefix("/"), !name.isEmpty, name != ".", name != "..", !name.contains("/") else {
-            throw JournalError.damagedRevision
-        }
+        guard let sourcePath = ProjectResourcePath(source) else { throw JournalError.damagedRevision }
+        let name = sourcePath.name
+        #if os(Windows)
+        guard !name.contains("\\"), !name.contains(":") else { throw JournalError.damagedRevision }
+        #endif
         let base = root.resolvingSymlinksInPath().standardizedFileURL
         let url = base.appendingPathComponent("Products", isDirectory: true)
             .appendingPathComponent(folder.uuidString, isDirectory: true).appendingPathComponent(name)
@@ -88,7 +79,7 @@ struct ProjectPackage: Codable {
             let paths = [report.master, report.backgroundMaster, report.developed, report.rejectionHigh, report.rejectionLow]
             auxiliary = Set(report.noiseReferencePaths + report.drizzlePaths + report.monoPaths + [report.sensorPatternReport ?? ""])
             for path in paths + auxiliary where path.hasPrefix("/") {
-                let file = URL(fileURLWithPath: path)
+                guard let file = ProjectResourcePath.localInput(path) else { continue }
                 files.insert(file)
                 bundles.insert(parentPath(file))
             }
@@ -107,19 +98,20 @@ struct ProjectPackage: Codable {
                 evidence.insert(appReport)
             }
         }
-        if let developed = project.deepSkySettings?.lastReport?.developed, developed.hasPrefix("/") {
-            retainEvidence(for: URL(fileURLWithPath: developed))
+        if let developed = project.deepSkySettings?.lastReport?.developed, developed.hasPrefix("/"),
+           let local = ProjectResourcePath.localInput(developed) {
+            retainEvidence(for: local)
         }
         for op in project.editGraph.operations where op.kind == .stack && op.parameters["mode"] == "deepSkyRecipe" {
             if let path = op.parameters["output"], path.hasPrefix("/") {
-                let output = URL(fileURLWithPath: path)
+                guard let output = ProjectResourcePath.localInput(path) else { continue }
                 files.insert(output)
                 retainEvidence(for: output)
             }
         }
         files.formUnion(evidence)
         let groups = Dictionary(grouping: files.filter { url in
-            guard url.isFileURL, !originals.contains(url.standardizedFileURL.path) else { return false }
+            guard url.isFileURL, !ProjectResourcePath.isForeign(url), !originals.contains(url.standardizedFileURL.path) else { return false }
             return evidence.contains(url) || [.fits, .tiff, .png, .jpeg, .heif].contains(AssetKind.detect(from: url)) ||
                 (auxiliary.contains(url.path) && ["txt","json","csv"].contains(url.pathExtension.lowercased()))
         }, by: { url in
@@ -196,10 +188,18 @@ struct ProjectPackage: Codable {
             let file = try Self.productURL(path, folder: product.folder, in: root)
             _ = try Self.generation(file)
             guard try Self.digest(file) == product.digest else { throw JournalError.damagedRevision }
-            resolved[path] = file
+            guard let key = ProjectResourcePath(path)?.key,
+                  resolved.updateValue(file, forKey: key) == nil else { throw JournalError.damagedRevision }
         }
-        func relocate(_ url: URL) -> URL { resolved[url.path] ?? url }
-        func path(_ value: String) -> String { resolved[value]?.path ?? value }
+        func relocate(_ url: URL) -> URL {
+            guard let key = ProjectResourcePath(url)?.key else { return url }
+            return resolved[key] ?? url
+        }
+        func path(_ value: String) -> String {
+            if let file = resolved[value] { return file.path }
+            guard let reference = ProjectResourcePath(value), reference.isWindows else { return value }
+            return resolved[reference.key]?.path ?? value
+        }
         func parameters(_ values: [String: String]) -> [String: String] {
             values.mapValues(path)
         }
@@ -261,6 +261,6 @@ extension PhotonStackProject {
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(State(graph: editGraph, layers: layers,
             masks: artifacts.filter { ids.contains($0.id) })) else { return "" }
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return StorageDigest.hex(data)
     }
 }

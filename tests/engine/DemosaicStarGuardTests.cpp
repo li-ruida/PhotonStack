@@ -1,4 +1,5 @@
 #include "photonstack/FitsCodec.hpp"
+#include "photonstack/FileDigest.hpp"
 #include "photonstack/ParallelRanges.hpp"
 #include "../../engine/src/DemosaicStarGuard.hpp"
 #include <algorithm>
@@ -38,6 +39,47 @@ bool samePixels(const ImageReadResult& lhs, const ImageReadResult& rhs) {
     return lhs.ok && rhs.ok && lhs.image.pixels.size() == rhs.image.pixels.size() &&
         std::memcmp(lhs.image.pixels.data(), rhs.image.pixels.data(),
                     lhs.image.pixels.size() * sizeof(float)) == 0;
+}
+
+void checkDenseIdentity(const std::filesystem::path& path) {
+    std::string bytes;
+    for (std::string card : {"SIMPLE  =                    T", "BITPIX  =                   16",
+                             "NAXIS   =                    2", "NAXIS1  =                   96",
+                             "NAXIS2  =                   96", "BAYERPAT= 'RGGB'", "END"}) {
+        card.resize(80, ' ');
+        bytes += card;
+    }
+    bytes.resize(2880, ' ');
+    for (int i = 0; i < 96 * 96; ++i) {
+        bytes += char(5);
+        bytes += char(i % 64);
+    }
+    bytes.resize((bytes.size() + 2879) / 2880 * 2880, 0);
+    const auto write = [&] {
+        std::ofstream file(path, std::ios::binary | std::ios::trunc);
+        require(bool(file.write(bytes.data(), bytes.size())));
+    };
+    write();
+    const FitsCodec codec;
+    FitsDecodeOptions options{.mode = FitsDecodeMode::Scientific, .maskNonFinitePixels = true,
+                              .debayer = true, .demosaic = FitsDemosaic::MalvarGuarded};
+    detail::GuardReplay replay(512);
+    std::string digest;
+    const auto reference = codec.read(path, options);
+    require(samePixels(reference, detail::measureFitsWithDigest(path, options, nullptr, &replay, digest)));
+    require(digest == fileSHA256(path) && replay.ready() && !replay.replayedLastRead());
+    require(samePixels(reference, detail::readAnalysisFits(path, options, replay)) && replay.replayedLastRead());
+    const auto stamp = std::filesystem::last_write_time(path);
+    // Even a change outside the pixel array must invalidate a file digest.
+    for (auto offset : {bytes.size() - 1, std::size_t(2880 + 615)}) {
+        bytes[offset] ^= 1;
+        write();
+        std::filesystem::last_write_time(path, stamp);
+        const auto fresh = codec.read(path, options);
+        require(samePixels(fresh, detail::readAnalysisFits(path, options, replay)));
+        require(replay.ready() && !replay.replayedLastRead());
+        require(samePixels(fresh, detail::readAnalysisFits(path, options, replay)) && replay.replayedLastRead());
+    }
 }
 
 void checkAnalysisReplay(const std::filesystem::path& path) {
@@ -125,6 +167,7 @@ void checkAnalysisReplay(const std::filesystem::path& path) {
 
 int main() {
     Temporary temporary;
+    checkDenseIdentity(temporary.path);
     checkAnalysisReplay(temporary.path);
     const FitsCodec codec;
     double error[2]{}, undershoot[2]{};

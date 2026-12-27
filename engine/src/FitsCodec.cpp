@@ -1,7 +1,6 @@
+#include "Platform/Paths.hpp"
 #include "photonstack/ScientificFitsExport.hpp"
-#ifdef __APPLE__
-#include "MetalCompute.hpp"
-#endif
+#include "Platform/Accelerator.hpp"
 #include <bit>
 #if defined(__ARM_NEON) && defined(__LITTLE_ENDIAN__)
 #include <arm_neon.h>
@@ -14,6 +13,7 @@
 #include "photonstack/SensorCalibration.hpp"
 #include "photonstack/SensorQuality.hpp"
 #include "photonstack/FileDigest.hpp"
+#include "DemosaicMalvar16.hpp"
 #include "DemosaicMenon.hpp"
 #include "DemosaicRatio.hpp"
 #include "DemosaicStarGuard.hpp"
@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <streambuf>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -55,7 +56,7 @@ struct FitsHeader {
 };
 
 std::string lowercaseExtension(const std::filesystem::path& path) {
-    auto extension = path.extension().string();
+    auto extension = platform::utf8Path(path.extension());
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return extension;
@@ -194,7 +195,7 @@ std::optional<double> floatingValue(const FitsHeader& header, const std::string&
 InspectResult inspectError(std::string code, std::string message, const std::filesystem::path& path) {
     InspectResult result;
     result.ok = false;
-    result.metadata.path = path.string();
+    result.metadata.path = platform::utf8Path(path);
     result.errorCode = std::move(code);
     result.message = std::move(message);
     return result;
@@ -346,7 +347,7 @@ enum class SampleStreamResult {
 };
 
 template <typename Consumer>
-SampleStreamResult forEachPhysicalChunk(std::ifstream& file, std::size_t dataOffset, std::size_t sampleCount,
+SampleStreamResult forEachPhysicalChunk(std::istream& file, std::size_t dataOffset, std::size_t sampleCount,
                                          std::size_t sampleBytes, int bitpix, double bscale, double bzero,
                                          Consumer&& consume, std::optional<long long> blank = {}) {
     if (dataOffset > static_cast<std::size_t>(std::numeric_limits<std::streamoff>::max())) {
@@ -1150,7 +1151,7 @@ InspectResult FitsCodec::inspect(const std::filesystem::path& path) const {
 
     InspectResult result;
     result.ok = true;
-    result.metadata.path = path.string();
+    result.metadata.path = platform::utf8Path(path);
     result.metadata.format = ImageFormat::FITS;
     result.metadata.width = description->width;
     result.metadata.height = description->height;
@@ -1172,7 +1173,9 @@ ImageReadResult FitsCodec::read(const std::filesystem::path& path, const FitsDec
 
 static ImageReadResult readFits(const std::filesystem::path& path, const FitsDecodeOptions& options,
                                 const CalibrationOptions* calibration, const ImageBuffer* sensorPattern,
-                                detail::GuardReplay* replay) {
+                                detail::GuardReplay* replay, detail::DenseCFA* layout = nullptr,
+                                std::istream* source = nullptr, DigestingFileReader* verified = nullptr) {
+    if (layout) *layout = {};
     const detail::StageScope timer(detail::Stage::FitsDecode);
     if (sensorPattern && (options.mode != FitsDecodeMode::Scientific ||
         (calibration && (calibration->bias || calibration->dark || calibration->flat))))
@@ -1190,7 +1193,9 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
         return readError("InputReadFailed", "Input file could not be read or is empty");
     }
 
-    std::ifstream file(path, std::ios::binary);
+    std::ifstream local;
+    if (!source) local.open(path, std::ios::binary);
+    std::istream& file = source ? *source : local;
     if (!file) {
         return readError("InputReadFailed", "Input file could not be read or is empty");
     }
@@ -1245,9 +1250,20 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
     const bool normalize = !displayDomain && options.mode == FitsDecodeMode::DisplayNormalized;
     const bool directCFA = description->channels == 1 && options.debayer && header.values.contains("BAYERPAT")
         && !calibration && !sensorPattern;
+    const bool integerPlane = description->channels == 1 && options.mode == FitsDecodeMode::Scientific &&
+        description->bitpix == 16 && *bscale == 1 && (*bzero == 0 || *bzero == 32768);
+    const bool integerCFA = directCFA && integerPlane && options.cfaInterpolationGains == std::array<float, 3>{1, 1, 1};
+    const bool integerMalvar = integerCFA &&
+        (options.demosaic == FitsDemosaic::Malvar || options.demosaic == FitsDemosaic::MalvarGuarded);
+    const bool denseMalvar = integerMalvar && !blank;
     const bool directMono = options.preferGray && description->channels == 1 && !options.debayer
         && !options.maskNonFinitePixels && !calibration && !sensorPattern;
-    std::vector<float> mosaic;
+    const bool windowable = layout && integerPlane && !blank && !displayDomain &&
+                            !calibration && !sensorPattern;
+    if (windowable && !directCFA && !directMono)
+        *layout = {header.dataOffset, {}, *bzero == 32768, detail::DenseCFA::Reconstruction::Mono};
+    // Let Metal borrow whole pages for the synchronous CFA pass.
+    PixelStorage mosaic;
 
     ImageReadResult result;
     result.backend = ImageReadBackend::Fits;
@@ -1299,6 +1315,9 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
         return readError("InputReadFailed", "Failed while reading the FITS data section");
     }
 
+    // Both dense kernels write opaque RGBA directly. The two-pixel minimum
+    // guarantees a finite neighbour of each missing colour at every border.
+    if (!denseMalvar)
     detail::parallelRanges(pixelCount, 65536, [&](std::size_t first, std::size_t last) noexcept {
         for (auto p = first; p < last; ++p) {
             if (directMono) {
@@ -1400,27 +1419,28 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
             return colors[2 * (y & 1U) + (x & 1U)];
         };
         bool reconstructedOnGPU = false;
-        std::vector<float> scientificRGB;
+        if (windowable && denseMalvar)
+            *layout = {header.dataOffset, colors, *bzero == 32768};
+        if (windowable && integerCFA && options.demosaic == FitsDemosaic::Bilinear)
+            *layout = {header.dataOffset, colors, *bzero == 32768, detail::DenseCFA::Reconstruction::Bilinear};
+        PixelStorage scientificRGB;
         if (options.preferMetal) {
-#ifdef __APPLE__
-            // With 16-bit integer samples and unity gains the Malvar stencil
-            // sums (including half coefficients) are exactly representable in
-            // float. Other scientific units or masks use the CPU double kernel.
-            if (!calibration && !sensorPattern && options.mode == FitsDecodeMode::Scientific &&
-                description->bitpix == 16 && *bscale == 1 && (*bzero == 0 || *bzero == 32768) &&
-                options.cfaInterpolationGains == std::array<float,3>{1,1,1} &&
-                (options.demosaic == FitsDemosaic::Malvar || options.demosaic == FitsDemosaic::MalvarGuarded) &&
-                result.image.width >= 4 && result.image.height >= 4 && pixelCount >= 65536 && pixelCount <= UINT32_MAX)
-                reconstructedOnGPU = detail::metalDemosaic(mosaic, colors, result.image, options.demosaic == FitsDemosaic::MalvarGuarded);
-            else if (options.mode == FitsDecodeMode::Scientific &&
-                     (options.demosaic == FitsDemosaic::Malvar || options.demosaic == FitsDemosaic::MalvarGuarded) &&
-                     result.image.width >= 4 && result.image.height >= 4 && pixelCount >= 65536 && pixelCount <= UINT32_MAX) {
-                detail::metalScientificCFA(mosaic,result.image.width,result.image.height,colors,
-                                           options.cfaInterpolationGains,scientificRGB);
-            } else detail::recordBackend("cpu", "Metal CFA requires full-size scientific Malvar interpolation");
-#else
-            detail::recordBackend("cpu", "Metal unavailable on this platform");
-#endif
+            if constexpr (detail::accelerator.demosaic.invoke != nullptr || detail::accelerator.scientificCFA.invoke != nullptr) {
+                // With 16-bit integer samples and unity gains the Malvar stencil
+                // sums (including half coefficients) are exactly representable in
+                // float. Other scientific units or masks use the CPU double kernel.
+                if (integerMalvar && result.image.width >= 4 && result.image.height >= 4 &&
+                    runtime::ComputePolicy::image(pixelCount))
+                    reconstructedOnGPU = detail::accelerator.demosaic(mosaic, colors, result.image, options.demosaic == FitsDemosaic::MalvarGuarded);
+                else if (options.mode == FitsDecodeMode::Scientific &&
+                         (options.demosaic == FitsDemosaic::Malvar || options.demosaic == FitsDemosaic::MalvarGuarded) &&
+                         result.image.width >= 4 && result.image.height >= 4 && runtime::ComputePolicy::image(pixelCount)) {
+                    detail::accelerator.scientificCFA(mosaic,result.image.width,result.image.height,colors,
+                                               options.cfaInterpolationGains,scientificRGB);
+                } else detail::recordBackend("cpu", "Metal CFA requires full-size scientific Malvar interpolation");
+            } else {
+                detail::recordBackend("cpu", "Metal unavailable on this platform");
+            }
         }
         std::vector<float> directionalRGB;
         if (options.demosaic == FitsDemosaic::Menon) {
@@ -1438,8 +1458,16 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
         detail::parallelRanges(result.image.height, std::max<std::size_t>(1, 262144 / result.image.width),
             [&](std::size_t firstRow, std::size_t lastRow) noexcept {
                 for (int y = static_cast<int>(firstRow); y < static_cast<int>(lastRow); ++y) {
+                    const int firstPair = denseMalvar && y >= 2 && y + 2 < int(result.image.height)
+                        ? 2 + (colorAt(0, y) == 1) : -1;
                     for (int x = 0; x < static_cast<int>(result.image.width); ++x) {
+                        if (x == firstPair) {
+                            const auto row = std::size_t(y) * result.image.width;
+                            x = detail::malvar16Interior(mosaic.data() + row, result.image.pixels.data() + 4 * row,
+                                                        int(result.image.width), x, colorAt(x, y) == 0);
+                        }
                         const auto pixel = static_cast<std::size_t>(y) * result.image.width + x;
+                        if (denseMalvar) result.image.pixels[pixel * 4 + 3] = 1;
                         if (!scientificRGB.empty() && std::isfinite(scientificRGB[pixel*4])) {
                             std::copy_n(scientificRGB.data()+pixel*4,3,result.image.pixels.data()+pixel*4);
                             continue;
@@ -1522,8 +1550,14 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
         });
         if (options.demosaic == FitsDemosaic::MalvarGuarded) {
             try {
+                // In this exact integer mode the entire file (header included)
+                // determines every uncalibrated CFA value. Reuse the digest of
+                // the same buffers instead of hashing a second Float32 plane.
+                // Avoid scanning large extra HDUs on subsequent reads.
+                const auto sourceDigest = verified && replay && denseMalvar &&
+                    fileSize <= pixelCount * 2 + (1U << 20) ? verified->finish() : std::string{};
                 if (!detail::guardDemosaicStars(result.image, mosaic, colors, options.cfaInterpolationGains,
-                                               replay, options.maskNonFinitePixels))
+                                               replay, options.maskNonFinitePixels, denseMalvar, sourceDigest))
                     return readError("StarGuardReplayFailed", "Stellar repair could not be replayed");
             } catch (const std::bad_alloc&) {
                 return readError("ImageAllocationFailed", "Could not allocate stellar interpolation guards");
@@ -1545,7 +1579,7 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
 
     }
 
-    if (options.maskNonFinitePixels) {
+    if (options.maskNonFinitePixels && !denseMalvar) {
         for (std::size_t pixel = 0; pixel < pixelCount; ++pixel) {
             const auto outputOffset = pixel * result.image.channels;
             if (!std::isfinite(result.image.pixels[outputOffset + 3]) || result.image.pixels[outputOffset + 3] <= 0) {
@@ -1566,17 +1600,70 @@ ImageReadResult FitsCodec::read(const std::filesystem::path& path, const FitsDec
     return readFits(path, options, calibration, sensorPattern, nullptr);
 }
 
+namespace {
+// The FITS parser reads complete header blocks and pixel chunks with absolute
+// seeks. Feed those same buffers through the version-checked digest reader.
+// No second full-file scan or whole-file allocation is needed.
+class DigestingFitsBuffer final : public std::streambuf {
+    DigestingFileReader& reader_;
+    std::uint64_t offset_ = 0;
+public:
+    explicit DigestingFitsBuffer(DigestingFileReader& reader) : reader_(reader) {}
+private:
+    pos_type seekoff(off_type offset, std::ios::seekdir dir, std::ios::openmode) override {
+        if (dir != std::ios::beg || offset < 0 || std::uint64_t(offset) > reader_.size()) return pos_type(-1);
+        offset_ = std::uint64_t(offset);
+        return pos_type(offset);
+    }
+    std::streamsize xsgetn(char* data, std::streamsize size) override {
+        if (size <= 0) return 0;
+        const auto n = std::min<std::uint64_t>(size, reader_.size() - offset_);
+        reader_.readAt(offset_, {reinterpret_cast<unsigned char*>(data), std::size_t(n)});
+        offset_ += n;
+        return std::streamsize(n);
+    }
+};
+} // namespace
+
+ImageReadResult detail::measureFitsWithDigest(const std::filesystem::path& path, const FitsDecodeOptions& options,
+                                              const CalibrationOptions* calibration, GuardReplay* capture,
+                                              std::string& digest, DenseCFA* layout) {
+    DigestingFileReader reader(path, true);
+    DigestingFitsBuffer buffer(reader);
+    std::istream stream(&buffer);
+    stream.exceptions(std::ios::badbit);
+    auto result = readFits(path, options, calibration, nullptr, capture, layout, &stream, &reader);
+    digest = reader.finish();
+    return result;
+}
+
+ImageReadResult detail::readRegistrationFits(const std::filesystem::path& path, const FitsDecodeOptions& options,
+                                              DenseCFA& layout) {
+    return readFits(path, options, nullptr, nullptr, nullptr, &layout);
+}
+
 ImageReadResult detail::readAnalysisFits(const std::filesystem::path& path, const FitsDecodeOptions& options,
-                                         GuardReplay& replay) {
+                                         GuardReplay& replay, DenseCFA* layout) {
     replay.use_ = GuardReplay::Use::unused;
-    auto result = readFits(path, options, nullptr, nullptr,
-                           options.mode == FitsDecodeMode::Scientific ? &replay : nullptr);
+    ImageReadResult result;
+    if (replay.identity_ && !replay.identity_->sourceSHA256.empty() && options.mode == FitsDecodeMode::Scientific) {
+        try {
+            std::string digest;
+            result = measureFitsWithDigest(path, options, nullptr, &replay, digest, layout);
+        } catch (const std::runtime_error&) {
+            replay.discard();
+            return readFits(path, options, nullptr, nullptr, nullptr, layout);
+        }
+    } else {
+        result = readFits(path, options, nullptr, nullptr,
+                          options.mode == FitsDecodeMode::Scientific ? &replay : nullptr, layout);
+    }
     if (result.ok && replay.use_ != GuardReplay::Use::unused) return result;
     const bool retry = replay.replayedLastRead();
     replay.discard();
     // A failed replay may have edited earlier apertures in its private image.
     // Start again with a fresh source decode before using the complete guard.
-    if (retry) return FitsCodec().read(path, options);
+    if (retry) return readFits(path, options, nullptr, nullptr, nullptr, layout);
     return result;
 }
 
@@ -1671,7 +1758,7 @@ void copyFitsWithAcquisition(const std::filesystem::path& source, const std::fil
     appendCard(header, makeCard("PSDECL", "'manual-v1'")); appendCard(header, makeEndCard());
     header.resize((header.size() + 2879) / 2880 * 2880, ' ');
     in.clear(); in.seekg(static_cast<std::streamoff>(parsed.dataOffset));
-    auto* out = std::fopen(output.c_str(), "wbx");
+    auto* out = platform::createExclusive(output);
     if (!out) throw std::runtime_error("Cannot create acquisition copy");
     try {
         if (std::fwrite(header.data(), 1, header.size(), out) != header.size()) throw std::runtime_error("Cannot write declared header");
@@ -1723,7 +1810,7 @@ void copyFitsWithWcs(const std::filesystem::path& source, const std::filesystem:
     appendCard(header,makeEndCard());
     header.resize((header.size()+2879)/2880*2880,' ');
     in.clear();in.seekg(static_cast<std::streamoff>(parsed.dataOffset));
-    auto* out=std::fopen(output.c_str(),"wbx");
+    auto* out=platform::createExclusive(output);
     if(!out)throw std::runtime_error("Cannot create new WCS output");
     try {
         if(std::fwrite(header.data(),1,header.size(),out)!=header.size())throw std::runtime_error("Cannot write WCS header");
@@ -1826,7 +1913,14 @@ static ImageWriteResult writeFitsProduct(const ImageBuffer& image, const std::fi
         return writeError("ImageAllocationFailed", "Could not allocate the FITS header buffer");
     }
 
-    std::ofstream file(path, std::ios::binary);
+    // Keep plane writes in large transfers. Allocation failure just leaves
+    // the standard stream buffer in place. The file must close first.
+    std::unique_ptr<char[]> buffer;
+    constexpr std::size_t bufferSize = 256U << 10;
+    if (image.pixelCount() >= bufferSize / sizeof(float)) buffer.reset(new (std::nothrow) char[bufferSize]);
+    std::ofstream file;
+    if (buffer) file.rdbuf()->pubsetbuf(buffer.get(), bufferSize);
+    file.open(path, std::ios::binary);
     if (!file) {
         return writeError("OutputPathInvalid", "Could not open output FITS file");
     }
@@ -1837,7 +1931,7 @@ static ImageWriteResult writeFitsProduct(const ImageBuffer& image, const std::fi
 
     std::vector<std::uint32_t> chunk;
     try {
-        chunk.resize(kFitsStreamChunkBytes / sizeof(float));
+        chunk.resize(std::min(image.pixelCount(), kFitsStreamChunkBytes / sizeof(float)));
     } catch (const std::bad_alloc&) {
         return writeError("ImageAllocationFailed", "Could not allocate the FITS encode buffer");
     }
@@ -1866,6 +1960,7 @@ static ImageWriteResult writeFitsProduct(const ImageBuffer& image, const std::fi
         std::array<unsigned char, kFitsBlockSize> padding{};
         file.write(reinterpret_cast<const char*>(padding.data()), static_cast<std::streamsize>(paddingBytes));
     }
+    file.close();
     if (!file) {
         return writeError("ImageEncodeFailed", "Failed while writing FITS file");
     }
@@ -2041,7 +2136,7 @@ void writeCalibratedSensor(const SensorCalibrationResult& result, const std::fil
     appendCard(header, makeCard("PSCOLOR", "'Linear'")); appendCard(header, makeCard("PSBIAS", "'removed'"));
     appendCard(header, makeCard("PSCALIB", "'sensor-v1'"));
     appendCard(header, makeEndCard()); header.resize((header.size() + 2879) / 2880 * 2880, ' ');
-    auto* out = std::fopen(path.c_str(), "wbx");
+    auto* out = platform::createExclusive(path);
     if (!out) throw std::runtime_error("Choose a new calibrated output file");
     try {
         if (std::fwrite(header.data(), 1, header.size(), out) != header.size()) throw std::runtime_error("Cannot write calibrated header");

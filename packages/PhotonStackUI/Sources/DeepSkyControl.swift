@@ -214,6 +214,11 @@ struct DeepSkyRecipeSheet: View {
             }
             if reportIsCurrent {
                 Button(chinese ? "重新分析" : "Analyze again") { analyze() }
+                    .contextMenu {
+                        Button(chinese ? "跳过缓存，重新分析" : "Analyze without cache") {
+                            analyze(forceFresh: true)
+                        }
+                    }
                     .disabled(model.lightAssets.count < 3 || model.lightAssets.count > lightLimit || model.deepSkySchema == nil)
                     .help(model.lightAssets.count < 3 ? (chinese ? "请先导入至少三张亮场" : "Import at least three light frames") : model.deepSkySchema == nil ? (chinese ? "请等待处理参数读取完成" : "Wait for processing settings to load") : (chinese ? "重新分析当前素材" : "Analyze current inputs again"))
                 if resultIsCurrent {
@@ -227,8 +232,14 @@ struct DeepSkyRecipeSheet: View {
                     Button(chinese ? "确认并堆栈 \(plannedCount) 张" : "Confirm & stack \(plannedCount) frames") {
                         selectTab(1); model.startDeepSkyWorkflow(analyzeOnly: false)
                     }
-                    .toolPrimaryAction().disabled(model.deepSkySchema == nil || tooFew || model.lightAssets.count > lightLimit)
+                    .toolPrimaryAction()
                     .accessibilityIdentifier("deep-sky.confirm-stack")
+                    .contextMenu {
+                        Button(chinese ? "跳过缓存，完整堆栈" : "Stack without analysis cache") {
+                            selectTab(1); model.startDeepSkyWorkflow(analyzeOnly: false, forceFresh: true)
+                        }
+                    }
+                    .disabled(model.deepSkySchema == nil || tooFew || model.lightAssets.count > lightLimit)
                     .help(model.deepSkySchema == nil ? (chinese ? "请等待处理参数读取完成" : "Wait for processing settings to load") : tooFew ? (chinese ? "保留帧数不足，请增加保留的亮场" : "Too few frames kept; keep more light frames") : (chinese ? "按当前标记运行（Return）；引擎会重新核验质量。" : "Run with current decisions (Return); the engine rechecks quality."))
                 }
             } else {
@@ -241,12 +252,12 @@ struct DeepSkyRecipeSheet: View {
         }
     }
 
-    private func analyze() {
+    private func analyze(forceFresh: Bool = false) {
         selectTab(1)
         reviewQuery = ""
         openingScope = DeepSkyReviewOpeningScope(settings: model.deepSkySettings)
         reviewFilter = nil
-        model.startDeepSkyWorkflow(analyzeOnly: true)
+        model.startDeepSkyWorkflow(analyzeOnly: true, forceFresh: forceFresh)
     }
 
     private func selectedReviewFilter(report: DeepSkyReport, current: Bool) -> Binding<DeepSkyReviewFilter> {

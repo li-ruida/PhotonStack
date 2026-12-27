@@ -1,8 +1,7 @@
 import Foundation
-import PhotonStackAppCore
 
-enum ProcessingLimits {
-    static func normalizedFinite(
+package enum ProcessingLimits {
+    package static func normalizedFinite(
         _ value: Double,
         in range: ClosedRange<Double>,
         fallback: Double
@@ -13,7 +12,7 @@ enum ProcessingLimits {
         return min(max(value, range.lowerBound), range.upperBound)
     }
 
-    static func normalizedProcessingParameters(
+    package static func normalizedProcessingParameters(
         _ value: ProcessingParameters
     ) -> ProcessingParameters {
         let defaults = ProcessingParameters()

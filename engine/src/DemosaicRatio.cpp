@@ -18,7 +18,7 @@ int mirror(int x, int size) {
 // (algorithm overview). This is a separate implementation with fixed direction
 // weights, a guide moment correction and a measured-site flux constraint; it
 // is not RCD. Fixed weights avoid steering faint signals with noisy gradients.
-std::vector<float> demosaicRatio(const std::vector<float>& mosaic, int width, int height,
+std::vector<float> demosaicRatio(std::span<const float> mosaic, int width, int height,
                                 const std::array<int, 4>& colors,
                                 const std::array<float, 3>& gains,
                                 std::span<const float> baseline) {

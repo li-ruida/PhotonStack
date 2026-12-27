@@ -49,8 +49,9 @@ public:
     // Smooth source confidence and a robust weighted location avoid abrupt
     // sample-exclusion changes. A positive correction still requires at least
     // minimumGroupSamples positive-weight samples in each included fold.
-    // Disk cache: value + confidence (two floats) per sensor pixel per frame;
-    // combination tiles <=32MiB. The cache is owned and removed by this call.
+    // Cache value + confidence (two floats) per sensor pixel per frame.
+    // Excess planes spill to disk. Combination tiles are at most 32 MiB.
+    // All cache storage is released by this call.
     SensorPatternResult build(const std::vector<std::filesystem::path>& inputs,
         const SensorPatternOptions& options = {}) const;
 };

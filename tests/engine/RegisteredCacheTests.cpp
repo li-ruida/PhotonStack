@@ -1,4 +1,6 @@
 #include "../../engine/src/RegisteredStackCache.hpp"
+#include "../../engine/src/Registration/BandRenderer.hpp"
+#include "photonstack/SequenceQualityAnalyzer.hpp"
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -12,10 +14,66 @@ void equal(const ImageBuffer& a, const ImageBuffer& b) {
     require(a.width == b.width && a.height == b.height && a.channels == b.channels && a.pixels.size() == b.pixels.size());
     require(a.pixels.empty() || std::memcmp(a.pixels.data(), b.pixels.data(), a.pixels.size()*sizeof(float)) == 0);
 }
+void registeredBands(const fs::path& root) {
+    using Writer = storage::SpillWriter;
+    ImageBuffer image;
+    image.width = 803;
+    image.height = 537;
+    image.pixels.resize(image.sampleCount());
+    for (std::size_t p = 0; p < image.pixelCount(); ++p) {
+        for (unsigned c = 0; c < 3; ++c) image.pixels[4*p+c] = float((p*19+c*11)%3001) / 134.F;
+        image.pixels[4*p+3] = p % 57 ? 1.F : .67F;
+    }
+    const SimilarityTransform transform{1.04F, .021F, 4.2F, -5.25F};
+    const auto mode = RegistrationInterpolation::Bicubic;
+    const auto full = Registration(mode, ComputeBackend::CPU).applySimilarity(image, transform);
+    const auto path = root / "rows";
+    Writer writer(4 * image.width * 7, true);
+    detail::RegisteredFrame dense, packed;
+    require(detail::writeRegisteredFrame(path, full, true, dense, true).ok);
+    SequenceQualityAnalyzer analyzer;
+    SequenceQualityOptions options;
+    options.sampleSide = 191;
+    options.measureStars = false;
+    const auto expected = analyzer.sample(full, options);
+    const auto actual = analyzer.sample(image, options, [&](const RegistrationPixelGrid& grid) {
+        ImageBuffer sampled;
+        const auto status = detail::writeRegisteredBands(path, image.width, image.height, true, packed, writer,
+            image.sampleCount() * sizeof(float), [](auto) { return true; }, [&](const auto& sink) {
+                return detail::renderRegistrationBands(image, transform, mode, ComputeBackend::CPU, sink);
+            }, &grid, &sampled);
+        require(status == Writer::BandResult::Stored && packed.packed && !fs::exists(path));
+        return sampled;
+    });
+    require(expected.ok && actual.ok && expected.luminance == actual.luminance && expected.coverage == actual.coverage &&
+            expected.noise == actual.noise && expected.sky == actual.sky && expected.validFraction == actual.validFraction);
+    require(packed.background == dense.background);
+    auto restored = image;
+    require(packed.packed->restore(restored.pixels));
+    equal(full, restored);
+    const auto original = packed.packed;
+    for (bool stop : {false, true}) {
+        // Coverage misses every coarse grid location. Fall back to the dense
+        // scan without publishing a file, reservation or partial metadata.
+        std::fill(image.pixels.begin(), image.pixels.end(), 0.F);
+        image.pixels[7] = 1.F;
+        const auto status = detail::writeRegisteredBands(path, image.width, image.height, true, packed, writer, 0,
+            [](auto) { require(false); return false; }, [&](const auto& sink) {
+                if (stop) {
+                    require(sink({image.pixels.data(), image.width * 4 * 10}));
+                    return false;
+                }
+                return sink(image.pixels);
+            }, nullptr, nullptr);
+        require(status == Writer::BandResult::Declined && !fs::exists(path) && packed.packed == original);
+    }
+}
+
 int main() {
     const auto root = fs::temp_directory_path()/ ("photonstack-ram-cache-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(root);
     struct Cleanup { fs::path p; ~Cleanup() {std::error_code e;fs::remove_all(p,e);} } cleanup{root};
+    registeredBands(root);
     std::vector<fs::path> diskPaths, mixedPaths;
     std::vector<detail::RegisteredFrame> disk, mixed;
     for (unsigned f=0; f<19; ++f) {

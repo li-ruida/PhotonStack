@@ -33,9 +33,26 @@ add_executable(photonstack
 target_link_libraries(photonstack
   PRIVATE
     photonstack_engine
+    photonstack_workflow
 )
 
 target_compile_features(photonstack PRIVATE cxx_std_20)
+if(NOT APPLE)
+  find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+  target_link_libraries(photonstack PRIVATE OpenSSL::Crypto)
+endif()
+if(WIN32)
+  if(MSVC)
+    target_sources(photonstack PRIVATE Worker.manifest)
+    target_compile_options(photonstack PRIVATE /utf-8)
+  else()
+    enable_language(RC)
+    target_sources(photonstack PRIVATE Worker.rc)
+    target_include_directories(photonstack PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  endif()
+  target_compile_definitions(photonstack PRIVATE _WIN32_WINNT=0x0A00 NOMINMAX)
+  target_include_directories(photonstack PRIVATE "${PROJECT_SOURCE_DIR}/engine/src")
+endif()
 
 if(MSVC)
   target_compile_options(photonstack PRIVATE /W4)

@@ -1,4 +1,5 @@
 #include "MetalCompute.hpp"
+#include "photonstack/Runtime/ComputePolicy.hpp"
 #include "photonstack/StageProfile.hpp"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -22,6 +23,7 @@ using namespace metal;
 struct Params {
     uint w, h, cubic, mapping;
     float dx, dy, scale, cosine, sine, invA, invB, invC, invD;
+    uint origin, end, first, grid;
 };
 float4 cubicWeights(float t) {
     return float4(-.5f * t + t * t - .5f * t * t * t, 1 - 2.5f * t * t + 1.5f * t * t * t,
@@ -59,8 +61,15 @@ kernel void curveLUT(device const float4* input [[buffer(0)]], device float4* ou
 kernel void warp(device const float4* input [[buffer(0)]], device float4* output [[buffer(1)]],
                  constant Params& p [[buffer(2)]], device const float2* coords [[buffer(3)]],
                  device atomic_uint* invalid [[buffer(6)]], uint2 xy [[thread_position_in_grid]]) {
-    uint i = xy.y * p.w + xy.x;
-    float x = float(xy.x) - p.dx, y = float(xy.y) - p.dy;
+    uint i = xy.y * (p.grid ? p.grid : p.w) + xy.x;
+    float x = float(xy.x), y = float(xy.y + p.first);
+    if (p.grid) {
+        device const float* axis = (device const float*)coords;
+        x = axis[xy.x];
+        y = axis[p.grid + xy.y];
+    }
+    x -= p.dx;
+    y -= p.dy;
     float sx = fma(p.cosine, x, p.sine * y) / p.scale;
     float sy = fma(-p.sine, x, p.cosine * y) / p.scale;
     if (p.mapping == 1) {
@@ -76,6 +85,18 @@ kernel void warp(device const float4* input [[buffer(0)]], device float4* output
     }
     uint ix = uint(sx), iy = uint(sy), x1 = min(ix + 1, p.w - 1), y1 = min(iy + 1, p.h - 1);
     float tx = sx - float(ix), ty = sy - float(iy);
+    bool interior = p.cubic && ix >= 1 && iy >= 1 && ix + 2 < p.w && iy + 2 < p.h;
+    if (p.end) {
+        // Keep interpolation weights and edge rules in the original grid.
+        // Never address outside a supplied band, even on a rounding tie.
+        if ((interior ? iy - 1 : iy) < p.origin || (interior ? iy + 2 : y1) >= p.end) {
+            atomic_store_explicit(invalid, 1u, memory_order_relaxed);
+            output[i] = 0;
+            return;
+        }
+        iy -= p.origin;
+        y1 -= p.origin;
+    }
     float4 w = float4((1 - tx) * (1 - ty), tx * (1 - ty), (1 - tx) * ty, tx * ty);
     float4 v[4] = {input[iy * p.w + ix], input[iy * p.w + x1], input[y1 * p.w + ix], input[y1 * p.w + x1]};
     float3 sum = 0;
@@ -91,7 +112,7 @@ kernel void warp(device const float4* input [[buffer(0)]], device float4* output
     }
     a += residual;
     float3 rgb = a > 1.e-6f ? sum / a : float3(0);
-    if (p.cubic && ix >= 1 && iy >= 1 && ix + 2 < p.w && iy + 2 < p.h) {
+    if (interior) {
         float4 wx = cubicWeights(tx), wy = cubicWeights(ty);
         float3 filtered = 0;
         bool covered = true;
@@ -610,6 +631,10 @@ kernel void reduceWinsor(device const float4* tile [[buffer(0)]], device float4*
 )metal";
 
 enum class Kernel { Warp, CFA, Winsor, Peaks, Calibration, WinsorWide, Reduce, GuardLuminance, GuardSky, WinsorStream, ScientificCFA, CurveLUT, Count };
+constexpr Kernel centerKernel(std::size_t frames, bool weighted) {
+    if (frames > 1024) return Kernel::WinsorStream;
+    return !weighted && frames <= 240 ? Kernel::Winsor : Kernel::WinsorWide;
+}
 constexpr std::array<const char*, unsigned(Kernel::Count)> kernelNames{
     "warp", "demosaic", "winsor", "peaks", "calibration", "winsorWide",
     "reduceWinsor", "guardLuminance", "guardSky", "winsorStream", "scientificCFA", "curveLUT"};
@@ -619,9 +644,17 @@ struct MetalSlot {
     std::chrono::steady_clock::time_point lastUse{};
     id<MTLBuffer> extra[3]{};
 };
+// Preflight can query the same device without compiling any shaders, starting
+// the queue, or allocating buffers. CPU-only jobs never enter this path.
+id<MTLDevice> defaultDevice() {
+    static id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    return device;
+}
 struct MetalDevice {
     std::mutex mutex;
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    id<MTLDevice> device = defaultDevice();
+    const runtime::DeviceLimits limits{device.maxBufferLength, device.recommendedMaxWorkingSetSize,
+                                       bool(device.hasUnifiedMemory)};
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pipelines[unsigned(Kernel::Count)]{};
     std::condition_variable available;
@@ -678,6 +711,7 @@ MetalDevice& sharedDevice() {
     return gpu;
 }
 bool fallback(const char* reason) {
+    if (currentStage.profile) ++currentStage.profile->transfers.declined;
     recordBackend("cpu", reason);
     return false;
 }
@@ -686,7 +720,8 @@ template <class Params, class Input, class Output>
 bool execute(Kernel kernel, const Input& storage, const Params& params, std::size_t threads,
              std::size_t outputSamples, Output& result, const char* backend,
              std::array<std::span<const float>, 3> extra = {}, unsigned gridWidth = 0,
-             std::array<unsigned, 4> centerShape = {}) {
+             std::array<unsigned, 4> centerShape = {}, bool reuseOutput = false,
+             id<MTLBuffer> __strong* sharedSource = nullptr) {
     const std::span<const float> source(storage);
     @autoreleasepool {
         @try {
@@ -706,16 +741,24 @@ bool execute(Kernel kernel, const Input& storage, const Params& params, std::siz
                     if (!slot.busy) slot = {};
                 return fallback("system memory pressure");
             }
+            if (outputSamples > SIZE_MAX / sizeof(float) || !threads || (gridWidth && threads % gridWidth))
+                return fallback("Metal invalid dispatch geometry");
             const NSUInteger inputBytes = source.size_bytes(), outputBytes = outputSamples * sizeof(float);
-            const auto limit =
-                std::min<std::uint64_t>(gpu.device.maxBufferLength, gpu.device.recommendedMaxWorkingSetSize / 8);
             NSUInteger extraBytes = 0;
-            for (auto span : extra) extraBytes += span.size_bytes();
-            if (inputBytes > limit || outputBytes > limit || extraBytes > limit)
+            for (auto span : extra) {
+                if (span.size_bytes() > SIZE_MAX - extraBytes) return fallback("Metal working-set budget");
+                extraBytes += span.size_bytes();
+            }
+            const auto scratchBytes = std::size_t(centerShape[0]) * 6 * sizeof(float);
+            if (!gpu.limits.admits(inputBytes, outputBytes, extraBytes, scratchBytes))
                 return fallback("Metal working-set budget");
+            auto* profile = currentStage.profile;
             const auto grow = [&](id<MTLBuffer> buffer, NSUInteger length) -> id<MTLBuffer> {
-                if (buffer.length >= length && (buffer.length <= (16U << 20) || buffer.length / 4 <= length))
+                if (runtime::DeviceLimits::reuse(buffer.length, length)) {
+                    if (profile) ++profile->transfers.reuses;
                     return buffer;
+                }
+                if (profile) ++profile->transfers.allocations;
                 return [gpu.device newBufferWithLength:length options:MTLResourceStorageModeShared];
             };
             std::unique_lock lock(gpu.mutex);
@@ -738,13 +781,19 @@ bool execute(Kernel kernel, const Input& storage, const Params& params, std::siz
             } release{gpu, slot};
             const auto page = pixelPageSize();
             const auto borrow = [&](std::span<const float> span, bool padded) -> id<MTLBuffer> {
-                const auto n = span.size_bytes();
-                if (!gpu.device.hasUnifiedMemory || n < page || reinterpret_cast<std::uintptr_t>(span.data()) % page ||
-                    (!padded && n % page)) return nil;
+                const auto n = gpu.limits.sharedLength(reinterpret_cast<std::uintptr_t>(span.data()),
+                                                        span.size_bytes(), page, padded);
+                if (!n) return nil;
                 return [gpu.device newBufferWithBytesNoCopy:const_cast<float*>(span.data())
-                              length:(n + page - 1) / page * page options:MTLResourceStorageModeShared deallocator:nil];
+                              length:n options:MTLResourceStorageModeShared deallocator:nil];
             };
-            id<MTLBuffer> input = borrow(source, std::is_same_v<Input, PixelStorage>);
+            const bool reuseInput = sharedSource && *sharedSource;
+            id<MTLBuffer> input = reuseInput ? *sharedSource : borrow(source, std::is_same_v<Input, PixelStorage>);
+            if (sharedSource && !reuseInput) {
+                if (!input) return fallback("Metal band source requires shared storage");
+                *sharedSource = input;
+            }
+            NSUInteger sharedInput = input && !reuseInput ? inputBytes : 0;
             if (!input) {
                 slot.input = grow(slot.input, inputBytes);
                 if (!slot.input) return fallback("Metal buffer allocation failed");
@@ -754,9 +803,14 @@ bool execute(Kernel kernel, const Input& storage, const Params& params, std::siz
             Output direct;
             id<MTLBuffer> output = nil;
             if constexpr (std::is_same_v<Output, PixelStorage>) {
-                if (gpu.device.hasUnifiedMemory && outputBytes >= page) {
-                    direct.resize(outputSamples);
-                    output = borrow(direct, true);
+                if (gpu.limits.unified && outputBytes >= page) {
+                    try {
+                        if (reuseOutput && result.size() >= outputSamples) direct.swap(result);
+                        else direct.resize(outputSamples);
+                    }
+                    catch (const std::bad_alloc&) { return fallback("Metal output allocation failed"); }
+                    output = borrow(std::span<const float>(direct).first(outputSamples), true);
+                    if (!output) Output{}.swap(direct);
                 }
             }
             if (!output) {
@@ -768,7 +822,11 @@ bool execute(Kernel kernel, const Input& storage, const Params& params, std::siz
             for (unsigned n = 0; n < extra.size(); ++n) {
                 if (extra[n].empty()) { slot.extra[n] = nil; continue; }
                 auxiliary[n] = borrow(extra[n], kernel == Kernel::Calibration);
-                if (auxiliary[n]) { slot.extra[n] = nil; continue; }
+                if (auxiliary[n]) {
+                    sharedInput += extra[n].size_bytes();
+                    slot.extra[n] = nil;
+                    continue;
+                }
                 slot.extra[n] = grow(slot.extra[n], extra[n].size_bytes());
                 if (!slot.extra[n]) return fallback("Metal auxiliary buffer allocation failed");
                 std::memcpy(slot.extra[n].contents, extra[n].data(), extra[n].size_bytes());
@@ -778,10 +836,9 @@ bool execute(Kernel kernel, const Input& storage, const Params& params, std::siz
             if (!centerShape[0]) slot.centers = nil;
             if (centerShape[0]) {
                 const auto pixels = centerShape[0], frames = centerShape[1];
-                const auto kind = frames > 1024 ? Kernel::WinsorStream :
-                                  !centerShape[2] && frames <= 240 ? Kernel::Winsor : Kernel::WinsorWide;
+                const auto kind = centerKernel(frames, centerShape[2]);
                 auto first = gpu.pipelines[unsigned(kind)];
-                slot.centers = grow(slot.centers, std::size_t(pixels) * 6 * sizeof(float));
+                slot.centers = grow(slot.centers, scratchBytes);
                 auto median = [command computeCommandEncoder];
                 if (!first || first.threadExecutionWidth != 32 || !median || !slot.centers)
                     return fallback("Metal Winsor centers unavailable");
@@ -828,8 +885,15 @@ bool execute(Kernel kernel, const Input& storage, const Params& params, std::siz
             if (checkFinite && *static_cast<const std::uint32_t*>(slot.invalid.contents))
                 return fallback(kernel == Kernel::CurveLUT ? "curve requires scalar validation or precision" :
                                                            "Metal result exceeded finite range");
-            if (!direct.empty() && direct.data() == pixels) result.swap(direct);
+            const bool sharedOutput = !direct.empty() && direct.data() == pixels;
+            if (sharedOutput) result.swap(direct);
             else result.assign(pixels, pixels + outputSamples);
+            if (profile) {
+                profile->transfers.sharedInput += sharedInput;
+                profile->transfers.copiedInput += (reuseInput ? 0 : inputBytes) + extraBytes - sharedInput;
+                if (sharedOutput) profile->transfers.sharedOutput += outputBytes;
+                else profile->transfers.copiedOutput += outputBytes;
+            }
             recordBackend(backend, "", command.GPUEndTime - command.GPUStartTime, kernelNames[unsigned(kernel)]);
             return true;
         } @catch (NSException*) {
@@ -838,9 +902,19 @@ bool execute(Kernel kernel, const Input& storage, const Params& params, std::siz
     }
 }
 } // namespace
+bool metalDeviceAvailable() {
+    @autoreleasepool {
+        @try {
+            return defaultDevice() != nil;
+        } @catch (NSException*) {
+            return false;
+        }
+    }
+}
 struct WarpParameters {
     unsigned w, h, cubic, mapping;
     float dx, dy, scale, cosine, sine, invA, invB, invC, invD;
+    unsigned origin = 0, end = 0, first = 0, grid = 0;
 };
 
 bool runWarp(const ImageBuffer& image, const WarpParameters& params, std::span<const float> coordinates, ImageBuffer& result) {
@@ -855,11 +929,15 @@ bool runWarp(const ImageBuffer& image, const WarpParameters& params, std::span<c
     return true;
 }
 
-bool metalAffine(const ImageBuffer& image, AffineTransform t, RegistrationInterpolation interpolation, ImageBuffer& result) {
+static WarpParameters affineParameters(unsigned width, unsigned height, AffineTransform t, RegistrationInterpolation interpolation) {
     const float det = t.a * t.d - t.b * t.c;
-    if (std::abs(det) < 1.e-8F) return false;
-    return runWarp(image, {image.width, image.height, interpolation == RegistrationInterpolation::Bicubic, 1,
-                           t.dx, t.dy, 1, 1, 0, t.d/det, -t.b/det, -t.c/det, t.a/det}, {}, result);
+    if (std::abs(det) < 1.e-8F) return {};
+    return {width, height, interpolation == RegistrationInterpolation::Bicubic, 1,
+            t.dx, t.dy, 1, 1, 0, t.d/det, -t.b/det, -t.c/det, t.a/det};
+}
+bool metalAffine(const ImageBuffer& image, AffineTransform t, RegistrationInterpolation interpolation, ImageBuffer& result) {
+    const auto params = affineParameters(image.width, image.height, t, interpolation);
+    return params.w && runWarp(image, params, {}, result);
 }
 bool metalMappedWarp(const ImageBuffer& image, std::span<const float> coords, RegistrationInterpolation interpolation,
                      ImageBuffer& result) {
@@ -867,14 +945,68 @@ bool metalMappedWarp(const ImageBuffer& image, std::span<const float> coords, Re
                            0, 0, 1, 1, 0, 0, 0, 0, 0}, coords, result);
 }
 
+static WarpParameters similarityParameters(unsigned width, unsigned height, SimilarityTransform transform,
+                                           RegistrationInterpolation interpolation) {
+    return {width, height, interpolation == RegistrationInterpolation::Bicubic, 0,
+            transform.dx, transform.dy, std::max(1.e-6F, transform.scale),
+            std::cos(transform.rotationRadians), std::sin(transform.rotationRadians), 0, 0, 0, 0};
+}
 bool metalWarp(const ImageBuffer& image, SimilarityTransform transform, RegistrationInterpolation interpolation,
                ImageBuffer& result) {
-    return runWarp(image, {image.width, image.height, interpolation == RegistrationInterpolation::Bicubic, 0,
-                           transform.dx, transform.dy, std::max(1.e-6F, transform.scale),
-                           std::cos(transform.rotationRadians), std::sin(transform.rotationRadians), 0, 0, 0, 0},
-                   {}, result);
+    return runWarp(image, similarityParameters(image.width, image.height, transform, interpolation), {}, result);
 }
-bool metalDemosaic(const std::vector<float>& mosaic, const std::array<int, 4>& colors, ImageBuffer& result,
+bool metalWarpBand(const ImageBuffer& rows, const compute::WarpBand& band, PixelStorage& output) {
+    if (!rows.width || !rows.height || rows.channels != 4 || rows.pixels.size() != rows.sampleCount() ||
+        rows.height > band.height || band.origin > band.height - rows.height || !band.count ||
+        band.count > band.height || band.first > band.height - band.count ||
+        !runtime::ComputePolicy::image(std::uint64_t(rows.width) * band.height)) return false;
+    const auto* t = std::get_if<SimilarityTransform>(&band.transform);
+    auto p = t ? similarityParameters(rows.width, band.height, *t, band.interpolation)
+               : affineParameters(rows.width, band.height, std::get<AffineTransform>(band.transform), band.interpolation);
+    if (!p.w) return false;
+    p.origin = band.origin;
+    p.end = band.origin + rows.height;
+    p.first = band.first;
+    unsigned width = rows.width;
+    std::vector<float> axes;
+    if (band.grid) {
+        const auto& grid = *band.grid;
+        if (grid.columns.empty() || grid.columns.size() > width || grid.rows.size() != band.count ||
+            band.origin || rows.height != band.height || band.first) return false;
+        axes.reserve(grid.columns.size() + grid.rows.size());
+        axes.insert(axes.end(), grid.columns.begin(), grid.columns.end());
+        axes.insert(axes.end(), grid.rows.begin(), grid.rows.end());
+        width = p.grid = unsigned(grid.columns.size());
+    }
+    const auto pixels = std::size_t(width) * band.count;
+    return execute(Kernel::Warp, rows.pixels, p, pixels, pixels * 4, output, "metal",
+                   {axes, {}, {}}, width, {}, !band.grid);
+}
+// Bind the full source once per frame. The binding never crosses a
+// producer boundary and is released before its PixelStorage can be reused.
+bool metalWarpBands(const ImageBuffer& image, const compute::WarpBand& warp, const compute::BandConsumer& consume) {
+    if (!consume || !warp.count || warp.grid || warp.origin || warp.first || warp.height != image.height ||
+        image.channels != 4 || image.pixels.size() != image.sampleCount() ||
+        !runtime::ComputePolicy::image(image.pixelCount())) return false;
+    const auto* t = std::get_if<SimilarityTransform>(&warp.transform);
+    auto p = t ? similarityParameters(image.width, image.height, *t, warp.interpolation)
+               : affineParameters(image.width, image.height, std::get<AffineTransform>(warp.transform), warp.interpolation);
+    if (!p.w) return false;
+    p.end = image.height;
+    id<MTLBuffer> source = nil;
+    PixelStorage output;
+    while (p.first < image.height) {
+        const auto rows = std::min(warp.count, image.height - p.first);
+        const auto pixels = std::size_t(image.width) * rows;
+        if (!execute(Kernel::Warp, image.pixels, p, pixels, pixels * 4, output, "metal",
+                     {}, image.width, {}, true, &source)) return false;
+        // The last band can be shorter than the reused output allocation.
+        if (!consume({output.data(), pixels * 4})) return false;
+        p.first += rows;
+    }
+    return true;
+}
+bool metalDemosaic(const PixelStorage& mosaic, const std::array<int, 4>& colors, ImageBuffer& result,
                    bool guarded) {
     struct {
         unsigned w, h;
@@ -883,9 +1015,9 @@ bool metalDemosaic(const std::vector<float>& mosaic, const std::array<int, 4>& c
     return execute(Kernel::CFA, mosaic, params, result.pixelCount(), result.sampleCount(), result.pixels,
                    guarded ? "metal+cpu-guard" : "metal", {}, result.width);
 }
-bool metalScientificCFA(const std::vector<float>& mosaic, unsigned width, unsigned height,
+bool metalScientificCFA(const PixelStorage& mosaic, unsigned width, unsigned height,
                         const std::array<int,4>& colors, const std::array<float,3>& gains,
-                        std::vector<float>& samples) {
+                        PixelStorage& samples) {
     struct { unsigned w,h; std::array<int,4> colors; std::array<float,3> gains; } params{width,height,colors,gains};
     return execute(Kernel::ScientificCFA,mosaic,params,mosaic.size(),mosaic.size()*4,samples,"metal+cpu-cfa",{},width);
 }
@@ -906,7 +1038,7 @@ bool metalGuardSky(std::span<const float> mosaic, unsigned width, const std::arr
     return execute(Kernel::GuardSky, mosaic, params, channels*32, channels*2, sky, "metal+cpu-guard",
                    {apertures,{},{}});
 }
-bool metalPeakMask(std::span<const float> luminance, float threshold, std::vector<float>& mask) {
+bool metalPeakMask(std::span<const float> luminance, float threshold, PixelStorage& mask) {
     const auto words = luminance.size() / 32;
     return execute(Kernel::Peaks, luminance, threshold, words, words, mask, "metal+cpu-photometry");
 }
@@ -937,20 +1069,19 @@ bool metalCalibrate(const ImageBuffer& light, const CalibrationOptions& options,
                    "metal", {plane(options.dark), plane(options.bias), plane(options.flat)});
 }
 bool metalWinsorCenters(const PixelStorage& tile, std::size_t pixels, std::size_t frames,
-                        std::span<const float> weights, std::vector<float>& centers) {
+                        std::span<const float> weights, PixelStorage& centers) {
     std::array<unsigned, 4> params{unsigned(pixels), unsigned(frames), !weights.empty(), 0};
     // Two signed midpoint distances must fit in int64 at Q40 precision.
-    if (!frames || !pixels || frames >= (1u << 21) || pixels > UINT32_MAX / frames) return fallback("Metal tile indexing limit");
-    const auto kernel = frames > 1024 ? Kernel::WinsorStream :
-                        weights.empty() && frames <= 240 ? Kernel::Winsor : Kernel::WinsorWide;
+    if (!runtime::ComputePolicy::indexableTile(pixels, frames)) return fallback("Metal tile indexing limit");
+    const auto kernel = centerKernel(frames, !weights.empty());
     return execute(kernel, tile, params, pixels * 3 * 32, pixels * 6, centers, "metal",
                    {weights, {}, {}});
 }
 bool metalWinsorReduce(const PixelStorage& tile, std::size_t pixels, std::size_t frames,
                        std::span<const float> weights, float low, float high,
-                       bool counts, std::vector<float>& reduced) {
-    if (!frames || !pixels || frames >= (1u << 21) || pixels > UINT32_MAX / frames) return fallback("Metal tile indexing limit");
-    const unsigned blocks = (unsigned(pixels) + 255) / 256;
+                       bool counts, PixelStorage& reduced) {
+    if (!runtime::ComputePolicy::indexableTile(pixels, frames)) return fallback("Metal tile indexing limit");
+    const unsigned blocks = unsigned((pixels + 255) / 256);
     double total = weights.empty() ? double(frames) : std::accumulate(weights.begin(), weights.end(), 0.);
     struct {
         unsigned pixels, frames, weighted, blocks;

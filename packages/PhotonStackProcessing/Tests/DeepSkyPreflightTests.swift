@@ -47,15 +47,34 @@ func resourcePlanRejectsInconsistentReports(field: String) throws {
     #!/bin/sh
     while [ "$#" -gt 0 ]; do
       if [ "$1" = "--recipe" ]; then printf '%s' "$2" > "$PWD/recipe-path"; fi
+      if [ "$1" = "--compute-backend" ]; then printf '%s' "$2" > "$PWD/backend"; fi
       shift
     done
     cat "$PWD/response.json"
     """
     try script.write(to: executable, atomically: true, encoding: .utf8)
     try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
-    let plan = try await CLIProcessingService(executableURL: executable).preflightDeepSky(recipeText: "PHOTONSTACK_DEEP_SKY_RECIPE 1\n", destination: destination)
+    let plan = try await CLIProcessingService(executableURL: executable).preflightDeepSky(
+        recipeText: "PHOTONSTACK_DEEP_SKY_RECIPE 1\n", destination: destination, backend: .cpu)
+    #expect(try String(contentsOf: root.appendingPathComponent("backend"), encoding: .utf8) == "cpu")
+    #expect(plan.executionPlan == nil)
     #expect(plan.inspectedCount == 3)
     #expect(!FileManager.default.fileExists(atPath: destination.path))
     let recipePath = try String(contentsOf: root.appendingPathComponent("recipe-path"), encoding: .utf8)
     #expect(!FileManager.default.fileExists(atPath: URL(fileURLWithPath: recipePath).deletingLastPathComponent().path))
+}
+
+@Test func preflightRejectsConflictingExecutionPreferences() throws {
+    var fields = resourceReport(destination: "/tmp/work")
+    for (backend, unavailable, registration, cache) in [
+        ("cpu", false, "metal", "metal-registration"),
+        ("auto", true, "metal", "metal-registration"),
+        ("auto", false, "metal", "eligible")
+    ] {
+        fields["executionPlan"] = ["task": "stack", "requestedBackend": backend, "deviceUnavailable": unavailable,
+                                   "registrationBackend": registration, "analysisCache": cache]
+        let data = try JSONSerialization.data(withJSONObject: fields)
+        let plan = try JSONDecoder().decode(DeepSkyResourcePlan.self, from: data)
+        #expect(throws: DeepSkyRecipeError.self) { try plan.validate() }
+    }
 }

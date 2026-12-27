@@ -1,3 +1,4 @@
+#include "Platform/Paths.hpp"
 #include "photonstack/SerSequence.hpp"
 #include <algorithm>
 #include <array>
@@ -86,7 +87,7 @@ void writeSerFrameFits(const SerFrame& frame,const SerSequenceInfo& info,std::ui
     if(!info.observer.empty())card("OBSERVER",quote(info.observer));if(!info.instrument.empty())card("INSTRUME",quote(info.instrument));if(!info.telescope.empty())card("TELESCOP",quote(info.telescope));
     if(frame.utcTicks){card("DATE-OBS",quote(serTimestampISO(*frame.utcTicks)));card("TIMESYS",quote("UTC"));}
     header+="END";header.resize(((header.size()+2879)/2880)*2880,' ');
-    auto* file=std::fopen(path.c_str(),"wbx");require(file,"Cannot create SER FITS output");
+    auto* file=platform::createExclusive(path);require(file,"Cannot create SER FITS output");
     try{
         require(std::fwrite(header.data(),1,header.size(),file)==header.size(),"Cannot write SER FITS header");
         std::array<unsigned char,65536> bytes{};std::size_t used=0;

@@ -16,6 +16,12 @@ else()
 endif()
 
 add_test(NAME photonstack_engine_tests COMMAND photonstack_engine_tests)
+# The cache-lifetime assertions compare every stack cache in the temporary
+# directory. Keep concurrent workers and the user's running app out of scope.
+set(engine_test_temp "${CMAKE_CURRENT_BINARY_DIR}/inspector-tmp")
+file(MAKE_DIRECTORY "${engine_test_temp}")
+set_tests_properties(photonstack_engine_tests PROPERTIES
+  ENVIRONMENT "TMPDIR=${engine_test_temp};TEMP=${engine_test_temp};TMP=${engine_test_temp}")
 
 add_executable(photonstack_chromatic_beacon_tests ChromaticBeaconTests.cpp)
 target_link_libraries(photonstack_chromatic_beacon_tests PRIVATE photonstack_engine)
@@ -258,3 +264,17 @@ add_test(NAME photonstack_runtime_tests COMMAND photonstack_runtime_tests)
 add_executable(photonstack_review_renderer_tests ReviewRendererTests.cpp)
 target_link_libraries(photonstack_review_renderer_tests PRIVATE photonstack_engine)
 add_test(NAME photonstack_review_renderer_tests COMMAND photonstack_review_renderer_tests)
+
+if(APPLE)
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  find_program(PHOTONSTACK_SWIFT swift)
+  if(Python3_Interpreter_FOUND AND PHOTONSTACK_SWIFT)
+    add_test(NAME photonstack_engine_boundaries COMMAND "${Python3_EXECUTABLE}"
+      "${PROJECT_SOURCE_DIR}/tools/scripts/check-engine-boundaries.py"
+      "${PROJECT_BINARY_DIR}/engine/engine-sources-$<CONFIG>.txt")
+  endif()
+endif()
+
+add_executable(photonstack_registered_fits_tests RegisteredFitsTests.cpp)
+target_link_libraries(photonstack_registered_fits_tests PRIVATE photonstack_engine)
+add_test(NAME photonstack_registered_fits_tests COMMAND photonstack_registered_fits_tests)

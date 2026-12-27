@@ -34,7 +34,8 @@ project(
   LANGUAGES CXX
 )
 
-if(APPLE)
+option(PHOTONSTACK_PORTABLE_ONLY "Build only the dependency-free portability checks" OFF)
+if(APPLE AND NOT PHOTONSTACK_PORTABLE_ONLY)
   enable_language(OBJCXX)
 endif()
 
@@ -59,11 +60,18 @@ endif()
 
 option(PHOTONSTACK_BUILD_TESTS "Build PhotonStack tests" ON)
 
+add_library(photonstack_workflow STATIC core/PhotonWorkflow.cpp)
+target_include_directories(photonstack_workflow PUBLIC core/include)
 add_subdirectory(engine)
-add_subdirectory(apps/PhotonStackCLI)
+if(NOT PHOTONSTACK_PORTABLE_ONLY)
+  add_subdirectory(apps/PhotonStackCLI)
+endif()
 
 if(PHOTONSTACK_BUILD_TESTS)
   enable_testing()
-  add_subdirectory(tests/engine)
-  add_subdirectory(tests/cli)
+  add_subdirectory(tests/portable)
+  if(NOT PHOTONSTACK_PORTABLE_ONLY)
+    add_subdirectory(tests/engine)
+    add_subdirectory(tests/cli)
+  endif()
 endif()

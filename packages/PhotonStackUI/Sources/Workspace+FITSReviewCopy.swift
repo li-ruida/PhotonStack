@@ -3,16 +3,6 @@ import ImageIO
 import PhotonStackAppCore
 import PhotonStackProcessing
 
-struct FITSReviewDecode: Equatable {
-    let debayer: String
-    let demosaic: String
-    let gains: String
-
-    var arguments: [String] {
-        ["--fits-debayer", debayer, "--fits-demosaic", demosaic, "--fits-cfa-gains", gains]
-    }
-}
-
 private struct FITSReviewCopy {
     let mode: FITSPreviewMode
     let decode: FITSReviewDecode
@@ -113,7 +103,7 @@ extension PhotonStackWorkspaceModel {
         return canvas.reviews.hasIncompleteCoverage(key)
     }
 
-    func createFITSReviewCopy(trimCoverage: Bool = false) async {
+    package func createFITSReviewCopy(trimCoverage: Bool = false) async {
         guard canCreateFITSReviewCopy, let source = fitsReviewSource,
               let key = canvas.displayedFITSReview, let version = fitsSourceVersion(source) else { return }
         guard !trimCoverage || canTrimFITSReview else { return }

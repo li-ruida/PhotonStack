@@ -1,11 +1,11 @@
 #include "TransformGeometry.hpp"
+#include "BandRenderer.hpp"
 #include "WideFieldFit.hpp"
 #include "photonstack/StageProfile.hpp"
 #include "photonstack/ParallelRanges.hpp"
 #include "PixelSampler.hpp"
-#ifdef __APPLE__
-#include "../MetalCompute.hpp"
-#endif
+#include "../Platform/Accelerator.hpp"
+#include <atomic>
 
 namespace photonstack {
 namespace {
@@ -123,40 +123,71 @@ LocalCorrection fitLocalAffineCorrection(const std::vector<LocalGridControl>& co
     };
 }
 
+bool validBandSamples(std::span<const float> pixels, bool* opaque) {
+    if (pixels.size() < (4U << 20)) return validImageSamples(pixels, opaque);
+    std::atomic<bool> valid{true}, masked{false};
+    detail::parallelRanges(pixels.size() / 4, 262144, [&](auto first, auto end) {
+        bool complete = false;
+        if (!validImageSamples(pixels.subspan(4 * first, 4 * (end - first)), opaque ? &complete : nullptr))
+            valid.store(false, std::memory_order_relaxed);
+        if (opaque && !complete) masked.store(true, std::memory_order_relaxed);
+    });
+    if (opaque) *opaque = !masked.load(std::memory_order_relaxed);
+    return valid.load(std::memory_order_relaxed);
+}
+
+// An incomplete pixel must select the same sampler for every output row.
+bool validBandSource(const ImageBuffer& image, bool* opaque = nullptr) {
+    if (image.channels != 4) return validImageBuffer(image, opaque);
+    return validImageStructure(image) && validBandSamples(image.pixels, opaque);
+}
+
+// Keep enough rows for both warp and pack workers, without a second
+// full-size RGBA plane. Always emit at least one scanline.
+unsigned bandRows(const ImageBuffer& image, bool metal) {
+    const auto stride = std::size_t(image.width) * image.channels * sizeof(float);
+    const auto bytes = (metal ? 64U : 32U) << 20;
+    const auto rows = std::clamp<std::size_t>(bytes / stride, 1, metal ? 1024 : 512);
+    return std::min(image.height, unsigned(rows >= 16 ? rows / 16 * 16 : rows));
+}
+
 template <typename Mapper, typename Sampler>
-bool renderMappedRows(const ImageBuffer& image, const RegistrationRowConsumer& consumer,
+bool renderValidatedRows(const ImageBuffer& image, const RegistrationRowConsumer& consumer,
                       const RegistrationPixelGrid* grid, Mapper mapper, Sampler sampler,
-                      std::optional<RegistrationInterpolation> metalInterpolation = {}) {
-    if (!consumer || !validImageBuffer(image)) return false;
-#ifdef __APPLE__
-    if (metalInterpolation && !grid && image.channels == 4 && image.pixelCount() >= 65536 &&
-        image.pixelCount() <= UINT32_MAX) {
-        std::vector<float> coordinates(2 * image.pixelCount());
-        detail::parallelRanges(image.height, std::max<std::size_t>(1, 8192 / image.width),
-            [&](std::size_t begin, std::size_t end) noexcept {
-                for (auto y = begin; y < end; ++y) for (unsigned x = 0; x < image.width; ++x) {
-                    const auto [sx, sy] = mapper(x, static_cast<unsigned>(y));
-                    const auto i = 2 * (y * image.width + x);
-                    coordinates[i] = sx;
-                    coordinates[i + 1] = sy;
-                }
-            });
-        ImageBuffer result;
-        if (detail::metalMappedWarp(image, coordinates, *metalInterpolation, result)) {
-            const auto stride = std::size_t(image.width) * image.channels;
-            for (unsigned y = 0; y < image.height; ++y)
-                if (!consumer(y, result.pixels.data() + y * stride, stride)) return false;
-            return true;
+                      std::optional<RegistrationInterpolation> metalInterpolation = {}, PixelStorage* destination = nullptr,
+                      const detail::RegistrationBandConsumer* bands = nullptr) {
+    if constexpr (detail::accelerator.mappedWarp.invoke != nullptr) {
+        if (metalInterpolation && !grid && runtime::ComputePolicy::rgba(image.pixelCount(), image.channels)) {
+            PixelStorage coordinates(2 * image.pixelCount());
+            detail::parallelRanges(image.height, std::max<std::size_t>(1, 8192 / image.width),
+                [&](std::size_t begin, std::size_t end) noexcept {
+                    for (auto y = begin; y < end; ++y) for (unsigned x = 0; x < image.width; ++x) {
+                        const auto [sx, sy] = mapper(x, static_cast<unsigned>(y));
+                        const auto i = 2 * (y * image.width + x);
+                        coordinates[i] = sx;
+                        coordinates[i + 1] = sy;
+                    }
+                });
+            ImageBuffer result;
+            if (detail::accelerator.mappedWarp(image, coordinates, *metalInterpolation, result)) {
+                const auto stride = std::size_t(image.width) * image.channels;
+                for (unsigned y = 0; y < image.height; ++y)
+                    if (!consumer(y, result.pixels.data() + y * stride, stride)) return false;
+                return true;
+            }
         }
     }
-#endif
     const auto render = [&](std::uint32_t width, std::uint32_t height, auto targetX, auto targetY) {
         const auto rowSamples = static_cast<std::size_t>(width) * image.channels;
         // A bounded strip lets independent rows share the pool and still calls
         // streaming consumers in order on their original thread.
-        const std::size_t rows = std::min<std::size_t>(height, std::max<std::size_t>(1,
-            std::min<std::size_t>(64, 1024 * 1024 / (sizeof(float) * rowSamples))));
-        std::vector<float> strip(rows * rowSamples);
+        const std::size_t rows = destination ? height : bands ? bandRows(image, false) :
+            std::min<std::size_t>(height, std::clamp<std::size_t>((1U << 20) / (sizeof(float) * rowSamples), 1, 64));
+        // A materialized image already owns a full-size destination. Give
+        // each worker disjoint rows there to avoid staging and copying strips.
+        PixelStorage scratch;
+        auto& strip = destination ? *destination : scratch;
+        strip.resize(rows * rowSamples);
         for (std::size_t first = 0; first < height; first += rows) {
             const auto count = std::min<std::size_t>(rows, height - first);
             detail::parallelRanges(count, std::max<std::size_t>(1, 8192 / width),
@@ -171,6 +202,11 @@ bool renderMappedRows(const ImageBuffer& image, const RegistrationRowConsumer& c
                         }
                     }
                 });
+            if (destination) return true;
+            if (bands) {
+                if (!(*bands)({strip.data(), count * rowSamples})) return false;
+                continue;
+            }
             for (std::size_t row = 0; row < count; ++row)
                 if (!consumer(static_cast<std::uint32_t>(first + row), strip.data() + row * rowSamples, rowSamples)) return false;
         }
@@ -189,6 +225,15 @@ bool renderMappedRows(const ImageBuffer& image, const RegistrationRowConsumer& c
         [&](std::uint32_t x) { return grid->columns[x]; }, [&](std::uint32_t y) { return grid->rows[y]; });
 }
 
+template <typename Mapper, typename Sampler>
+bool renderMappedRows(const ImageBuffer& image, const RegistrationRowConsumer& consumer,
+                      const RegistrationPixelGrid* grid, Mapper mapper, Sampler sampler,
+                      std::optional<RegistrationInterpolation> metalInterpolation = {},
+                      const detail::RegistrationBandConsumer* bands = nullptr) {
+    if ((!consumer && !bands) || !(bands ? validBandSource(image) : validImageBuffer(image))) return false;
+    return renderValidatedRows(image, consumer, grid, mapper, sampler, metalInterpolation, nullptr, bands);
+}
+
 template <typename Render>
 ImageBuffer collectRegisteredRows(const ImageBuffer& image, const RegistrationPixelGrid* grid, Render render) {
     const detail::StageScope timer(detail::Stage::Warp);
@@ -205,7 +250,7 @@ ImageBuffer collectRegisteredRows(const ImageBuffer& image, const RegistrationPi
         std::copy_n(row, count, output.pixels.data() + static_cast<std::size_t>(y) * count);
         return true;
     };
-    return render(collect) ? std::move(output) : ImageBuffer{};
+    return render(collect, output.pixels) ? std::move(output) : ImageBuffer{};
 }
 
 class DistortionCoordinateMapper {
@@ -444,74 +489,231 @@ std::vector<std::pair<float, float>> registration::distortionSourcePositions(con
     return positions;
 }
 
-bool Registration::renderTranslationRows(const ImageBuffer& image, Translation translation,
-                                         const RegistrationRowConsumer& consumer, const RegistrationPixelGrid* grid) const {
+namespace {
+bool renderRoundedTranslation(const ImageBuffer& image, Translation translation,
+                              const RegistrationRowConsumer& consumer, const RegistrationPixelGrid* grid,
+                              const detail::RegistrationBandConsumer* bands = nullptr) {
     if (!std::isfinite(translation.dx) || !std::isfinite(translation.dy)) {
         return false;
     }
-    if (interpolation_ != RegistrationInterpolation::Bilinear)
-        return renderSimilarityRows(image, {1, 0, translation.dx, translation.dy}, consumer, grid);
     return renderMappedRows(
-        image, consumer, grid,
-        [&](std::uint32_t x, std::uint32_t y) {
-            return std::pair<int, int>{
-                static_cast<int>(std::lround(static_cast<float>(x) - translation.dx)),
-                static_cast<int>(std::lround(static_cast<float>(y) - translation.dy)),
-            };
-        },
+        image, consumer, grid, RoundedTranslation{translation},
         [&](int sourceX, int sourceY, float* out) {
             for (unsigned c = 0; c < image.channels; ++c) out[c] = sampleNearest(image, sourceX, sourceY, c);
-        });
+        }, {}, bands);
 }
+
+bool renderSimilarity(const ImageBuffer& image, SimilarityTransform transform, RegistrationInterpolation interpolation,
+                      const RegistrationRowConsumer& consumer, const RegistrationPixelGrid* grid,
+                      PixelStorage* destination = nullptr, const detail::RegistrationBandConsumer* bands = nullptr) {
+    if (!finiteSimilarityTransform(transform) || (!consumer && !destination && !bands)) return false;
+    bool opaque = false;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    auto* coverage = interpolation == RegistrationInterpolation::Bicubic ? &opaque : nullptr;
+#else
+    bool* coverage = nullptr;
+#endif
+    if (!(bands ? validBandSource(image, coverage) : validImageBuffer(image, coverage))) return false;
+    const InverseSimilarity mapper(transform);
+    const auto render = [&]<bool opaqueRGBA>() {
+        return renderValidatedRows(image, consumer, grid, mapper, [&](float sx, float sy, float* out) {
+            sampleRegisteredPixel<opaqueRGBA>(image, sx, sy, interpolation, out);
+        }, {}, destination, bands);
+    };
+    return opaque ? render.operator()<true>() : render.operator()<false>();
+}
+bool renderAffine(const ImageBuffer& image, AffineTransform transform, RegistrationInterpolation interpolation,
+                  const RegistrationRowConsumer& consumer, const RegistrationPixelGrid* grid,
+                  const detail::RegistrationBandConsumer* bands = nullptr) {
+    if (!finiteAffineTransform(transform)) {
+        return false;
+    }
+    const float determinant = InverseAffine::determinant(transform);
+    if (std::fabs(determinant) < 1.0e-8F) {
+        return renderMappedRows(
+            image, consumer, grid, [](std::uint32_t, std::uint32_t) { return std::pair<float, float>{0.0F, 0.0F}; },
+            [&](float, float, float* out) { std::fill_n(out, image.channels, 0.F); }, {}, bands);
+    }
+    return renderMappedRows(
+        image, consumer, grid, InverseAffine(transform, determinant),
+        [&](float sourceX, float sourceY, float* out) {
+            sampleRegisteredPixel(image, sourceX, sourceY, interpolation, out);
+        }, {}, bands);
+}
+
+} // namespace
 
 bool Registration::renderSimilarityRows(const ImageBuffer& image, SimilarityTransform transform,
                                         const RegistrationRowConsumer& consumer, const RegistrationPixelGrid* grid) const {
-    if (!finiteSimilarityTransform(transform)) {
-        return false;
-    }
-    const float scale = std::max(1.0e-6F, transform.scale);
-    const float cosTheta = std::cos(transform.rotationRadians);
-    const float sinTheta = std::sin(transform.rotationRadians);
-    return renderMappedRows(
-        image, consumer, grid,
-        [&](std::uint32_t x, std::uint32_t y) {
-            const float targetX = static_cast<float>(x) - transform.dx;
-            const float targetY = static_cast<float>(y) - transform.dy;
-            return std::pair<float, float>{
-                (cosTheta * targetX + sinTheta * targetY) / scale,
-                (-sinTheta * targetX + cosTheta * targetY) / scale,
-            };
-        },
-        [&](float sourceX, float sourceY, float* out) {
-            sampleRegisteredPixel(image, sourceX, sourceY, interpolation_, out);
-        });
+    return renderSimilarity(image, transform, interpolation_, consumer, grid);
+}
+
+bool Registration::renderTranslationRows(const ImageBuffer& image, Translation translation,
+                                         const RegistrationRowConsumer& consumer, const RegistrationPixelGrid* grid) const {
+    if (interpolation_ != RegistrationInterpolation::Bilinear)
+        return renderSimilarityRows(image, {1, 0, translation.dx, translation.dy}, consumer, grid);
+    return renderRoundedTranslation(image, translation, consumer, grid);
 }
 
 bool Registration::renderAffineRows(const ImageBuffer& image, AffineTransform transform,
                                     const RegistrationRowConsumer& consumer, const RegistrationPixelGrid* grid) const {
-    if (!finiteAffineTransform(transform)) {
+    return renderAffine(image, transform, interpolation_, consumer, grid);
+}
+
+bool detail::renderRegistrationBands(const ImageBuffer& image, BandTransform transform,
+                                     RegistrationInterpolation interpolation, ComputeBackend backend,
+                                     const RegistrationBandConsumer& consume) {
+    const StageScope scope(Stage::Warp);
+    if (!consume) return false;
+    if (const auto* t = std::get_if<Translation>(&transform)) {
+        if (interpolation == RegistrationInterpolation::Bilinear)
+            return renderRoundedTranslation(image, *t, {}, nullptr, &consume);
+        transform = SimilarityTransform{1, 0, t->dx, t->dy};
+    }
+    const auto* similarity = std::get_if<SimilarityTransform>(&transform);
+    if (backend == ComputeBackend::Metal) {
+        // If a dispatch declines, discard the entire unpublished result.
+        // Never splice bands from two different arithmetic backends.
+        if constexpr (accelerator.warpBands.invoke != nullptr) {
+            if (!runtime::ComputePolicy::rgba(image.pixelCount(), image.channels) || !validBandSource(image))
+                return false;
+            compute::WarpBand band{{}, interpolation, image.height, 0, 0, 0};
+            if (similarity) {
+                if (!finiteSimilarityTransform(*similarity)) return false;
+                band.transform = *similarity;
+            } else {
+                const auto affine = std::get<AffineTransform>(transform);
+                if (!finiteAffineTransform(affine)) return false;
+                band.transform = affine;
+            }
+            band.count = bandRows(image, true);
+            return accelerator.warpBands(image, band, consume);
+        }
         return false;
     }
-    const float determinant = transform.a * transform.d - transform.b * transform.c;
-    if (std::fabs(determinant) < 1.0e-8F) {
-        return renderMappedRows(
-            image, consumer, grid, [](std::uint32_t, std::uint32_t) { return std::pair<float, float>{0.0F, 0.0F}; },
-            [&](float, float, float* out) { std::fill_n(out, image.channels, 0.F); });
+    if (backend == ComputeBackend::Automatic) recordBackend("cpu", "automatic uses validated CPU registration");
+    if (similarity) return renderSimilarity(image, *similarity, interpolation, {}, nullptr, nullptr, &consume);
+    return renderAffine(image, std::get<AffineTransform>(transform), interpolation, {}, nullptr, &consume);
+}
+
+bool detail::renderRegistrationRegions(unsigned width, unsigned height, BandTransform transform,
+        RegistrationInterpolation interpolation, ComputeBackend backend,
+        const RegistrationBandSource& decode, const RegistrationBandConsumer& consume) {
+    if (!decode || !consume || !width || width > 32768 || !height || height > 65536) return false;
+    // Preflight the inverse map before opening the decoder. Restrict the
+    // rolling window to forward scans with a bounded cross-row footprint.
+    constexpr unsigned maxOverlap = 256;
+    using Map = std::variant<RoundedTranslation, InverseSimilarity, InverseAffine>;
+    Map mapping = RoundedTranslation{};
+    if (const auto* t = std::get_if<Translation>(&transform)) {
+        if (!(std::abs(t->dx) <= width && std::abs(t->dy) <= height)) return false;
+        if (interpolation == RegistrationInterpolation::Bilinear) mapping = RoundedTranslation{*t};
+        else transform = SimilarityTransform{1, 0, t->dx, t->dy};
     }
-    const float invA = transform.d / determinant;
-    const float invB = -transform.b / determinant;
-    const float invC = -transform.c / determinant;
-    const float invD = transform.a / determinant;
-    return renderMappedRows(
-        image, consumer, grid,
-        [&](std::uint32_t x, std::uint32_t y) {
-            const float targetX = static_cast<float>(x) - transform.dx;
-            const float targetY = static_cast<float>(y) - transform.dy;
-            return std::pair<float, float>{invA * targetX + invB * targetY, invC * targetX + invD * targetY};
-        },
-        [&](float sourceX, float sourceY, float* out) {
-            sampleRegisteredPixel(image, sourceX, sourceY, interpolation_, out);
+    compute::WarpBand band{{}, interpolation, height, 0, 0, 0};
+    if (const auto* t = std::get_if<SimilarityTransform>(&transform)) {
+        if (!finiteSimilarityTransform(*t) || t->scale < .5F || t->scale > 2 ||
+            std::abs(t->dx) > width || std::abs(t->dy) > height) return false;
+        const InverseSimilarity inverse(*t);
+        if (inverse.cosine <= 0 || std::abs(inverse.sine) * width / inverse.scale > maxOverlap) return false;
+        mapping = inverse;
+        band.transform = *t;
+    } else if (const auto* t = std::get_if<AffineTransform>(&transform)) {
+        const float det = InverseAffine::determinant(*t);
+        if (!finiteAffineTransform(*t) || !std::isfinite(det) || std::abs(det) < 1.e-8F ||
+            std::abs(t->dx) > width || std::abs(t->dy) > height) return false;
+        const InverseAffine inverse(*t, det);
+        if (!(inverse.d > 0 && inverse.d <= 2 && std::abs(inverse.c) * width <= maxOverlap &&
+              std::abs(inverse.a) <= 2 && std::abs(inverse.b) <= 2)) return false;
+        mapping = inverse;
+        band.transform = *t;
+    }
+    const bool metal = backend == ComputeBackend::Metal && !std::holds_alternative<RoundedTranslation>(mapping);
+    if (metal && (!accelerator.warpBand.invoke || !runtime::ComputePolicy::rgba(std::size_t(width) * height, 4)))
+        return false;
+    const auto stride = std::size_t(width) * 4;
+    ImageBuffer shape;
+    shape.width = width;
+    shape.height = height;
+    const auto group = bandRows(shape, metal);
+    PixelStorage output;
+    output.reserve(stride * group);
+    return std::visit([&](const auto& map) {
+        using T = std::decay_t<decltype(map)>;
+        constexpr bool nearest = std::is_same_v<T, RoundedTranslation>;
+        constexpr bool similarity = std::is_same_v<T, InverseSimilarity>;
+        // Horizontal extrema of an inverse affine map are at the ends.
+        // Include bicubic support plus two rows of rounding margin. The
+        // interval for the next row determines exactly what must survive.
+        const auto footprint = [&](unsigned y) {
+            const auto a = float(map(0, y).second), b = float(map(width - 1, y).second);
+            const auto first = std::clamp(int(std::floor(std::min(a,b))) - 3, 0, int(height) - 1);
+            const auto end = std::clamp(int(std::ceil(std::max(a,b))) + 4, 1, int(height));
+            return std::pair{unsigned(first), unsigned(end)};
+        };
+        const auto span = std::abs(float(map(0, 0).second) - float(map(width - 1, 0).second));
+        const unsigned overlap = unsigned(std::ceil(span)) + 10;
+        unsigned received = 0, next = 0;
+        bool opaque = false;
+        const bool complete = decode(overlap, [&](const ImageBuffer& rows) {
+            const auto leading = std::min(received, overlap);
+            if (rows.width != width || rows.height <= leading || rows.height - leading > 512 ||
+                rows.height - leading > height - received || rows.channels != 4 ||
+                rows.colorEncoding != ColorEncoding::Linear || rows.pixels.size() != rows.sampleCount()) return false;
+            const auto origin = received - leading;
+            const auto source = std::span<const float>(rows.pixels).subspan(stride * leading);
+            // The first masked pixel rules out the whole-plane opaque
+            // specialization. A late change after opaque rows were emitted
+            // must discard that prefix rather than mix the two samplers.
+            bool solid = false;
+            const bool checkAlpha = similarity && !metal && interpolation == RegistrationInterpolation::Bicubic &&
+                                    (!next || opaque);
+            if (!validBandSamples(source, checkAlpha ? &solid : nullptr)) return false;
+            if (checkAlpha) {
+                if (next && !solid) return false;
+                opaque = received ? opaque && solid : solid;
+            }
+            received += rows.height - leading;
+            if (next == height) return true;
+            const StageScope warp(Stage::Warp);
+            if (backend == ComputeBackend::Automatic) recordBackend("cpu", "automatic uses validated CPU registration");
+            if (origin > footprint(next).first) return false;
+            while (next < height) {
+                const auto first = next;
+                while (next < height && next - first < group && footprint(next).second <= received) ++next;
+                if (first == next) break;
+                if (metal) {
+                    band.origin = origin;
+                    band.first = first;
+                    band.count = next - first;
+                    if (!accelerator.warpBand(rows, band, output)) return false;
+                } else {
+                    output.resize(stride * (next - first));
+                    const auto render = [&]<bool solidRGBA>(std::size_t begin, std::size_t end) {
+                        for (auto j = begin; j < end; ++j) {
+                            auto* out = output.data() + stride * j;
+                            for (unsigned x = 0; x < width; ++x, out += 4) {
+                                const auto [sx, sy] = map(x, first + unsigned(j));
+                                if constexpr (nearest) {
+                                    for (unsigned c = 0; c < 4; ++c) out[c] = sampleNearest(rows, sx, sy - int(origin), c);
+                                } else {
+                                    sampleRegisteredPixel<solidRGBA>(rows, sx, sy - origin, interpolation, out);
+                                }
+                            }
+                        }
+                    };
+                    parallelRanges(next - first, std::max(1U, 8192 / width), [&](std::size_t begin, std::size_t end) {
+                        if (opaque) render.template operator()<true>(begin, end);
+                        else render.template operator()<false>(begin, end);
+                    });
+                }
+                if (output.size() < stride * (next - first) || !consume({output.data(), stride * (next - first)}))
+                    return false;
+            }
+            return true;
         });
+        return complete && received == height && next == height;
+    }, mapping);
 }
 
 bool Registration::renderDistortionRows(const ImageBuffer& image, const DistortionTransform& transform,
@@ -556,7 +758,7 @@ ImageBuffer Registration::applyTranslation(const ImageBuffer& image, Translation
         return applySimilarity(image, {1, 0, translation.dx, translation.dy}, grid);
     const detail::StageScope scope(detail::Stage::Warp);
     if (backend_ == ComputeBackend::Metal) detail::recordBackend("cpu", "integer translation sampler");
-    return collectRegisteredRows(image, grid, [&](const auto& consume) {
+    return collectRegisteredRows(image, grid, [&](const auto& consume, PixelStorage&) {
         return renderTranslationRows(image, translation, consume, grid);
     });
 }
@@ -565,34 +767,32 @@ ImageBuffer Registration::applySimilarity(const ImageBuffer& image, SimilarityTr
                                           const RegistrationPixelGrid* grid) const {
     const detail::StageScope scope(detail::Stage::Warp);
     if (backend_ == ComputeBackend::Metal) {
-#ifdef __APPLE__
-        if (!grid && image.channels == 4 && image.pixelCount() >= 65536 &&
-            image.pixelCount() <= UINT32_MAX && finiteSimilarityTransform(transform) && validImageBuffer(image)) {
-            ImageBuffer output;
-            if (detail::metalWarp(image, transform, interpolation_, output)) return output;
-        } else detail::recordBackend("cpu", "requires a full-size finite RGBA warp of at least 65536 pixels");
-#else
-        detail::recordBackend("cpu", "Metal unavailable on this platform");
-#endif
+        if constexpr (detail::accelerator.warp.invoke != nullptr) {
+            if (!grid && runtime::ComputePolicy::rgba(image.pixelCount(), image.channels) && finiteSimilarityTransform(transform) && validImageBuffer(image)) {
+                ImageBuffer output;
+                if (detail::accelerator.warp(image, transform, interpolation_, output)) return output;
+            } else detail::recordBackend("cpu", "requires a full-size finite RGBA warp of at least 65536 pixels");
+        } else {
+            detail::recordBackend("cpu", "Metal unavailable on this platform");
+        }
     } else if (backend_ == ComputeBackend::Automatic) {
         detail::recordBackend("cpu", "automatic uses validated CPU registration");
     }
-    return collectRegisteredRows(image, grid, [&](const auto& consume) {
-        return renderSimilarityRows(image, transform, consume, grid);
+    return collectRegisteredRows(image, grid, [&](const auto&, PixelStorage& pixels) {
+        return renderSimilarity(image, transform, interpolation_, {}, grid, &pixels);
     });
 }
 
 ImageBuffer Registration::applyAffine(const ImageBuffer& image, AffineTransform transform,
                                           const RegistrationPixelGrid* grid) const {
     const detail::StageScope scope(detail::Stage::Warp);
-#ifdef __APPLE__
-    if (backend_ == ComputeBackend::Metal && !grid && image.channels == 4 && image.pixelCount() >= 65536 &&
-        image.pixelCount() <= UINT32_MAX && finiteAffineTransform(transform) && validImageBuffer(image)) {
-        ImageBuffer result;
-        if (detail::metalAffine(image, transform, interpolation_, result)) return result;
+    if constexpr (detail::accelerator.affine.invoke != nullptr) {
+        if (backend_ == ComputeBackend::Metal && !grid && runtime::ComputePolicy::rgba(image.pixelCount(), image.channels) && finiteAffineTransform(transform) && validImageBuffer(image)) {
+            ImageBuffer result;
+            if (detail::accelerator.affine(image, transform, interpolation_, result)) return result;
+        }
     }
-#endif
-    return collectRegisteredRows(image, grid, [&](const auto& consume) {
+    return collectRegisteredRows(image, grid, [&](const auto& consume, PixelStorage&) {
         return renderAffineRows(image, transform, consume, grid);
     });
 }
@@ -602,7 +802,7 @@ ImageBuffer Registration::applyDistortion(const ImageBuffer& image, const Distor
     const detail::StageScope scope(detail::Stage::Warp);
     if (backend_ == ComputeBackend::Metal && transform.controlPoints.empty() && !transform.useProjective && !transform.usePolynomial &&
         finiteDistortionTransform(transform)) return applySimilarity(image, transform.global, grid);
-    return collectRegisteredRows(image, grid, [&](const auto& consume) {
+    return collectRegisteredRows(image, grid, [&](const auto& consume, PixelStorage&) {
         return renderDistortionRows(image, transform, consume, grid);
     });
 }

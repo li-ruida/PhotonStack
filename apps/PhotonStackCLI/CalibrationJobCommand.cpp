@@ -11,13 +11,12 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <iostream>
+#ifndef _WIN32
 #include <sys/file.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#ifdef __linux__
-#include <linux/fs.h>
-#include <sys/syscall.h>
 #endif
+#include <sys/stat.h>
+#include "JobPlatform.hpp"
+#include "photonstack/Platform/ExclusiveRename.hpp"
 
 namespace {
 using namespace photonstack;
@@ -41,21 +40,6 @@ void check() {
     if (stopped)
         throw std::runtime_error("Calibration job cancelled; completed frames can be resumed");
 }
-struct Signals {
-    struct sigaction oldInt{}, oldTerm{};
-    Signals() {
-        stopped = 0;
-        struct sigaction a{};
-        a.sa_handler = signalStop;
-        sigemptyset(&a.sa_mask);
-        sigaction(SIGINT, &a, &oldInt);
-        sigaction(SIGTERM, &a, &oldTerm);
-    }
-    ~Signals() {
-        sigaction(SIGINT, &oldInt, nullptr);
-        sigaction(SIGTERM, &oldTerm, nullptr);
-    }
-};
 void require(bool ok, const std::string& why) {
     if (!ok)
         throw std::invalid_argument(why);
@@ -80,34 +64,28 @@ std::string readText(const fs::path& p, std::size_t limit) {
     return text;
 }
 void writeText(const fs::path& p, const std::string& text) {
+#ifdef _WIN32
+    auto* file = platform::createExclusive(p);
+#else
     auto* file = std::fopen(p.c_str(), "wbx");
+#endif
     require(file, "Choose a new job record");
     const bool ok = std::fwrite(text.data(), 1, text.size(), file) == text.size() && std::fflush(file) == 0 &&
+#ifdef _WIN32
+                    _commit(_fileno(file)) == 0;
+#else
                     fsync(fileno(file)) == 0;
+#endif
     const int closed = std::fclose(file);
     require(ok && !closed, "Cannot persist job record");
 }
 void publish(const fs::path& from, const fs::path& to) {
-#ifdef __APPLE__
-    const int status = renamex_np(from.c_str(), to.c_str(), RENAME_EXCL);
-#elif defined(__linux__)
-    const int status = int(syscall(SYS_renameat2, AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE));
-#else
-#error Calibration job publication requires exclusive rename
-#endif
-    if (status)
-        throw std::system_error(errno, std::generic_category(), "Cannot publish new calibration product");
+    photonstack::platform::renameExclusive(from, to, "Cannot publish new calibration product");
 }
 struct Stage {
     fs::path path;
     explicit Stage(const fs::path& parent) {
-        auto pattern = (parent / ".calibration-stage-XXXXXX").string();
-        std::vector<char> data(pattern.begin(), pattern.end());
-        data.push_back(0);
-        const auto* p = mkdtemp(data.data());
-        if (!p)
-            throw std::runtime_error("Cannot create calibration staging directory");
-        path = p;
+        path = stagingDirectory(parent, ".calibration-stage-XXXXXX");
     }
     ~Stage() {
         std::error_code ec;
@@ -115,6 +93,29 @@ struct Stage {
     }
 };
 struct Lock {
+    Lock(const Lock&) = delete;
+#ifdef _WIN32
+    HANDLE handle;
+    explicit Lock(const fs::path& root, bool readOnly) {
+        handle = CreateFileW((root / ".lock").c_str(), readOnly ? GENERIC_READ : GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        BY_HANDLE_FILE_INFORMATION info{};
+        OVERLAPPED range{};
+        const DWORD flags = LOCKFILE_FAIL_IMMEDIATELY | (readOnly ? 0 : LOCKFILE_EXCLUSIVE_LOCK);
+        if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_DISK ||
+            !GetFileInformationByHandle(handle, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
+            !LockFileEx(handle, flags, 0, 1, 0, &range)) {
+            if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+            throw std::runtime_error("Calibration job is busy or has an invalid lock");
+        }
+    }
+    ~Lock() {
+        OVERLAPPED range{};
+        UnlockFileEx(handle, 0, 1, 0, &range);
+        CloseHandle(handle);
+    }
+#else
     int fd = -1;
     explicit Lock(const fs::path& root, bool readOnly) {
         fd = open((root / ".lock").c_str(), (readOnly ? O_RDONLY : O_RDWR) | O_NOFOLLOW);
@@ -132,6 +133,7 @@ struct Lock {
             close(fd);
         }
     }
+#endif
 };
 struct Master {
     std::string role;
@@ -355,6 +357,9 @@ std::map<std::string, std::string> inspectFrame(const fs::path& dir, const std::
     return files;
 }
 using ProductDigests = std::map<std::string, std::string>;
+#ifdef _WIN32
+using ProductStamp = FileVersion;
+#else
 struct ProductStamp {
     dev_t device;
     ino_t inode;
@@ -363,6 +368,7 @@ struct ProductStamp {
     long modifiedNanos, changedNanos;
     bool operator==(const ProductStamp&) const = default;
 };
+#endif
 using FrameStamps = std::array<ProductStamp, 4>;
 
 FrameStamps frameStamps(const fs::path& dir) {
@@ -370,6 +376,11 @@ FrameStamps frameStamps(const fs::path& dir) {
     FrameStamps stamps{};
     std::size_t i = 0;
     for (const char* name : {"receipt.txt", "calibrated.fits", "valid.fits", "report.json"}) {
+#ifdef _WIN32
+        const auto stamp = platform::SourceFile::named(dir / name, false);
+        require(stamp.has_value(), "Expected regular calibrated product");
+        stamps[i++] = *stamp;
+#else
         struct stat st{};
         require(lstat((dir / name).c_str(), &st) == 0 && S_ISREG(st.st_mode), "Expected regular calibrated product");
 #ifdef __APPLE__
@@ -378,6 +389,7 @@ FrameStamps frameStamps(const fs::path& dir) {
         const auto mt = st.st_mtim, ct = st.st_ctim;
 #endif
         stamps[i++] = {st.st_dev, st.st_ino, st.st_size, mt.tv_sec, ct.tv_sec, mt.tv_nsec, ct.tv_nsec};
+#endif
     }
     return stamps;
 }
@@ -462,7 +474,7 @@ std::string frameReport(const SensorCalibrationResult& r, std::size_t index, std
 } // namespace
 
 int runCalibrationJob(const std::vector<std::string>& args) {
-    Signals signals;
+    JobSignals signals(stopped, signalStop);
     activeCommand = args[0];
     const bool fresh = args[0] == "calibration-run", inspect = args[0] == "calibration-job-inspect";
     std::map<std::string, std::string> options;

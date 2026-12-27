@@ -23,7 +23,7 @@ extension PsfMeasurementSession {
         return (1...100).contains(restoreIterations) && [restoreAmount,restorePedestal,restoreNoise,restoreProtect].allSatisfy{$0.isFinite && $0>=0} && restoreAmount<=1 && restoreGain.isFinite && restoreGain>0 && restoreReadNoise.isFinite && restoreReadNoise>=0
     }
     private func inspectRestoration(_ directory:URL,using service:any ProcessingService) async throws -> PsfRestorationReport {
-        let output=try await service.runCLI(arguments:["psf-restoration-inspect","--recipe",directory.appendingPathComponent("recipe.txt").path])
+        let output=try await service.execute(.inspect(.restoration, directory: directory))
         try Task.checkCancellation()
         let value=try JSONDecoder().decode(PsfRestorationReport.self,from:Data(output.standardOutput.utf8))
         guard value.isValid,URL(fileURLWithPath:value.directory).standardizedFileURL==directory.standardizedFileURL else {throw ProcessingServiceError.invalidReport(command:"psf-restoration-inspect")}
@@ -32,10 +32,12 @@ extension PsfMeasurementSession {
     func restore(output:URL,using service:any ProcessingService) async throws -> URL {
         guard canRestore,let report else {throw ProcessingServiceError.invalidArguments("Measure or save the current PSF selection before restoring its channel.")}
         let measurement=URL(fileURLWithPath:report.directory).appendingPathComponent("recipe.txt")
-        _ = try await service.runCLI(arguments:["psf-restore","--measurement",measurement.path,"--output-dir",output.path,
-            "--iterations",String(restoreIterations),"--amount",String(restoreAmount),"--pedestal",String(restorePedestal),
-            "--noise-sigma",String(restoreNoise),"--protect-above",String(restoreProtect),"--spatial-mode",restoreSpatialMode,
-            "--noise-model",restoreNoiseModel,"--electrons-per-unit",String(restoreGain),"--read-noise-electrons",String(restoreReadNoise)])
+        _ = try await service.execute(
+            .restorePSF(measurement: measurement, output: output, iterations: restoreIterations, amount: restoreAmount,
+                        pedestal: restorePedestal, noise: restoreNoise, protect: restoreProtect,
+                        spatialMode: restoreSpatialMode, noiseModel: restoreNoiseModel,
+                        gain: restoreGain, readNoise: restoreReadNoise)
+        )
         try Task.checkCancellation()
         restoration=try await inspectRestoration(output,using:service)
         return output.appendingPathComponent("restored.fits")

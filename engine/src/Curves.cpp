@@ -1,9 +1,7 @@
 #include "photonstack/ParallelRanges.hpp"
 #include "photonstack/Curves.hpp"
-#ifdef __APPLE__
-#include "MetalCompute.hpp"
+#include "Platform/Accelerator.hpp"
 #include "photonstack/StageProfile.hpp"
-#endif
 
 #include <algorithm>
 #include <array>
@@ -171,33 +169,33 @@ CurvesResult Curves::apply(const ImageBuffer& image, const CurvesOptions& option
     if (!validCurveChannel(options.channel)) {
         return curvesError("ArgumentInvalid", "Unsupported curve channel");
     }
-#ifdef __APPLE__
-    if ((options.preferMetal || detail::currentStage.preferMetal) && image.channels == 4 &&
-        image.pixelCount() >= 1048576 && image.pixelCount() <= UINT32_MAX &&
-        options.channel != CurveChannel::Luminance && !options.preserveLuminanceGamut) {
-        // The LUT kernel also validates covered samples. Avoid a serial full
-        // image scan before dispatch; failed validation uses the scalar path
-        // below, retaining the public error precedence and masked-pixel rules.
-        auto points = options.points;
-        const bool finite = std::all_of(points.begin(), points.end(), [](const auto& p) {
-            return std::isfinite(p.input) && std::isfinite(p.output) && p.input >= 0 && p.input <= 1 &&
-                   p.output >= 0 && p.output <= 1;
-        });
-        if (finite) {
-            std::sort(points.begin(), points.end(), [](const auto& a, const auto& b) { return a.input < b.input; });
-            const bool unique = std::adjacent_find(points.begin(), points.end(), [](const auto& a, const auto& b) {
-                return std::fabs(a.input - b.input) < 1.e-6F;
-            }) == points.end();
-            if (unique) {
-                PreparedCurve curve{.points = points, .tangents = curveTangents(points)};
-                curve.lookup = buildCurveLookup(curve);
-                ImageBuffer output;
-                if (detail::metalCurveLUT(image, curve.lookup, unsigned(options.channel), options.preserveAlpha, output))
-                    return {true, std::move(output), {}, {}};
+    if constexpr (detail::accelerator.curveLUT.invoke != nullptr) {
+        if ((options.preferMetal || detail::currentStage.preferMetal) && image.channels == 4 &&
+            runtime::ComputePolicy::image(image.pixelCount(), 1048576) &&
+            options.channel != CurveChannel::Luminance && !options.preserveLuminanceGamut) {
+            // The LUT kernel also validates covered samples. Avoid a serial full
+            // image scan before dispatch; failed validation uses the scalar path
+            // below, retaining the public error precedence and masked-pixel rules.
+            auto points = options.points;
+            const bool finite = std::all_of(points.begin(), points.end(), [](const auto& p) {
+                return std::isfinite(p.input) && std::isfinite(p.output) && p.input >= 0 && p.input <= 1 &&
+                       p.output >= 0 && p.output <= 1;
+            });
+            if (finite) {
+                std::sort(points.begin(), points.end(), [](const auto& a, const auto& b) { return a.input < b.input; });
+                const bool unique = std::adjacent_find(points.begin(), points.end(), [](const auto& a, const auto& b) {
+                    return std::fabs(a.input - b.input) < 1.e-6F;
+                }) == points.end();
+                if (unique) {
+                    PreparedCurve curve{.points = points, .tangents = curveTangents(points)};
+                    curve.lookup = buildCurveLookup(curve);
+                    ImageBuffer output;
+                    if (detail::accelerator.curveLUT(image, curve.lookup, unsigned(options.channel), options.preserveAlpha, output))
+                        return {true, std::move(output), {}, {}};
+                }
             }
         }
     }
-#endif
     if (options.preserveAlpha) {
         if (detail::imageHasInvalidCoveredColor(image)) {
             return curvesError("ImageBufferInvalid", "Input image contains non-finite visible color samples");

@@ -1,4 +1,69 @@
+# Portable mode uses the production FITS and CPU paths without Apple imaging or GPU SDKs.
+set(PHOTONSTACK_PORTABLE_SOURCES
+  src/DeepSkyExecutionPlan.cpp
+  src/GeneralizedStretch.cpp
+  src/Histogram.cpp
+  src/NoiseReducer.cpp
+  src/StageProfile.cpp
+  src/WorkerPool.cpp
+  src/Storage/FrameTileReader.cpp
+  src/Storage/PackedFrame.cpp
+  src/Platform/ExclusiveRename.cpp
+  src/Platform/System.cpp
+  src/ProcessingTask.cpp
+  src/Platform/Paths.cpp
+  src/Platform/RasterBackend.cpp
+  src/Platform/RasterMetadata.cpp
+  src/FileDigest.cpp
+  src/ImageCodec.cpp
+  src/ImageExport.cpp
+  src/ImageInspector.cpp
+  src/RawCodec.cpp
+  src/FitsCodec.cpp
+  src/SkyProjection.cpp
+  src/CalibrationMetadata.cpp
+  src/CfaCalibration.cpp
+  src/DemosaicMenon.cpp
+  src/DemosaicRatio.cpp
+  src/DemosaicStarGuard.cpp
+  src/RegisteredFits.cpp
+  src/SensorMasterBuilder.cpp
+  src/SensorCalibration.cpp
+  src/SensorQuality.cpp
+  src/StarCentroid.cpp
+  src/StarDetector.cpp
+  src/Curves.cpp
+  src/Calibrator.cpp
+)
+
+function(photonstack_link_platform target)
+  if(WIN32)
+    target_link_libraries(${target} PRIVATE bcrypt advapi32 psapi)
+    target_compile_definitions(${target} PRIVATE _WIN32_WINNT=0x0A00)
+    if(MSVC)
+      target_compile_options(${target} PRIVATE /utf-8)
+    endif()
+  elseif(NOT APPLE)
+    find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+    target_link_libraries(${target} PRIVATE OpenSSL::Crypto)
+  endif()
+endfunction()
+
+if(PHOTONSTACK_PORTABLE_ONLY)
+  add_library(photonstack_portable STATIC ${PHOTONSTACK_PORTABLE_SOURCES})
+  find_package(Threads REQUIRED)
+  target_link_libraries(photonstack_portable PUBLIC Threads::Threads)
+  target_include_directories(photonstack_portable PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_compile_definitions(photonstack_portable PUBLIC PHOTONSTACK_CPU_ONLY=1)
+  photonstack_link_platform(photonstack_portable)
+  return()
+endif()
+
 add_library(photonstack_engine STATIC
+  ${PHOTONSTACK_PORTABLE_SOURCES}
+  src/Platform/SystemRaster.cpp
+  src/Platform/RasterIO.cpp
+  src/Platform/RawBackend.cpp
   src/AstroDevelop.cpp
   src/AstrometricValidation.cpp
   src/SkyAnnotation.cpp
@@ -9,7 +74,6 @@ add_library(photonstack_engine STATIC
   src/LinearMatch.cpp
   src/PsfMeasurement.cpp
   src/MeasuredDeconvolution.cpp
-  src/GeneralizedStretch.cpp
   src/ChannelComposer.cpp
   src/ChannelAlignment.cpp
   src/ArtifactTrailRemover.cpp
@@ -19,42 +83,27 @@ add_library(photonstack_engine STATIC
   src/BackgroundPolynomial.cpp
   src/BackgroundSamples.cpp
   src/BackgroundRBF.cpp
-  src/Calibrator.cpp
-  src/CfaCalibration.cpp
   src/CfaDrizzle.cpp
   src/DeepSkyDrizzle.cpp
   src/CloudRemoval.cpp
   src/ComaReducer.cpp
   src/ColorAdjuster.cpp
-  src/Curves.cpp
-  src/DemosaicMenon.cpp
-  src/DemosaicRatio.cpp
-  src/DemosaicStarGuard.cpp
   src/DisplayGridReducer.cpp
   src/Deconvolution.cpp
   src/DrizzleStacker.cpp
   src/FitsNumericTable.cpp
   src/SerSequence.cpp
-  src/FitsCodec.cpp
-  src/CalibrationMetadata.cpp
-  src/SensorMasterBuilder.cpp
-  src/SensorCalibration.cpp
-  src/SensorQuality.cpp
-  src/FileDigest.cpp
   src/FrameQualityAnalyzer.cpp
   src/SequenceQualityAnalyzer.cpp
   src/SensorPatternBuilder.cpp
   src/DeepSkyAnalysisCache.cpp
   src/DeepSkyWorkflow.cpp
+  src/DeepSkyFinish.cpp
   src/DeepSkyRecipe.cpp
   src/FrameNormalizer.cpp
   src/FrequencyCoadd.cpp
-  src/Histogram.cpp
-  src/ImageCodec.cpp
-  src/ImageInspector.cpp
   src/ImageResizer.cpp
   src/LocalContrast.cpp
-  src/RawCodec.cpp
   src/Registration.cpp
   src/Registration/TransformFit.cpp
   src/Registration/WideFieldFit.cpp
@@ -63,14 +112,8 @@ add_library(photonstack_engine STATIC
   src/Registration/Resampler.cpp
   src/ReconstructionProtection.cpp
   src/ScientificDisplayBridge.cpp
-  src/StageProfile.cpp
-  src/WorkerPool.cpp
-  src/Storage/FrameTileReader.cpp
-  src/Storage/PackedFrame.cpp
   src/Stacker.cpp
   src/Integration/RobustTile.cpp
-  src/StarDetector.cpp
-  src/StarCentroid.cpp
   src/StarColorCalibrator.cpp
   src/StarColorCleanup.cpp
   src/StarMask.cpp
@@ -82,8 +125,6 @@ add_library(photonstack_engine STATIC
   src/MosaicBuilder.cpp
   src/MosaicDiagnostics.cpp
   src/MosaicBackgroundMatch.cpp
-  src/SkyProjection.cpp
-  src/NoiseReducer.cpp
   src/NonlocalDenoiser.cpp
   src/MultiscaleDenoiser.cpp
   src/PhotonStackBridge.cpp
@@ -95,9 +136,23 @@ add_library(photonstack_engine STATIC
 if(APPLE)
   target_sources(photonstack_engine PRIVATE src/AppleRawDecoder.mm src/MetalCompute.mm)
   target_compile_options(photonstack_engine PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
-else()
-  find_package(OpenSSL REQUIRED COMPONENTS Crypto)
-  target_link_libraries(photonstack_engine PRIVATE OpenSSL::Crypto)
+endif()
+photonstack_link_platform(photonstack_engine)
+
+# The Apple build always uses ImageIO and Core Image. Only the full CPU
+# worker depends on external raster libraries, supplied by the host.
+if(NOT APPLE)
+  find_package(PNG REQUIRED)
+  find_package(JPEG REQUIRED)
+  find_package(TIFF REQUIRED)
+  find_path(LCMS2_INCLUDE_DIR lcms2.h REQUIRED)
+  find_library(LCMS2_LIBRARY NAMES lcms2 REQUIRED)
+  find_path(LIBRAW_INCLUDE_DIR libraw/libraw.h REQUIRED)
+  find_library(LIBRAW_LIBRARY NAMES raw_r raw libraw REQUIRED)
+  target_include_directories(photonstack_engine PRIVATE ${LCMS2_INCLUDE_DIR} ${LIBRAW_INCLUDE_DIR})
+  target_link_libraries(photonstack_engine PRIVATE PNG::PNG JPEG::JPEG TIFF::TIFF
+    ${LCMS2_LIBRARY} ${LIBRAW_LIBRARY})
+  target_compile_definitions(photonstack_engine PUBLIC PHOTONSTACK_SYSTEM_RASTER=1)
 endif()
 
 target_include_directories(photonstack_engine
@@ -108,7 +163,7 @@ target_include_directories(photonstack_engine
 target_compile_features(photonstack_engine PUBLIC cxx_std_20)
 
 find_package(Threads REQUIRED)
-target_link_libraries(photonstack_engine PUBLIC Threads::Threads)
+target_link_libraries(photonstack_engine PUBLIC Threads::Threads PRIVATE photonstack_workflow)
 
 # Reconfiguring updates provenance, but only Version.hpp consumers need to
 # recompile. Keep the analysis cache fingerprint independent of this header.
@@ -135,17 +190,11 @@ else()
   target_compile_options(photonstack_engine PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-# Bind disposable analysis caches to all engine implementation bytes and build
-# settings, including uncommitted changes. Reconfigure when any owner changes.
-file(GLOB_RECURSE PHOTONSTACK_ANALYSIS_SOURCES CONFIGURE_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/*" "${CMAKE_CURRENT_SOURCE_DIR}/include/*")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PHOTONSTACK_ANALYSIS_SOURCES})
-set(PHOTONSTACK_ANALYSIS_ID "${CMAKE_SYSTEM_NAME};${CMAKE_SYSTEM_VERSION};${CMAKE_SYSTEM_PROCESSOR};${CMAKE_CXX_COMPILER_ID};${CMAKE_CXX_COMPILER_VERSION};${CMAKE_BUILD_TYPE};${CMAKE_CXX_FLAGS};${PHOTONSTACK_GIT_COMMIT};${PHOTONSTACK_BUILD_DATE}")
-foreach(PHOTONSTACK_ANALYSIS_SOURCE IN LISTS PHOTONSTACK_ANALYSIS_SOURCES)
-  file(SHA256 "${PHOTONSTACK_ANALYSIS_SOURCE}" PHOTONSTACK_ANALYSIS_SHA)
-  string(APPEND PHOTONSTACK_ANALYSIS_ID "${PHOTONSTACK_ANALYSIS_SHA}")
-endforeach()
-string(SHA256 PHOTONSTACK_ANALYSIS_ID "${PHOTONSTACK_ANALYSIS_ID}")
-# With the Makefiles generator even source-specific definitions are emitted
-# in the target-wide flags.make. Keep this changing hash out of that file.
-configure_file(AnalysisIdentity.hpp.in generated/photonstack/AnalysisIdentity.hpp @ONLY)
+include(AnalysisIdentity.cmake)
+photonstack_analysis_identity(photonstack_engine)
+
+# Compare evaluated build inputs, including target_sources and conditional lists.
+if(APPLE AND PHOTONSTACK_BUILD_TESTS)
+  file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/engine-sources-$<CONFIG>.txt"
+    CONTENT "$<JOIN:$<TARGET_PROPERTY:photonstack_engine,SOURCES>,\n>\n")
+endif()

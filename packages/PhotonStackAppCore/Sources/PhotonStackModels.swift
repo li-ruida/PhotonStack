@@ -182,7 +182,8 @@ public struct PhotonStackProject: Identifiable, Codable, Equatable, Sendable {
     }
 
     public static func assetIdentityPath(for url: URL) -> String {
-        url.standardizedFileURL.resolvingSymlinksInPath().path
+        if ProjectResourcePath.isForeign(url) { return ProjectResourcePath(url)?.key ?? url.absoluteString }
+        return url.standardizedFileURL.resolvingSymlinksInPath().path
     }
 
     private var lightAssetIDs: [UUID] {
@@ -492,7 +493,7 @@ public struct PhotonStackProject: Identifiable, Codable, Equatable, Sendable {
             return false
         }
 
-        let oldPath = oldURL.path
+        let oldPath = ProjectResourcePath.storedPath(oldURL)
         let replacementPath = replacementURL.path
         let oldName = oldURL.lastPathComponent
         let replacementName = replacementURL.lastPathComponent
@@ -503,7 +504,7 @@ public struct PhotonStackProject: Identifiable, Codable, Equatable, Sendable {
         if deepSkySettings?.lastReport != nil {
             let digests = recoverySourceDigests
             for index in assets.indices {
-                assets[index].recoverySHA256 = digests[assets[index].originalURL.path]
+                assets[index].recoverySHA256 = digests[ProjectResourcePath.storedPath(assets[index].originalURL)]
             }
         }
         for index in assets.indices {
@@ -624,12 +625,16 @@ public struct PhotonStackProject: Identifiable, Codable, Equatable, Sendable {
             return digest.lowercased()
         }
         for asset in assets {
-            if let hash = validated(asset.recoverySHA256) { hashes[asset.originalURL.path] = hash }
+            if let hash = validated(asset.recoverySHA256) { hashes[ProjectResourcePath.storedPath(asset.originalURL)] = hash }
         }
         // A newer report supersedes saved evidence for that exact input,
         // including when it no longer supplies a digest.
         for frame in deepSkySettings?.lastReport?.frames ?? [] {
-            hashes[frame.input] = validated(frame.sha256)
+            if let reference = ProjectResourcePath(frame.input), reference.isWindows {
+                hashes[reference.key] = validated(frame.sha256)
+            } else {
+                hashes[frame.input] = validated(frame.sha256)
+            }
         }
         return hashes
     }
@@ -679,8 +684,12 @@ public struct PhotonStackProject: Identifiable, Codable, Equatable, Sendable {
         return updated.mapValues { value in
             if storedPath(value, references: oldPath) { return replacementPath }
             var recipe = DeepSkySettings.replacingPath(inRecipe: value, oldPath: oldPath, newPath: replacementPath)
+            if let reference = ProjectResourcePath(oldPath), reference.isWindows {
+                recipe = DeepSkySettings.replacingPath(inRecipe: recipe,
+                    oldPath: reference.key.replacingOccurrences(of: "/", with: "\\"), newPath: replacementPath)
+            }
             recipe = DeepSkySettings.replacingPath(inRecipe: recipe,
-                oldPath: assetIdentityPath(for: URL(fileURLWithPath: oldPath)), newPath: replacementPath)
+                oldPath: ProjectResourcePath.identity(oldPath) ?? oldPath, newPath: replacementPath)
             return recipe
         }
     }
@@ -690,18 +699,12 @@ public struct PhotonStackProject: Identifiable, Codable, Equatable, Sendable {
     }
 
     private static func storedPath(_ value: String, references path: String) -> Bool {
-        guard value.hasPrefix("/"), path.hasPrefix("/") else {
-            return false
-        }
-        return assetIdentityPath(for: URL(fileURLWithPath: value)) ==
-            assetIdentityPath(for: URL(fileURLWithPath: path))
+        guard let candidate = ProjectResourcePath.identity(value) else { return false }
+        return candidate == ProjectResourcePath.identity(path)
     }
 
     private static func insertStoredPath(_ path: String, into paths: inout Set<String>) {
-        guard path.hasPrefix("/") else {
-            return
-        }
-        paths.insert(assetIdentityPath(for: URL(fileURLWithPath: path)))
+        if let key = ProjectResourcePath.identity(path) { paths.insert(key) }
     }
 
     private static func pathSet(_ paths: Set<String>, contains url: URL) -> Bool {
@@ -709,10 +712,7 @@ public struct PhotonStackProject: Identifiable, Codable, Equatable, Sendable {
     }
 
     private static func pathSet(_ paths: Set<String>, containsStoredPath path: String) -> Bool {
-        guard path.hasPrefix("/") else {
-            return false
-        }
-        return paths.contains(assetIdentityPath(for: URL(fileURLWithPath: path)))
+        ProjectResourcePath.identity(path).map(paths.contains) ?? false
     }
 
     private static func refreshSourceSequenceSummary(_ artifact: inout ProcessingArtifact) {

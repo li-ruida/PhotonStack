@@ -6,6 +6,7 @@ struct ChannelMaster: Identifiable, Equatable {
     var name: String
     var path = "" { didSet { if oldValue != path { batchDigest = nil } } }
     var batchDigest: String? = nil
+    var binding: ImageWorkerRequest.Master { .init(name: name, path: path) }
 }
 enum ChannelPreset: String, CaseIterable {
     case hoo = "HOO", sho = "SHO", rgb = "RGB", lrgb = "LRGB", custom = "Custom"
@@ -61,12 +62,10 @@ struct ChannelCompositionReport: Decodable {
         expressions = preset.expressions
         masters = preset.symbols.map { symbol in masters.first(where: { $0.name == symbol }) ?? ChannelMaster(name: symbol) }
     }
-    func arguments(output: URL) throws -> [String] {
+    func arguments(output: URL) throws -> [String] { try request(output: output).arguments }
+    private func request(output: URL) throws -> ImageWorkerRequest {
         guard canCompose else { throw ProcessingServiceError.invalidArguments("Choose aligned mono masters and three channel expressions.") }
-        var args = ["channel-compose", "--aligned", "--output-dir", output.path]
-        for input in masters { args += ["--input", input.name + "=" + input.path] }
-        for (channel, expression) in zip(["--red", "--green", "--blue"], expressions) { args += [channel, expression] }
-        return args
+        return .compose(masters: masters.map(\.binding), expressions: expressions, output: output)
     }
     private func decode(_ text: String, directory: URL) throws -> ChannelCompositionReport {
         let result = try JSONDecoder().decode(ChannelCompositionReport.self, from: Data(text.utf8))
@@ -76,7 +75,7 @@ struct ChannelCompositionReport: Decodable {
         return result
     }
     private func inspect(_ directory: URL, using service: any ProcessingService) async throws -> ChannelCompositionReport {
-        let result = try await service.runCLI(arguments: ["channel-inspect", "--recipe", directory.appendingPathComponent("recipe.txt").path])
+        let result = try await service.execute(.inspect(.channels, directory: directory))
         try Task.checkCancellation()
         return try decode(result.standardOutput, directory: directory)
     }
@@ -96,7 +95,7 @@ struct ChannelCompositionReport: Decodable {
         let input = masters
         try await Self.verifyBatchInputs(input)
         guard input == masters, canCompose else { throw CancellationError() }
-        let result = try await service.runCLI(arguments: arguments(output: output))
+        let result = try await service.execute(request(output: output))
         try await Self.verifyBatchInputs(input)
         try Task.checkCancellation()
         let run = try decode(result.standardOutput, directory: output)

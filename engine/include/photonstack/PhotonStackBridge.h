@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ProcessingTask.h"
 #include <stddef.h>
 #include <stdint.h>
 

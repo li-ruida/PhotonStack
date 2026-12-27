@@ -63,7 +63,7 @@ struct PsfMeasurementReport: Decodable {
     }
     func choose(_ url:URL) {source=url.path;report=nil;excluded=[];restoration=nil}
     private func inspect(_ directory:URL,using service:any ProcessingService) async throws -> PsfMeasurementReport {
-        let result=try await service.runCLI(arguments:["psf-inspect","--recipe",directory.appendingPathComponent("recipe.txt").path])
+        let result=try await service.execute(.inspect(.psf, directory: directory))
         try Task.checkCancellation()
         let value=try JSONDecoder().decode(PsfMeasurementReport.self,from:Data(result.standardOutput.utf8))
         guard value.isValid,URL(fileURLWithPath:value.directory).standardizedFileURL==directory.standardizedFileURL else {throw ProcessingServiceError.invalidReport(command:"psf-inspect")}
@@ -78,13 +78,15 @@ struct PsfMeasurementReport: Decodable {
     }
     func measure(output:URL,using service:any ProcessingService) async throws -> URL {
         guard canMeasure else {throw ProcessingServiceError.invalidArguments("Choose a linear FITS master and valid PSF options.")}
-        var args=["psf-measure","--input",source,"--channel",channel,"--sigma",String(sigma),"--saturation",String(saturation),"--output-dir",output.path]
+        let input = source, selectedChannel = channel, threshold = sigma, limit = saturation
+        let expected = report?.sha
         if let report {
-            _ = try await inspect(URL(fileURLWithPath:report.directory),using:service)
-            args += ["--expected-sha",report.sha]
+            _ = try await inspect(URL(fileURLWithPath: report.directory), using: service)
         }
-        if !excluded.isEmpty {args += ["--exclude",excluded.sorted().map(String.init).joined(separator:",")]}
-        _ = try await service.runCLI(arguments:args)
+        _ = try await service.execute(
+            .measurePSF(source: input, channel: selectedChannel, sigma: threshold, saturation: limit,
+                        output: output, expectedSHA: expected, excluded: excluded)
+        )
         try Task.checkCancellation()
         return try await open(output,using:service)
     }

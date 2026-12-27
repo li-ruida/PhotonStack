@@ -102,43 +102,15 @@ extension PhotonStackWorkspaceModel {
         includeEditGraph: Bool = true,
         replayFingerprint: String? = nil
     ) -> URL {
-        let parameterText = parameters
-            .map { "\($0.key)=\($0.value)" }
-            .sorted()
-            .joined(separator: "|")
-        var keyParts = [
-            "schema=\(previewCacheSchemaVersion)",
-            "build=\(cacheBuildIdentity)",
-            "project=\(project.id.uuidString)",
-            "prefix=\(prefix)",
-            "input=\(input.path)",
-            "source=\(fileSignature(input))",
-            "parameters=\(parameterText)",
-        ]
-        if let replayFingerprint {
-            keyParts.append("lineage=\(replayFingerprint)")
-            keyParts.append("backend=\(computeBackend.rawValue)")
-        } else if includeEditGraph {
-            keyParts.append("editGraph=\(editGraphCacheSignature(project.editGraph))")
-        }
-        let key = keyParts.joined(separator: "|")
-        let digest = stableDigest(key)
+        let digest = PreviewCacheKey.digest(
+            schema: previewCacheSchemaVersion, build: cacheBuildIdentity, projectID: project.id, prefix: prefix,
+            inputPath: input.path, inputSignature: fileSignature(input), parameters: parameters,
+            editGraph: includeEditGraph ? project.editGraph : nil,
+            replayFingerprint: replayFingerprint, backend: computeBackend.rawValue
+        )
         return previewDirectory
             .appendingPathComponent("cache-\(prefix)-\(digest)")
             .appendingPathExtension(pathExtension)
-    }
-
-    private func editGraphCacheSignature(_ editGraph: EditGraph) -> String {
-        let text = editGraph.operations.map { operation in
-            let parameters = operation.parameters
-                .filter { $0.key != "output" }
-                .map { "\($0.key)=\($0.value)" }
-                .sorted()
-                .joined(separator: ",")
-            return "\(operation.id.uuidString):\(operation.kind.rawValue):\(operation.isEnabled):\(parameters)"
-        }
-        .joined(separator: ";")
-        return stableDigest(text)
     }
 
     func fileSignature(_ url: URL) -> String {
@@ -254,11 +226,6 @@ extension PhotonStackWorkspaceModel {
     }
 
     func stableDigest(_ text: String) -> String {
-        var hash: UInt64 = 14_695_981_039_346_656_037
-        for byte in text.utf8 {
-            hash ^= UInt64(byte)
-            hash &*= 1_099_511_628_211
-        }
-        return String(hash, radix: 16)
+        PreviewCacheKey.stableDigest(text)
     }
 }

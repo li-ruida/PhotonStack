@@ -39,7 +39,7 @@ struct LinearMatchReport: Decodable {
             low.isFinite && high.isFinite && low >= 0 && high <= 1 && high-low >= 0.1
     }
     private func inspect(_ directory: URL, using service: any ProcessingService) async throws -> LinearMatchReport {
-        let result = try await service.runCLI(arguments: ["channel-match-inspect","--recipe",directory.appendingPathComponent("recipe.txt").path])
+        let result = try await service.execute(.inspect(.match, directory: directory))
         try Task.checkCancellation()
         let value = try JSONDecoder().decode(LinearMatchReport.self,from:Data(result.standardOutput.utf8))
         guard value.isValid, URL(fileURLWithPath:value.directory).standardizedFileURL == directory.standardizedFileURL else {
@@ -62,7 +62,9 @@ struct LinearMatchReport: Decodable {
             _ = try await composition.verifiedOutput("RGB.fits",using:service)
         }
         try await ChannelCompositionSession.verifyBatchInputs([ref, input])
-        _ = try await service.runCLI(arguments:["channel-match","--aligned","--reference",ref.name+"="+ref.path,"--input",input.name+"="+input.path,"--low",String(low),"--high",String(high),"--output-dir",output.path])
+        _ = try await service.execute(
+            .match(reference: ref.binding, input: input.binding, low: low, high: high, output: output)
+        )
         try await ChannelCompositionSession.verifyBatchInputs([ref, input])
         try Task.checkCancellation()
         let image = try await open(output,using:service)
@@ -75,7 +77,9 @@ struct LinearMatchReport: Decodable {
     }
     func replay(output: URL, using service: any ProcessingService) async throws -> URL {
         guard let report else { throw ProcessingServiceError.invalidArguments("Open an intensity recipe first.") }
-        _ = try await service.runCLI(arguments:["channel-match-replay","--recipe",URL(fileURLWithPath:report.directory).appendingPathComponent("recipe.txt").path,"--output-dir",output.path])
+        _ = try await service.execute(
+            .replay(.match, directory: URL(fileURLWithPath: report.directory), output: output)
+        )
         return try await open(output,using:service)
     }
     func restorePair(into composition: ChannelCompositionSession, using service: any ProcessingService) async throws -> URL {

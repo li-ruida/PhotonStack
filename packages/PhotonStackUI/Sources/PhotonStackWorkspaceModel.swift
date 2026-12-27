@@ -117,100 +117,6 @@ private final class NotificationObserverToken: @unchecked Sendable {
     }
 }
 
-enum EditOperationParameterEditor: Equatable {
-    case decimal(ClosedRange<Double>)
-    case integer(ClosedRange<Int>)
-    case toggle
-    case options([String])
-    case text
-}
-
-struct EditableEditOperationParameter: Identifiable, Equatable {
-    var id: String { key }
-
-    let key: String
-    let value: String
-    let editor: EditOperationParameterEditor
-}
-
-enum EditOperationParameterRule {
-    case decimal(ClosedRange<Double>)
-    case integer(ClosedRange<Int>)
-    case toggle
-    case options([String])
-    case aspectRatio
-    case curvePoints
-
-    var editor: EditOperationParameterEditor {
-        switch self {
-        case let .decimal(range):
-            return .decimal(range)
-        case let .integer(range):
-            return .integer(range)
-        case .toggle:
-            return .toggle
-        case let .options(values):
-            return .options(values)
-        case .aspectRatio, .curvePoints:
-            return .text
-        }
-    }
-
-    func normalizedValue(_ value: String) -> String? {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch self {
-        case let .decimal(range):
-            guard let number = Double(trimmed), number.isFinite, range.contains(number) else {
-                return nil
-            }
-            return String(number)
-        case let .integer(range):
-            guard let number = Int(trimmed), range.contains(number) else {
-                return nil
-            }
-            return String(number)
-        case .toggle:
-            switch trimmed.lowercased() {
-            case "true", "1", "yes", "on":
-                return "true"
-            case "false", "0", "no", "off":
-                return "false"
-            default:
-                return nil
-            }
-        case let .options(values):
-            return values.contains(trimmed) ? trimmed : nil
-        case .aspectRatio:
-            let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
-            guard parts.count == 2,
-                  let width = Double(parts[0]), width.isFinite, width > 0,
-                  let height = Double(parts[1]), height.isFinite, height > 0
-            else {
-                return nil
-            }
-            return trimmed
-        case .curvePoints:
-            let rawPoints = trimmed.split(separator: ",", omittingEmptySubsequences: false)
-            guard rawPoints.count >= 2 else {
-                return nil
-            }
-            var previousInput = -Double.infinity
-            for rawPoint in rawPoints {
-                let parts = rawPoint.split(separator: ":", omittingEmptySubsequences: false)
-                guard parts.count == 2,
-                      let input = Double(parts[0]), input.isFinite, (0...1).contains(input),
-                      let output = Double(parts[1]), output.isFinite, (0...1).contains(output),
-                      input > previousInput
-                else {
-                    return nil
-                }
-                previousInput = input
-            }
-            return trimmed
-        }
-    }
-}
-
 @MainActor
 public final class PhotonStackWorkspaceModel: ObservableObject {
     let scene = WorkspaceSceneCoordinator()
@@ -829,7 +735,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
         switch canvasMode {
         case .sourcePreview:
             if let currentInputURL, inputFileExists(currentInputURL) { return true }
-            guard canReplayFullResolutionForExport, let plan = fullResolutionExportReplayPlan() else { return false }
+            guard let plan = exportReplayPlan() else { return false }
             return inputFileExists(plan.input)
         case .layerComposite:
             let visibleLayers = visiblePreviewLayers
@@ -850,8 +756,7 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     var exportBlockingWorkspaceSourceName: String? {
         switch canvasMode {
         case .sourcePreview:
-            if canReplayFullResolutionForExport,
-               let replayPlan = fullResolutionExportReplayPlan(),
+            if let replayPlan = exportReplayPlan(),
                inputFileExists(replayPlan.input) {
                 return nil
             }
@@ -917,183 +822,13 @@ public final class PhotonStackWorkspaceModel: ObservableObject {
     }
 
     private func exportRequiredAssetIDs() -> Set<PhotonStackAsset.ID> {
-        var traversal = ExportDependencyTraversal()
-        let visibleLayers = visiblePreviewLayers
         if canvasMode == .layerComposite {
-            if visibleLayers.isEmpty {
-                if let sourceLayer = emptyLayerStackSourceLayer {
-                    collectExportDependencies(from: sourceLayer, traversal: &traversal)
-                }
-            } else {
-                for layer in visibleLayers {
-                    collectExportDependencies(from: layer, traversal: &traversal)
-                }
-            }
-        } else if let plan = fullResolutionExportReplayPlan() {
-            collectExportDependency(at: plan.input, traversal: &traversal)
-            for operation in plan.operations {
-                collectExportDependencies(from: operation, traversal: &traversal)
-            }
-        } else if let currentInputURL {
-            collectExportDependency(at: currentInputURL, traversal: &traversal)
-        } else if let selectedAsset {
-            traversal.assetIDs.insert(selectedAsset.id)
+            let visible = visiblePreviewLayers
+            let layers = visible.isEmpty ? [emptyLayerStackSourceLayer].compactMap { $0 } : visible
+            return replayPlanner.dependencies(for: .layers(layers)).assetIDs
         }
-        return traversal.assetIDs
-    }
-
-    private func collectExportDependencies(
-        from layer: ProcessingLayer,
-        traversal: inout ExportDependencyTraversal
-    ) {
-        guard traversal.layerIDs.insert(layer.id).inserted else {
-            return
-        }
-        if let inputURL = layer.inputURL {
-            collectExportDependency(at: inputURL, traversal: &traversal)
-        }
-        collectExportDependencies(from: layer.parameters, traversal: &traversal)
-        if let sourceArtifactID = layer.sourceArtifactID {
-            collectExportDependencies(fromArtifactID: sourceArtifactID, traversal: &traversal)
-        }
-        if let maskArtifactID = layer.maskArtifactID {
-            collectExportDependencies(fromArtifactID: maskArtifactID, traversal: &traversal)
-        }
-        guard let operation = editOperation(for: layer) else {
-            return
-        }
-        collectExportDependencies(from: operation, traversal: &traversal)
-        if let plan = editGraphReplayPlan(
-            finalOperationID: operation.id,
-            finalOperationIsEligible: { _ in true }
-        ) {
-            collectExportDependency(at: plan.input, traversal: &traversal)
-            for operation in plan.operations {
-                collectExportDependencies(from: operation, traversal: &traversal)
-            }
-        }
-    }
-
-    private func collectExportDependencies(
-        from operation: EditOperation,
-        traversal: inout ExportDependencyTraversal
-    ) {
-        guard traversal.operationIDs.insert(operation.id).inserted else {
-            return
-        }
-        collectExportDependencies(from: operation.parameters, traversal: &traversal)
-    }
-
-    private func collectExportDependencies(
-        fromArtifactID artifactID: ProcessingArtifact.ID,
-        traversal: inout ExportDependencyTraversal
-    ) {
-        guard traversal.artifactIDs.insert(artifactID).inserted,
-              let artifact = project.artifacts.first(where: { $0.id == artifactID })
-        else {
-            return
-        }
-        for sourceArtifactID in artifact.sourceArtifactIDs {
-            collectExportDependencies(fromArtifactID: sourceArtifactID, traversal: &traversal)
-        }
-        collectExportDependencies(from: artifact.parameters, traversal: &traversal)
-        collectExportDependencies(from: artifact.metrics, traversal: &traversal)
-        for outputURL in artifact.outputURLs {
-            collectExportDependency(at: outputURL, traversal: &traversal)
-        }
-        for frame in artifact.frames {
-            collectExportDependencies(from: frame.metrics, traversal: &traversal)
-            if let sourceURL = frame.sourceURL {
-                collectExportDependency(at: sourceURL, traversal: &traversal)
-            }
-            if let outputURL = frame.outputURL {
-                collectExportDependency(at: outputURL, traversal: &traversal)
-            }
-        }
-    }
-
-    private func collectExportDependencies(
-        from parameters: [String: String],
-        traversal: inout ExportDependencyTraversal
-    ) {
-        let singleAssetIDKeys = ["assetID", "referenceID", "movingID", "sourceAssetID"]
-        let assetIDListKeys = [
-            "calibrationBiasIDs",
-            "calibrationDarkIDs",
-            "calibrationFlatIDs",
-            "calibrationLightIDs",
-            "lightIDs",
-            "movingFrameIDs",
-            "panelIDs",
-            "selectedMovingFrameIDs",
-            "sourceFrameIDs",
-            "sourceLightIDs",
-        ]
-        for key in singleAssetIDKeys {
-            if let assetID = parameters[key].flatMap(UUID.init(uuidString:)) {
-                traversal.assetIDs.insert(assetID)
-            }
-        }
-        for key in assetIDListKeys {
-            guard let value = parameters[key] else {
-                continue
-            }
-            for token in value.split(separator: ",") {
-                if let assetID = UUID(uuidString: token.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                    traversal.assetIDs.insert(assetID)
-                }
-            }
-        }
-
-        for key in ["artifactID", "sourceArtifactID", "sourceMaskID"] {
-            if let artifactID = parameters[key].flatMap(UUID.init(uuidString:)) {
-                collectExportDependencies(fromArtifactID: artifactID, traversal: &traversal)
-            }
-        }
-        for key in ["layerID", "sourceLayerID"] {
-            if let layerID = parameters[key].flatMap(UUID.init(uuidString:)),
-               let layer = project.layers.first(where: { $0.id == layerID }) {
-                collectExportDependencies(from: layer, traversal: &traversal)
-            }
-        }
-        if let operationID = parameters["operationID"].flatMap(UUID.init(uuidString:)),
-           let operation = project.editGraph.operations.first(where: { $0.id == operationID }) {
-            collectExportDependencies(from: operation, traversal: &traversal)
-        }
-
-        for path in parameters.values {
-            collectExportDependency(at: URL(fileURLWithPath: path), traversal: &traversal)
-        }
-    }
-
-    private func collectExportDependency(
-        at url: URL,
-        traversal: inout ExportDependencyTraversal
-    ) {
-        // A stack records one source path per exposure. Looking up each path
-        // by resolving every asset again made toolbar availability quadratic.
-        // Scope this index to one traversal so the next check still observes
-        // missing files, relinks and changed symlink targets.
-        if traversal.assetIdentityIndex == nil {
-            var index: [String: PhotonStackAsset.ID] = [:]
-            for asset in project.assets {
-                let path = asset.originalURL.standardizedFileURL.path
-                let identity = Self.workspaceFileIdentityPath(for: asset.originalURL)
-                traversal.pathIdentities[path] = identity
-                if index[identity] == nil { index[identity] = asset.id }
-            }
-            traversal.assetIdentityIndex = index
-        }
-        let path = url.standardizedFileURL.path
-        let identityPath: String
-        if let cached = traversal.pathIdentities[path] { identityPath = cached }
-        else {
-            identityPath = Self.workspaceFileIdentityPath(for: url)
-            traversal.pathIdentities[path] = identityPath
-        }
-        if let assetID = traversal.assetIdentityIndex?[identityPath] {
-            traversal.assetIDs.insert(assetID)
-        }
+        let plan = fullResolutionExportReplayPlan()
+        return replayPlanner.dependencies(for: .source(plan, fallback: plan == nil ? currentInputURL : nil)).assetIDs
     }
 
     public var latestJob: ProcessingJob? {
@@ -4415,20 +4150,6 @@ struct LayerAdjustmentSession {
 struct ReplayRegisteredSequence {
     let artifactID: UUID?
     let outputs: [URL]
-}
-
-private struct ExportDependencyTraversal {
-    var assetIdentityIndex: [String: PhotonStackAsset.ID]?
-    var pathIdentities: [String: String] = [:]
-    var assetIDs: Set<PhotonStackAsset.ID> = []
-    var layerIDs: Set<ProcessingLayer.ID> = []
-    var artifactIDs: Set<ProcessingArtifact.ID> = []
-    var operationIDs: Set<EditOperation.ID> = []
-}
-
-struct EditOperationBranch {
-    var operationIDs: [EditOperation.ID]
-    var rootInputPath: String?
 }
 
 final class FullResolutionLayerReplayContext {

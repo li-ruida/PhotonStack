@@ -143,14 +143,14 @@ struct TimeSeriesReport:Decodable,Sendable {
         try Task.checkCancellation()
         guard let first=configuration.frames.first else{return}
         struct Info:Decodable{var width,height,channels:Int;var format:String}
-        let response=try await service.runCLI(arguments:["inspect",first.path])
+        let response=try await service.execute(.inspectFile(first))
         let info=try JSONDecoder().decode(Info.self,from:Data(response.standardOutput.utf8))
         guard info.format=="FITS",info.width>0,info.height>0,[1,3,4].contains(info.channels) else {throw ProcessingServiceError.invalidArguments("Choose mono or RGB FITS frames.")}
         width=info.width;height=info.height
         if selectChannel {configuration.channel=info.channels==1 ? "mono":"green"}
         try FileManager.default.createDirectory(at:work,withIntermediateDirectories:true)
         let output=work.appendingPathComponent(UUID().uuidString+".tiff")
-        _ = try await service.runCLI(arguments:["review-preview","--input",first.path,"--output",output.path,"--fits-debayer","off"])
+        _ = try await service.execute(.preview(input: first, output: output, disableDebayer: true))
         try Task.checkCancellation()
         guard let loaded=NSImage(contentsOf:output) else {throw ProcessingServiceError.invalidReport(command:"review-preview")}
         image=loaded
@@ -167,7 +167,7 @@ struct TimeSeriesReport:Decodable,Sendable {
         guard !busy else {throw ProcessingServiceError.invalidArguments("Photometry is busy.")};busy=true;defer{busy=false};error=nil
         let snapshot=configuration;let text=try snapshot.recipe();try FileManager.default.createDirectory(at:work,withIntermediateDirectories:true)
         let recipe=work.appendingPathComponent(UUID().uuidString+".txt");try text.write(to:recipe,atomically:true,encoding:.utf8)
-        _ = try await service.runCLI(arguments:["time-series","--recipe",recipe.path,"--output-dir",output.path])
+        _ = try await service.execute(.timeSeries(recipe: recipe, output: output))
         let report=try await TimeSeriesReport.load(output);try Task.checkCancellation()
         try JSONEncoder().encode(snapshot).write(to:output.appendingPathComponent("session.json"),options:.atomic)
         self.report=report;directory=output

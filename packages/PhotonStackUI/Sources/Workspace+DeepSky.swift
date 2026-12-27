@@ -37,8 +37,13 @@ extension PhotonStackWorkspaceModel {
         currentProjectDirectory?.appendingPathComponent("processing", isDirectory: true) ?? previewDirectory
     }
 
-    public func inspectDeepSkyResources(recipe: String, destination: URL) async throws -> DeepSkyResourcePlan {
-        try await processingService.preflightDeepSky(recipeText: recipe, destination: destination)
+    public func inspectDeepSkyResources(recipe: String, destination: URL,
+                                        backend: DeepSkyComputeBackend? = nil) async throws -> DeepSkyResourcePlan {
+        try await processingService.preflightDeepSky(recipeText: recipe, destination: destination, backend: backend ?? computeBackend)
+    }
+
+    var deepSkyWorkers: DeepSkyWorkers {
+        DeepSkyWorkers(backend: computeBackend, analysis: analysisWorkerCount, stack: stackWorkerCount)
     }
 
     public var deepSkySettings: DeepSkySettings {
@@ -81,18 +86,7 @@ extension PhotonStackWorkspaceModel {
     public func updateDeepSkyOverrides(_ changes: [String: String]) {
         guard !isProcessing else { return }
         var settings = deepSkySettings
-        let paths = Set(lightAssets.map { PhotonStackProject.assetIdentityPath(for: $0.originalURL) })
-        let unusable = Set((settings.lastReport?.frames ?? []).filter { !$0.usable }.map {
-            PhotonStackProject.assetIdentityPath(for: URL(fileURLWithPath: $0.input))
-        })
-        for (requestedPath, value) in changes where ["auto", "keep", "reject"].contains(value) {
-            let path = PhotonStackProject.assetIdentityPath(for: URL(fileURLWithPath: requestedPath))
-            guard paths.contains(path) else { continue }
-            guard value != "keep" || !unusable.contains(path) else { continue }
-            if requestedPath != path { settings.overrides.removeValue(forKey: requestedPath) }
-            if value == "auto" { settings.overrides.removeValue(forKey: path) }
-            else { settings.overrides[path] = value }
-        }
+        settings.applyOverrides(changes, lightAssets: lightAssets)
         project.deepSkySettings = settings
         project.updatedAt = Date()
         triggerAutosave()
@@ -114,24 +108,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     func deepSkyReviewDecodeArguments(for input: URL, decode: FITSReviewDecode? = nil) -> [String] {
-        switch AssetKind.detect(from: input) {
-        case .fits:
-            return (decode ?? fitsReviewDecode).arguments
-        case .raw:
-            // The stack decodes linear sensor values before its display render.
-            return [
-                "--raw-white-balance", reviewValue("raw.white-balance", initialDefault: "camera"),
-                "--raw-temperature", reviewValue("raw.temperature", initialDefault: "6500"),
-                "--raw-tint", reviewValue("raw.tint", initialDefault: "0"),
-                "--raw-exposure-bias", reviewValue("raw.exposure", initialDefault: "0"),
-                "--raw-black-level", reviewValue("raw.black-level", initialDefault: "camera"),
-                "--raw-black-value", reviewValue("raw.manual-black", initialDefault: "0"),
-                "--raw-demosaic", reviewValue("raw.demosaic", initialDefault: "high"),
-                "--raw-linear", "on"
-            ]
-        default:
-            return []
-        }
+        ReviewDecode(input: input, fits: decode ?? fitsReviewDecode, value: reviewValue).arguments
     }
 
     func deepSkyReviewDecodeKey(for input: URL) -> String {
@@ -160,37 +137,23 @@ extension PhotonStackWorkspaceModel {
     func makeDeepSkyReviewPreview(input: URL, output: URL, mode: FITSPreviewMode = .neutral,
                                   fullPrecision: Bool = false, decode: FITSReviewDecode? = nil,
                                   trimCoverage: Bool = false, structureVersion: Int? = nil) async throws -> ProcessingCommandResult {
-        var arguments: [String]
-        let recipe = SpectralCalibrationDisplayPreview.recipe(for: input)
-        if mode.requiresSpectralRecipe && recipe == nil {
+        let request: ReviewRenderRequest
+        do {
+            request = try ReviewRenderRequest(
+                input: input, output: output, mode: mode, recipe: SpectralCalibrationDisplayPreview.recipe(for: input),
+                decode: ReviewDecode(input: input, fits: decode ?? fitsReviewDecode, value: reviewValue),
+                fullPrecision: fullPrecision, trimCoverage: trimCoverage, structureVersion: structureVersion
+            )
+        } catch ReviewRenderError.missingRecipe {
             throw ProcessingServiceError.invalidArguments(language == .simplifiedChinese
                 ? "此步骤需要独立校准的 calibrated.fits 及其完整 SPCC 结果目录。"
                 : "This step requires a calibrated.fits file with its own complete SPCC result folder.")
-        }
-        if recipe != nil && mode == .structure {
+        } catch ReviewRenderError.calibratedStructure {
             throw ProcessingServiceError.invalidArguments(language == .simplifiedChinese
                 ? "此母片已校准。请用「SPCC · 突出主体」来保留校准记录。"
                 : "Choose SPCC · Emphasize structure for this calibrated master to retain the calibration record.")
         }
-        if let recipe, mode != .spectral && mode != .spectralStructure {
-            // Keep existing saved copies on the exact transfer they used.
-            guard !trimCoverage else { throw CocoaError(.featureUnsupported) }
-            arguments = ["spcc-preview", "--recipe", recipe.path, "--output", output.path, "--full-resolution", "1"]
-        } else {
-            arguments = ["review-preview", "--input", input.path, "--output", output.path]
-                + deepSkyReviewDecodeArguments(for: input, decode: decode)
-                + (AssetKind.detect(from: input) == .fits ? ["--fits-preview", mode.rawValue] : [])
-                + (fullPrecision || mode == .spectral || mode.emphasizesStructure ? ["--preview-depth", "16"] : [])
-                + (trimCoverage ? ["--trim-coverage", "full"] : [])
-            // A new request lets the decoder preserve an already rendered
-            // FITS. Only a recorded linear structure transfer pins a version.
-            if let structureVersion, mode.emphasizesStructure {
-                arguments += ["--render-version", String(structureVersion)]
-            }
-        }
-        let result = try await processingService.runCLI(arguments: arguments)
-        try Task.checkCancellation()
-        return result
+        return try await processingService.renderReview(request)
     }
 
     public func resetDeepSkySettings() {
@@ -319,15 +282,13 @@ extension PhotonStackWorkspaceModel {
     }
 
     public var canRefinishDeepSkyMaster: Bool {
-        guard canModifyWorkspaceProducts, let previous = project.deepSkySettings?.lastReport,
-              previous.success, !previous.analysisOnly, !previous.master.isEmpty,
-              FileManager.default.fileExists(atPath: previous.master) else { return false }
-        return canReuseDeepSkyNoise(previous) && deepSkyRecipeMatch(for: previous).stack
+        guard canModifyWorkspaceProducts, let previous = project.deepSkySettings?.lastReport else { return false }
+        return DeepSkyRunPlan.canFinish(previous, stackMatches: deepSkyRecipeMatch(for: previous).stack,
+                                        independentNoise: usesIndependentNoise)
     }
 
-    private func canReuseDeepSkyNoise(_ previous: DeepSkyReport) -> Bool {
-        project.deepSkySettings?.values["denoise.noise-model"] != "independent-luminance" ||
-            (previous.noiseReferencePaths.count == 3 && previous.noiseReferencePaths.allSatisfy { FileManager.default.fileExists(atPath: $0) })
+    private var usesIndependentNoise: Bool {
+        project.deepSkySettings?.values["denoise.noise-model"] == "independent-luminance"
     }
 
     public func startRefinishDeepSkyMaster() {
@@ -337,22 +298,13 @@ extension PhotonStackWorkspaceModel {
     public func refinishDeepSkyMaster() async {
         // launch() marks a foreground task pending, so test recipe validity here
         // independently of the UI's idle-only availability check.
-        guard let previous = deepSkySettings.lastReport, previous.success, !previous.analysisOnly,
-              canReuseDeepSkyNoise(previous),
-              DeepSkyReview.sameStackRecipe(try? deepSkyRecipeText(), previous.recipe),
-              FileManager.default.fileExists(atPath: previous.master) else { return }
+        guard let previous = deepSkySettings.lastReport, let recipe = try? deepSkyRecipeText(),
+              let run = DeepSkyRunPlan.refinish(in: deepSkyWorkingDirectory, recipe: recipe, previous: previous,
+                                               independentNoise: usesIndependentNoise, buildIdentity: cacheBuildIdentity) else { return }
         await runJob(title: "Deep Sky Background & Denoise", kind: .stack) {
-            let root = self.currentProjectDirectory?.appendingPathComponent("processing", isDirectory: true) ?? self.previewDirectory
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            let directory = root.appendingPathComponent("deep-sky-finish-\(UUID().uuidString)")
-            let recipeURL = root.appendingPathComponent("recipe-\(UUID().uuidString).txt")
-            let recipe = try self.deepSkyRecipeText()
-            try recipe.write(to: recipeURL, atomically: true, encoding: .utf8)
-            defer { try? FileManager.default.removeItem(at: recipeURL) }
+            let directory = run.output
             let report = try await self.workerControls.run {
-                try await self.processingService.finishDeepSky(recipe: recipeURL,
-                    master: URL(fileURLWithPath: previous.master), outputDirectory: directory, previous: previous,
-                    buildIdentity: self.cacheBuildIdentity)
+                try await run.execute(using: self.processingService)
             }
             try Task.checkCancellation()
             var settings = self.deepSkySettings; settings.lastReport = report
@@ -373,11 +325,11 @@ extension PhotonStackWorkspaceModel {
         }
     }
 
-    public func startDeepSkyWorkflow(analyzeOnly: Bool) {
-        launch { await self.runDeepSkyWorkflow(analyzeOnly: analyzeOnly) }
+    public func startDeepSkyWorkflow(analyzeOnly: Bool, forceFresh: Bool = false) {
+        launch { await self.runDeepSkyWorkflow(analyzeOnly: analyzeOnly, forceFresh: forceFresh) }
     }
 
-    public func runDeepSkyWorkflow(analyzeOnly: Bool) async {
+    public func runDeepSkyWorkflow(analyzeOnly: Bool, forceFresh: Bool = false) async {
         let count = lightAssets.count, limit = DeepSkyLightLimit.current
         guard count <= limit else {
             errorMessage = DeepSkyLightLimit.message(count: count, limit: limit, chinese: language == .simplifiedChinese)
@@ -389,28 +341,16 @@ extension PhotonStackWorkspaceModel {
             try await self.calibrationLibrary.verifyStackProject(self.project)
             if self.deepSkySchema == nil { self.deepSkySchema = try await self.processingService.deepSkySchema() }
             let recipe = try self.deepSkyRecipeText()
-            let root = self.currentProjectDirectory?.appendingPathComponent("processing", isDirectory: true) ?? self.previewDirectory
-            let run = try await DeepSkyRunDirectory.prepare(in: root, recipe: recipe, backend: self.computeBackend,
-                previous: self.deepSkySettings.lastReport?.analysisCache)
+            let run = try await DeepSkyRunPlan.lights(analyzeOnly ? .assessment : .stack, in: self.deepSkyWorkingDirectory,
+                recipe: recipe, workers: self.deepSkyWorkers, previous: self.deepSkySettings.lastReport?.analysisCache,
+                buildIdentity: self.cacheBuildIdentity, forceFresh: forceFresh)
             try Task.checkCancellation()
             guard self.activeProgressJobID == jobID else { throw CancellationError() }
             let directory = run.output
-            let recipeURL = root.appendingPathComponent("recipe-\(UUID().uuidString).txt")
-            try recipe.write(to: recipeURL, atomically: true, encoding: .utf8)
-            defer { try? FileManager.default.removeItem(at: recipeURL) }
             let report: DeepSkyReport
             do {
                 report = try await self.workerControls.run {
-                    try await self.processingService.deepSky(
-                        recipe: recipeURL,
-                        outputDirectory: directory,
-                        analyzeOnly: analyzeOnly,
-                        analysisWorkers: self.analysisWorkerCount,
-                        stackWorkers: self.stackWorkerCount,
-                        computeBackend: self.computeBackend,
-                        buildIdentity: self.cacheBuildIdentity,
-                        analysisCache: run.candidate
-                    )
+                    try await run.execute(using: self.processingService)
                 }
             } catch {
                 try Task.checkCancellation()

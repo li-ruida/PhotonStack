@@ -3,9 +3,7 @@
 #include "photonstack/StageProfile.hpp"
 #include <atomic>
 
-#ifdef __APPLE__
-#include "MetalCompute.hpp"
-#endif
+#include "Platform/Accelerator.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -78,12 +76,20 @@ StarDetectionResult detectLuminanceBuffer(
     double standardDeviation = 0.0;
     if (options.robustStatistics) {
         std::vector<float> valid;
-        valid.reserve(luminance.size());
         bool anyCovered = false;
-        for (std::size_t i = 0; i < luminance.size(); ++i) {
-            if (!isValid(i)) continue;
-            anyCovered = true;
-            if (coverageAt(i) >= .99F) valid.push_back(luminance[i]);
+        if (coverage.empty()) {
+            // Guard luminance is usually a dense plane. Copy it in bulk
+            // and retain the same finite samples in the same order.
+            valid.assign(luminance.begin(), luminance.end());
+            std::erase_if(valid, [](float v) { return !std::isfinite(v); });
+            anyCovered = !valid.empty();
+        } else {
+            valid.reserve(luminance.size());
+            for (std::size_t i = 0; i < luminance.size(); ++i) {
+                if (!isValid(i)) continue;
+                anyCovered = true;
+                if (coverageAt(i) >= .99F) valid.push_back(luminance[i]);
+            }
         }
         if (!anyCovered) {
             return detectionError("ImageCoverageEmpty", "Star detection requires at least one valid pixel");
@@ -124,12 +130,11 @@ StarDetectionResult detectLuminanceBuffer(
         return mean + (static_cast<double>(luminance[index]) - mean) * weight;
     };
 
-    std::vector<float> peakMask;
-#ifdef __APPLE__
-    if (detail::currentStage.preferMetal && threshold > mean && luminance.size() >= 65536 &&
-        luminance.size() <= UINT32_MAX)
-        detail::metalPeakMask(luminance, std::nextafter(float(threshold), -INFINITY), peakMask);
-#endif
+    PixelStorage peakMask;
+    if constexpr (detail::accelerator.peakMask.invoke != nullptr) {
+        if (detail::currentStage.preferMetal && threshold > mean && runtime::ComputePolicy::image(luminance.size()))
+            detail::accelerator.peakMask(luminance, std::nextafter(float(threshold), -INFINITY), peakMask);
+    }
     struct RankedStar {
         Star star;
         double flux = 0.0;

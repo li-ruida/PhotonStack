@@ -12,7 +12,7 @@ extension PhotonStackWorkspaceModel {
             try FileManager.default.createDirectory(at: self.previewDirectory, withIntermediateDirectories: true)
 
             guard let replayPlan = self.previewEditGraphReplayPlan()
-                ?? self.fallbackPreviewEditGraphReplayPlan()
+                ?? self.replayPlanner.linearPreviewFallback()
             else {
                 if self.project.editGraph.operations.contains(where: \.isEnabled) == false {
                     return self.localized(.noEditOperations)
@@ -81,85 +81,12 @@ extension PhotonStackWorkspaceModel {
         }
     }
 
+    var replayPlanner: ProjectReplayPlanner {
+        ProjectReplayPlanner(project: project, selectedAsset: selectedAsset)
+    }
+
     func previewEditGraphReplayPlan() -> EditGraphReplayPlan? {
-        if let previewOperationID,
-           let plan = editGraphReplayPlan(
-               finalOperationID: previewOperationID,
-               finalOperationIsEligible: { _ in true }
-           ) {
-            return plan
-        }
-
-        var targets: [URL] = []
-        if let previewURL {
-            targets.append(previewURL)
-        }
-        if let savedPreview = project.workspaceState?.previewURL,
-           targets.contains(where: { Self.urlsReferenceSameFile($0, savedPreview) }) == false {
-            targets.append(savedPreview)
-        }
-
-        for target in targets {
-            if let plan = editGraphReplayPlan(
-                targetURL: target,
-                finalOperationIsEligible: { _ in true }
-            ) {
-                return plan
-            }
-        }
-        return nil
-    }
-
-    private func fallbackPreviewEditGraphReplayPlan() -> EditGraphReplayPlan? {
-        guard let selectedAsset else {
-            return nil
-        }
-        let enabledOperations = project.editGraph.operations.filter(\.isEnabled)
-        guard enabledOperations.isEmpty == false else {
-            return nil
-        }
-
-        func identityPath(_ path: String) -> String {
-            Self.workspaceFileIdentityPath(for: URL(fileURLWithPath: path))
-        }
-
-        var expectedInputPath: String? = Self.workspaceFileIdentityPath(for: selectedAsset.originalURL)
-        for operation in enabledOperations {
-            if operation.kind == .rawDecode,
-               let rawAssetID = operation.parameters["assetID"].flatMap(UUID.init(uuidString:)),
-               let recordedAsset = project.assets.first(where: { $0.id == rawAssetID }),
-               recordedAsset.id != selectedAsset.id {
-                    return nil
-            }
-            if let recordedInput = operation.parameters["input"],
-               let expectedInputPath,
-               identityPath(recordedInput) != expectedInputPath {
-                return nil
-            }
-            if replayOperationAdvancesMainImage(operation) {
-                expectedInputPath = operation.parameters["output"].map(identityPath)
-            }
-        }
-
-        return EditGraphReplayPlan(
-            input: selectedAsset.originalURL,
-            operations: enabledOperations,
-            anchorOperationID: enabledOperations.last?.id
-        )
-    }
-
-    private func replayOperationAdvancesMainImage(_ operation: EditOperation) -> Bool {
-        switch operation.kind {
-        case .calibrate, .starDetect, .starMask, .inspect, .histogram,
-             .artifactDetect, .cloudDetect, .export:
-            return false
-        case .artifactRemove:
-            return operation.parameters["mode"] != "cleanSequence"
-        case .meteorRestore:
-            return operation.parameters["mode"] != "extract"
-        default:
-            return true
-        }
+        replayPlanner.plan(for: .preview, operationID: previewOperationID, previewURL: previewURL)
     }
 
     func applyReplayOperation(
@@ -169,7 +96,7 @@ extension PhotonStackWorkspaceModel {
         fingerprint: String? = nil,
         returnScientificMaster: Bool = false
     ) async throws -> URL {
-        if let invalidParameter = Self.invalidEditOperationParameterKey(in: operation) {
+        if let invalidParameter = operation.definition.invalidParameter {
             throw EditGraphReplayError(
                 message: "\(localized(.invalidEditOperationParameter)): \(operation.kind.rawValue).\(invalidParameter)"
             )
@@ -308,25 +235,18 @@ extension PhotonStackWorkspaceModel {
             return output
         case .stack:
             if operation.parameters["mode"] == "deepSkyRecipe", let recipe = operation.parameters["recipe"] {
-                if !returnScientificMaster, let reportPath = operation.parameters["report"], let outputPath = operation.parameters["output"],
-                   let verified = try await processingService.reusableDeepSkyResult(
-                    reportURL: URL(fileURLWithPath: reportPath), recipe: recipe,
-                    output: URL(fileURLWithPath: outputPath), buildIdentity: cacheBuildIdentity, computeBackend: computeBackend,
-                    validationMode: mode == .fullResolutionExport ? .recordedExport : .currentEngine) {
-                    return verified
+                let product: DeepSkyRunPlan.ReplayProduct = returnScientificMaster
+                    ? .scientificMaster : .developed(mode == .fullResolutionExport ? .recordedExport : .currentEngine)
+                let plan = try await DeepSkyRunPlan.replay(product, in: previewDirectory, recipe: recipe,
+                    report: operation.parameters["report"], output: operation.parameters["output"],
+                    workers: deepSkyWorkers, buildIdentity: cacheBuildIdentity, using: processingService)
+                let report: DeepSkyReport
+                switch plan {
+                case .verified(let output): return output
+                case .rebuild(let run):
+                    _ = trackReplayTemporaryDirectory(run.output)
+                    report = try await run.execute(using: processingService)
                 }
-                let directory = trackReplayTemporaryDirectory(previewDirectory.appendingPathComponent("replay-deep-sky-\(UUID().uuidString)"))
-                let recipeURL = previewDirectory.appendingPathComponent("recipe-\(UUID().uuidString).txt")
-                try recipe.write(to: recipeURL, atomically: true, encoding: .utf8)
-                defer { try? FileManager.default.removeItem(at: recipeURL) }
-                let report = try await processingService.deepSky(
-                    recipe: recipeURL,
-                    outputDirectory: directory,
-                    analyzeOnly: false,
-                    analysisWorkers: analysisWorkerCount,
-                    stackWorkers: stackWorkerCount,
-                    computeBackend: computeBackend
-                )
                 // A portable display step consumes the new target's cropped
                 // FITS, exactly as visibleScientificMaster does on the canvas.
                 return URL(fileURLWithPath: returnScientificMaster ? report.backgroundMaster : report.developed)
@@ -360,16 +280,9 @@ extension PhotonStackWorkspaceModel {
                 mode: mode,
                 preservingScientificValuesFrom: input
             )
-            var arguments = [
-                "crop",
-                "--input", input.path,
-                "--output", output.path,
-                "--aspect", aspect,
-            ]
-            if let margin = operation.parameters["margin"] {
-                arguments.append(contentsOf: ["--margin", margin])
-            }
-            _ = try await processingService.runCLI(arguments: arguments)
+            _ = try await processingService.execute(
+                .crop(input: input, output: output, aspect: aspect, margin: operation.parameters["margin"])
+            )
             try Task.checkCancellation()
             return output
         case .calibrate:
@@ -1083,54 +996,23 @@ extension PhotonStackWorkspaceModel {
     }
 
     func doubleParameter(_ name: String, in operation: EditOperation, defaultValue: Double) -> Double {
-        let text = operation.parameters[name]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard let value = Double(text), value.isFinite else {
-            return defaultValue
-        }
-        return value
+        EditParameters(operation.parameters).double(name, defaultValue: defaultValue)
     }
 
-    func doubleParameter(
-        _ name: String,
-        parameters: [String: String],
-        defaultValue: Double
-    ) -> Double {
-        let text = parameters[name]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard let value = Double(text), value.isFinite else {
-            return defaultValue
-        }
-        return value
+    func doubleParameter(_ name: String, parameters: [String: String], defaultValue: Double) -> Double {
+        EditParameters(parameters).double(name, defaultValue: defaultValue)
     }
 
     func intParameter(_ name: String, in operation: EditOperation, defaultValue: Int) -> Int {
-        let text = operation.parameters[name]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return Int(text) ?? defaultValue
+        EditParameters(operation.parameters).integer(name, defaultValue: defaultValue)
     }
 
-    func intParameter(
-        _ name: String,
-        parameters: [String: String],
-        defaultValue: Int
-    ) -> Int {
-        let text = parameters[name]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return Int(text) ?? defaultValue
+    func intParameter(_ name: String, parameters: [String: String], defaultValue: Int) -> Int {
+        EditParameters(parameters).integer(name, defaultValue: defaultValue)
     }
 
     private func intListParameter(_ name: String, in operation: EditOperation) throws -> [Int] {
-        guard let value = operation.parameters[name] else {
-            return []
-        }
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.isEmpty == false else {
-            return []
-        }
-        let tokens = trimmed.split(separator: ",", omittingEmptySubsequences: false)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        let values = tokens.compactMap(Int.init)
-        guard values.count == tokens.count,
-              values.allSatisfy({ $0 >= 0 }),
-              Set(values).count == values.count
-        else {
+        guard let values = EditParameters(operation.parameters).indices(name) else {
             throw EditGraphReplayError(
                 message: "\(localized(.invalidEditOperationParameter)): \(operation.kind.rawValue).\(name)"
             )
@@ -1139,60 +1021,19 @@ extension PhotonStackWorkspaceModel {
     }
 
     func curvePointsParameter(in operation: EditOperation) -> [CurveEditorPoint]? {
-        guard let encoded = operation.parameters["points"], encoded.isEmpty == false else {
-            return nil
-        }
-        let tokens = encoded.split(separator: ",", omittingEmptySubsequences: false)
-        let points = tokens.compactMap { token -> CurveEditorPoint? in
-            let parts = token.split(separator: ":", maxSplits: 1)
-            guard parts.count == 2,
-                  let input = Double(parts[0]),
-                  input.isFinite,
-                  let output = Double(parts[1]),
-                  output.isFinite else {
-                return nil
-            }
-            return CurveEditorPoint(input: input, output: output)
-        }
-        return points.count == tokens.count && points.count >= 2 ? points : nil
+        EditParameters(operation.parameters).curvePoints
     }
 
     func encodedCurvePoints(_ points: [CurveEditorPoint]) -> String {
-        points
-            .map { "\($0.input):\($0.output)" }
-            .joined(separator: ",")
+        EditParameters.encodedCurvePoints(points)
     }
 
     func boolParameter(_ name: String, in operation: EditOperation, defaultValue: Bool) -> Bool {
-        guard let value = operation.parameters[name]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
-            return defaultValue
-        }
-        switch value {
-        case "true", "1", "yes", "on":
-            return true
-        case "false", "0", "no", "off":
-            return false
-        default:
-            return defaultValue
-        }
+        EditParameters(operation.parameters).bool(name, defaultValue: defaultValue)
     }
 
-    func boolParameter(
-        _ name: String,
-        parameters: [String: String],
-        defaultValue: Bool
-    ) -> Bool {
-        guard let value = parameters[name]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
-            return defaultValue
-        }
-        switch value {
-        case "true", "1", "yes", "on":
-            return true
-        case "false", "0", "no", "off":
-            return false
-        default:
-            return defaultValue
-        }
+    func boolParameter(_ name: String, parameters: [String: String], defaultValue: Bool) -> Bool {
+        EditParameters(parameters).bool(name, defaultValue: defaultValue)
     }
 
     func rawOptionsParameter(in operation: EditOperation) -> RawProcessingOptions {
@@ -1200,49 +1041,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     func rawOptionsParameter(in values: [String: String]) -> RawProcessingOptions {
-        var options = RawProcessingOptions(
-            whiteBalanceMode: RawWhiteBalanceMode(rawValue: values["rawWhiteBalance"] ?? "") ?? parameters.rawProcessingOptions.whiteBalanceMode,
-            manualWhiteBalanceTemperature: doubleParameter(
-                "rawTemperature",
-                parameters: values,
-                defaultValue: parameters.rawProcessingOptions.manualWhiteBalanceTemperature
-            ),
-            manualWhiteBalanceTint: doubleParameter(
-                "rawTint",
-                parameters: values,
-                defaultValue: parameters.rawProcessingOptions.manualWhiteBalanceTint
-            ),
-            exposureBias: doubleParameter("rawExposureBias", parameters: values, defaultValue: parameters.rawProcessingOptions.exposureBias),
-            blackLevelMode: RawBlackLevelMode(rawValue: values["rawBlackLevel"] ?? "") ?? parameters.rawProcessingOptions.blackLevelMode,
-            manualBlackLevel: doubleParameter(
-                "rawBlackValue",
-                parameters: values,
-                defaultValue: parameters.rawProcessingOptions.manualBlackLevel
-            ),
-            demosaicQuality: RawDemosaicQuality(rawValue: values["rawDemosaic"] ?? "") ?? parameters.rawProcessingOptions.demosaicQuality,
-            linearOutput: boolParameter("rawLinear", parameters: values, defaultValue: parameters.rawProcessingOptions.linearOutput)
-        )
-        options.manualWhiteBalanceTemperature = ProcessingLimits.normalizedFinite(
-            options.manualWhiteBalanceTemperature,
-            in: 2000...50000,
-            fallback: parameters.rawProcessingOptions.manualWhiteBalanceTemperature
-        )
-        options.manualWhiteBalanceTint = ProcessingLimits.normalizedFinite(
-            options.manualWhiteBalanceTint,
-            in: -150...150,
-            fallback: parameters.rawProcessingOptions.manualWhiteBalanceTint
-        )
-        options.exposureBias = ProcessingLimits.normalizedFinite(
-            options.exposureBias,
-            in: -2...2,
-            fallback: parameters.rawProcessingOptions.exposureBias
-        )
-        options.manualBlackLevel = ProcessingLimits.normalizedFinite(
-            options.manualBlackLevel,
-            in: 0...1,
-            fallback: parameters.rawProcessingOptions.manualBlackLevel
-        )
-        return options
+        EditParameters(values).rawOptions(defaults: parameters.rawProcessingOptions)
     }
 
     func stackMethodParameter(_ name: String, in operation: EditOperation, defaultValue: StackMethod) -> StackMethod {
@@ -1310,36 +1109,7 @@ extension PhotonStackWorkspaceModel {
         finalOperationID: EditOperation.ID? = nil,
         finalOperationIsEligible: (EditOperation) -> Bool
     ) -> EditGraphReplayPlan? {
-        guard targetURL != nil || finalOperationID != nil else {
-            return nil
-        }
-        let operations = project.editGraph.operations
-        let matchingIndices = operations.indices.filter { index in
-            let operation = operations[index]
-            let matchesTarget: Bool
-            if let finalOperationID {
-                matchesTarget = operation.id == finalOperationID
-            } else if let targetURL {
-                matchesTarget = Self.storedPath(
-                    operation.parameters["output"],
-                    references: targetURL
-                ) || Self.storedPath(
-                    operation.parameters["previewOutput"],
-                    references: targetURL
-                )
-            } else {
-                matchesTarget = false
-            }
-            return matchesTarget &&
-                finalOperationIsEligible(operation) &&
-                (operation.isEnabled || finalOperationID != nil)
-        }
-        guard matchingIndices.count == 1, let finalIndex = matchingIndices.first else {
-            return nil
-        }
-
-        let dependencies = try? EditDependencyGraph(project.editGraph, assets: project.assets,
-                                                    fallback: selectedAsset?.originalURL)
-        return dependencies?.replay(through: finalIndex)
+        replayPlanner.replay(targetURL: targetURL, finalOperationID: finalOperationID,
+                             finalOperationIsEligible: finalOperationIsEligible)
     }
 }

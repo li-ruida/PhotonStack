@@ -30,6 +30,7 @@
 #include "photonstack/FrameQualityAnalyzer.hpp"
 #include "photonstack/Histogram.hpp"
 #include "photonstack/ImageCodec.hpp"
+#include "../../engine/src/Platform/RasterBackend.hpp"
 #include "photonstack/ImageInspector.hpp"
 #include "photonstack/ImageResizer.hpp"
 #include "photonstack/LocalContrast.hpp"
@@ -8572,6 +8573,23 @@ void testImageCodecStreamsRowsWithoutChangingPixelsOrLeavingCache() {
         image.pixels[offset + 3] = pixel % 4 == 0 ? 0.5F : 1.0F;
     }
 
+    for (auto wide : {false, true}) {
+        using namespace photonstack::raster;
+        const PixelSource source{image, photonstack::ImageWriteColorSpace::SRGB, false, wide};
+        std::vector<std::uint8_t> expected(source.size());
+        encodePixels(image.pixels.data(), image.pixelCount(), expected.data(), image.colorEncoding,
+                     source.space, false, wide);
+        std::array<std::uint8_t, 37> buffer;
+        for (std::size_t offset = expected.size() + 2; offset > 0; --offset) {
+            buffer.fill(0xaa);
+            const auto start = offset - 1;
+            const auto count = source.read(start, buffer);
+            assert(count == std::min(buffer.size(), expected.size() - std::min(expected.size(), start)));
+            if (count) assert(std::equal(buffer.begin(), buffer.begin() + count, expected.begin() + start));
+            if (count < buffer.size()) assert(buffer[count] == 0xaa);
+        }
+        assert(source.read(UINT64_MAX, buffer) == 0);
+    }
     const auto fullPath = std::filesystem::temp_directory_path() / "photonstack-write-full.tiff";
     const auto streamedPath = std::filesystem::temp_directory_path() / "photonstack-write-rows.tiff";
     const auto fullPngPath = std::filesystem::temp_directory_path() / "photonstack-write-full.png";

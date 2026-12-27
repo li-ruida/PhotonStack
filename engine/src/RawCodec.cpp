@@ -1,5 +1,6 @@
 #include "photonstack/RawCodec.hpp"
 
+#include "Platform/Paths.hpp"
 #include <algorithm>
 #include <cctype>
 #include <string>
@@ -10,7 +11,7 @@ namespace photonstack {
 namespace {
 
 std::string lowercaseExtension(const std::filesystem::path& path) {
-    auto extension = path.extension().string();
+    auto extension = platform::utf8Path(path.extension());
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return extension;
@@ -19,7 +20,7 @@ std::string lowercaseExtension(const std::filesystem::path& path) {
 InspectResult inspectError(std::string code, std::string message, const std::filesystem::path& path) {
     InspectResult result;
     result.ok = false;
-    result.metadata.path = path.string();
+    result.metadata.path = platform::utf8Path(path);
     result.errorCode = std::move(code);
     result.message = std::move(message);
     return result;

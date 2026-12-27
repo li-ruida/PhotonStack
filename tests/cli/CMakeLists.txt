@@ -12,6 +12,9 @@ add_executable(photonstack_frequency_cli_tests
 )
 target_include_directories(photonstack_frequency_cli_tests PRIVATE ../../apps/PhotonStackCLI)
 target_link_libraries(photonstack_frequency_cli_tests PRIVATE photonstack_engine)
+if(WIN32)
+  target_include_directories(photonstack_frequency_cli_tests PRIVATE "${PROJECT_SOURCE_DIR}/engine/src")
+endif()
 target_compile_features(photonstack_frequency_cli_tests PRIVATE cxx_std_20)
 add_test(NAME photonstack_frequency_cli_tests COMMAND photonstack_frequency_cli_tests)
 
@@ -43,6 +46,12 @@ add_test(NAME photonstack_deep_sky_preflight_cli_tests COMMAND ${CMAKE_COMMAND}
 
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+  add_test(NAME photonstack_analysis_identity COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_analysis_identity.py" "${CMAKE_COMMAND}")
+  add_test(NAME photonstack_raw_worker COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_raw_worker.py" "$<TARGET_FILE:photonstack>")
+  add_test(NAME photonstack_capabilities COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_capabilities.py" "$<TARGET_FILE:photonstack>")
   add_test(NAME photonstack_master_registration COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_master_registration.py" "$<TARGET_FILE:photonstack>")
   add_test(NAME photonstack_channel_composition COMMAND "${Python3_EXECUTABLE}"
@@ -99,4 +108,12 @@ endif()
 if(Python3_Interpreter_FOUND)
   add_test(NAME photonstack_deep_sky_analysis_cache_cli_tests COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_deep_sky_analysis_cache.py" "$<TARGET_FILE:photonstack>")
+endif()
+
+add_test(NAME photonstack_workflow_schema COMMAND ${CMAKE_COMMAND}
+  "-DCLI=$<TARGET_FILE:photonstack>" -P "${CMAKE_CURRENT_SOURCE_DIR}/WorkflowSchema.cmake")
+
+if(Python3_Interpreter_FOUND)
+  set_tests_properties(photonstack_capabilities photonstack_deep_sky_analysis_cache_cli_tests
+    photonstack_raw_worker PROPERTIES LABELS cpu-worker)
 endif()

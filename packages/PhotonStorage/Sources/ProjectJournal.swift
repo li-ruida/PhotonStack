@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import SQLite3
 
@@ -44,22 +43,7 @@ public final class ProjectJournal {
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     public init(at url: URL, create: Bool, limit: UInt64) throws {
-        var handle: OpaquePointer?
-        let flags = SQLITE_OPEN_NOFOLLOW | SQLITE_OPEN_PRIVATECACHE |
-            (create ? SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY)
-        // Foundation canonicalizes /private/var to /var on macOS. Resolve
-        // the parent with POSIX so NOFOLLOW still protects the database leaf.
-        guard let parent = realpath(url.deletingLastPathComponent().path, nil) else {
-            throw JournalError.database(String(cString: strerror(errno)))
-        }
-        defer { free(parent) }
-        let path = String(cString: parent) + "/" + url.lastPathComponent
-        guard sqlite3_open_v2(path, &handle, flags, nil) == SQLITE_OK, let handle else {
-            let reason = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "Unable to open project"
-            sqlite3_close(handle)
-            throw JournalError.database(reason)
-        }
-        db = handle
+        db = try StorageDatabase.open(url, create: create)
         self.limit = limit
         sqlite3_busy_timeout(db, 3000)
         try execute("PRAGMA trusted_schema=OFF")
@@ -143,7 +127,7 @@ public final class ProjectJournal {
 
     public func save(project: UUID, document: Data, records: [ProjectRecord], automatic: Bool) throws {
         guard !document.isEmpty, document.count <= limit else { throw JournalError.damagedRevision }
-        let checksum = Data(SHA256.hash(data: document))
+        let checksum = StorageDigest.document(document)
         try transaction {
             let current = try statement("SELECT project,digest FROM revisions ORDER BY id DESC LIMIT 1") { query -> Bool in
                 guard try row(query) else { return false }
@@ -195,7 +179,7 @@ public final class ProjectJournal {
             guard sqlite3_column_int64(query, 0) <= limit else { throw JournalError.damagedRevision }
             let checksum = try blob(query, 1, bound: 32)
             let data = try blob(query, 2, bound: limit)
-            guard Data(SHA256.hash(data: data)) == checksum else { throw JournalError.damagedRevision }
+            guard StorageDigest.document(data) == checksum else { throw JournalError.damagedRevision }
             return data
         }
     }

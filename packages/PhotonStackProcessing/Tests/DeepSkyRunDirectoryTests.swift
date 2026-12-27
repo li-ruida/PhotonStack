@@ -19,6 +19,10 @@ import Testing
                                                      backend: .cpu, previous: nil)
     #expect(retry.output != first.output)
     #expect(retry.candidate?.resolvingSymlinksInPath().path == cache.resolvingSymlinksInPath().path)
+    let fresh = try await DeepSkyRunDirectory.prepare(in: root, recipe: recipe, backend: .cpu,
+                                                     previous: cache.path, forceFresh: true)
+    #expect(fresh.candidate == nil && fresh.output != first.output)
+    #expect(files.fileExists(atPath: cache.path))
     let changed = try await DeepSkyRunDirectory.prepare(in: root, recipe: recipe + "input \"B\"\n",
                                                        backend: .cpu, previous: nil)
     #expect(changed.candidate == nil)

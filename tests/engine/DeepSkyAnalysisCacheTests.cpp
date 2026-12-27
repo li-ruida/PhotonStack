@@ -43,6 +43,45 @@ void sameMaster(const DeepSkyWorkflowResult& a, const DeepSkyWorkflowResult& b) 
     const auto x=FitsCodec().read(a.master,decode),y=FitsCodec().read(b.master,decode);
     require(x.ok && y.ok && x.image.width==y.image.width && x.image.height==y.image.height && x.image.pixels==y.image.pixels);
 }
+void checkStreamingGuards(const fs::path& root, const std::vector<fs::path>& inputs, DeepSkyWorkflowOptions options) {
+    std::vector<fs::path> cfa;
+    for (const auto& input : inputs) {
+        cfa.push_back(root / ("bayer-" + input.filename().string()));
+        fs::copy_file(input, cfa.back());
+        std::fstream file(cfa.back(), std::ios::binary | std::ios::in | std::ios::out);
+        std::string end(80, ' ');
+        while (file.read(end.data(), 80) && !end.starts_with("END     ")) {}
+        require(bool(file));
+        file.seekp(-80, std::ios::cur);
+        std::string card = "BAYERPAT= 'RGGB'";
+        card.resize(80, ' ');
+        file.write(card.data(), 80);
+        file.write(end.data(), 80);
+        require(bool(file));
+    }
+    // Serial scheduling prevents decoded-frame retention. Every selected
+    // frame must be read once more after the registration pass.
+    options.analysisOnly = false;
+    options.analysisWorkers = 1;
+    options.stack.method = StackMethod::Average;
+    options.stack.collectRejectionMaps = false;
+    options.stack.fitsDemosaic = FitsDemosaic::MalvarGuarded;
+    detail::StageProfile profile;
+    DeepSkyWorkflowResult cold;
+    {
+        const detail::StageScope scope({&profile, detail::Stage::Other});
+        cold = DeepSkyWorkflow().run(cfa, root / "guard-cold", options);
+    }
+    require(cold.ok && !cold.analysisCache.empty());
+    require(profile.io.repeatReads >= cfa.size() + cold.selectedCount);
+    require(profile.io.guardHits == (profile.resources.analysisReserved ? profile.io.repeatReads.load() : 0));
+    // A cache-only start has no guard records and must reconstruct the same image.
+    options.analysisCache = cold.analysisCache;
+    const auto warm = DeepSkyWorkflow().run(cfa, root / "guard-warm", options);
+    require(warm.analysisReused);
+    sameEvidence(cold, warm);
+    sameMaster(cold, warm);
+}
 int main() {
     const auto root=fs::temp_directory_path()/("photonstack-analysis-cache-test-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directory(root);
@@ -70,6 +109,7 @@ int main() {
     o.stack.registration.collectAlignmentStars=true;
     o.background=DeepSkyBackground::None;o.multiscale.luminance=0;o.multiscale.chroma=0;o.alignChannels=false;
     o.cropCoverage=0;o.develop.stellarBalance=false;o.quality.applySelection=false;
+    checkStreamingGuards(root, inputs, o);
     const auto started=std::chrono::steady_clock::now();
     const auto initial=DeepSkyWorkflow().run(inputs,root/"analysis",o);
     require(initial.ok && initial.analysisCacheStatus=="written" && !initial.analysisCache.empty());
@@ -83,9 +123,44 @@ int main() {
         // cached measurement even when the recipe and source bytes agree.
         auto raw = o.stack.raw;
         raw.useGPU = false;
-        const auto original = detail::analysisFingerprint(o, o.computeBackend, raw, initial.frames, {});
+        const auto original = detail::analysisFingerprint(o, initial.plan, raw, initial.frames, {});
+        const auto fingerprint = [&](const DeepSkyWorkflowOptions& options) {
+            return detail::analysisFingerprint(options, initial.plan, raw, initial.frames, {});
+        };
+        auto downstream = o;
+        downstream.develop.brightness = 1.5;
+        downstream.background = DeepSkyBackground::Grid;
+        downstream.saveDenoiseStages = true;
+        downstream.stack.method = StackMethod::Average;
+        downstream.quality.applySelection = true;
+        downstream.quality.measureTrails = !o.quality.measureTrails;
+        downstream.quality.minimumTemporalPeers += 1;
+        downstream.quality.overrides.assign(inputs.size(), FrameSelectionOverride::Reject);
+        require(fingerprint(downstream) == original);
+        auto changed = o;
+        changed.referenceIndex = 0;
+        require(fingerprint(changed) != original);
+        changed = o; changed.quality.sampleSide++;
+        require(fingerprint(changed) != original);
+        changed = o; changed.quality.measureStars = !o.quality.measureStars;
+        require(fingerprint(changed) != original);
+        changed = o; changed.stack.cfaInterpolationGains[0] = 1.25F;
+        require(fingerprint(changed) != original);
+        changed = o; changed.stack.registration.starDetection.robustStatistics = !o.stack.registration.starDetection.robustStatistics;
+        require(fingerprint(changed) != original);
+        changed = o; changed.stack.registration.collectAlignmentStars = false;
+        require(fingerprint(changed) != original);
+        changed = o; changed.stack.raw.exposureBias = .25F;
+        require(fingerprint(changed) != original);
+        changed = o; changed.biases = {inputs.front()};
+        const auto bias = fingerprint(changed);
+        changed.darks.swap(changed.biases);
+        require(bias != original && fingerprint(changed) != bias);
+        auto plan = initial.plan;
+        plan.backend = ComputeBackend::Automatic;
+        require(detail::analysisFingerprint(o, plan, raw, initial.frames, {}) != original);
         raw.suppressSharpening = true;
-        require(detail::analysisFingerprint(o, o.computeBackend, raw, initial.frames, {}) != original);
+        require(detail::analysisFingerprint(o, initial.plan, raw, initial.frames, {}) != original);
 
         // A misleading RAW extension on a symlink must not change how the
         // canonical FITS target is decoded or whether its cache can be used.
@@ -130,7 +205,7 @@ int main() {
             auto parallelOptions=o;parallelOptions.analysisWorkers=4;
             detail::StageProfile profile;
             DeepSkyWorkflowResult parallel;
-            const auto budget=detail::workingMemoryBudget();
+            const auto budget=detail::optionalMemoryBudget();
             const auto caller=std::this_thread::get_id();
             std::vector<std::size_t> renderSteps;
             {

@@ -105,7 +105,11 @@ public struct DeepSkySettings: Codable, Equatable, Sendable {
 
     public mutating func relink(oldURL: URL, newURL: URL) {
         let new = PhotonStackProject.assetIdentityPath(for: newURL)
-        for old in Set([oldURL.path, PhotonStackProject.assetIdentityPath(for: oldURL)]) {
+        var paths = Set([ProjectResourcePath.storedPath(oldURL), PhotonStackProject.assetIdentityPath(for: oldURL)])
+        if ProjectResourcePath.isForeign(oldURL) {
+            paths.formUnion(paths.map { $0.replacingOccurrences(of: "/", with: "\\") })
+        }
+        for old in paths {
             if let selection = overrides.removeValue(forKey: old) { overrides[new] = selection }
             for key in ["calibration.darks", "calibration.biases", "calibration.flats"] {
                 if let list = values[key] { values[key] = list.replacingOccurrences(of: Self.quoted(old), with: Self.quoted(new)) }
@@ -385,6 +389,25 @@ public struct DeepSkyReport: Codable, Equatable, Sendable {
             guard !analysisOnly, frames.allSatisfy({ frame in
                 !frame.selected || ((0...2).contains(frame.sensorPatternModel ?? -1) && frame.sha256?.count == 64)
             }) else { throw DeepSkyRecipeError.invalidReport }
+        }
+    }
+}
+
+package extension DeepSkySettings {
+    /// Manual selection is limited to current lights. A rejected measurement
+    /// cannot be promoted to a usable frame by a stale keep override.
+    mutating func applyOverrides(_ changes: [String: String], lightAssets: [PhotonStackAsset]) {
+        let paths = Set(lightAssets.map { PhotonStackProject.assetIdentityPath(for: $0.originalURL) })
+        let unusable = Set((lastReport?.frames ?? []).filter { !$0.usable }.map {
+            ProjectResourcePath.identity($0.input) ?? $0.input
+        })
+        for (requestedPath, value) in changes where ["auto", "keep", "reject"].contains(value) {
+            guard let path = ProjectResourcePath.identity(requestedPath) else { continue }
+            guard paths.contains(path) else { continue }
+            guard value != "keep" || !unusable.contains(path) else { continue }
+            if requestedPath != path { overrides.removeValue(forKey: requestedPath) }
+            if value == "auto" { overrides.removeValue(forKey: path) }
+            else { overrides[path] = value }
         }
     }
 }

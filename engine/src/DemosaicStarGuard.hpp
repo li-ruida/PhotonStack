@@ -6,10 +6,21 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
+namespace photonstack { struct CalibrationOptions; }
 namespace photonstack::detail {
+// Only supplied for dense, uncalibrated 16-bit planes. A zero offset means
+// this decode cannot be reproduced directly from physical FITS samples.
+struct DenseCFA {
+    std::size_t offset = 0;
+    std::array<int, 4> colors{};
+    bool unsignedSamples = false;
+    enum class Reconstruction { Malvar, Bilinear, Mono } reconstruction = Reconstruction::Malvar;
+};
+
 struct GuardAperture {
     float x, y;
     double radius;
@@ -34,6 +45,8 @@ class GuardReplay {
         std::array<int, 4> colors;
         std::array<float, 3> gains;
         bool maskNonFinite;
+        // Nonempty only for a verified, uncalibrated, dense integer HDU.
+        std::string sourceSHA256;
         bool operator==(const Identity&) const = default;
     };
     enum class Use { unused, captured, replayed };
@@ -43,16 +56,25 @@ class GuardReplay {
     Use use_ = Use::unused;
     void discard();
     bool append(const GuardAperture& aperture);
-    friend ImageReadResult readAnalysisFits(const std::filesystem::path&, const FitsDecodeOptions&, GuardReplay&);
+    friend ImageReadResult readAnalysisFits(const std::filesystem::path&, const FitsDecodeOptions&, GuardReplay&, DenseCFA*);
     friend bool guardDemosaicStars(ImageBuffer&, std::span<const float>, const std::array<int, 4>&,
-                                   const std::array<float, 3>&, GuardReplay*, bool);
+                                   const std::array<float, 3>&, GuardReplay*, bool, bool, const std::string&);
 };
 
-ImageReadResult readAnalysisFits(const std::filesystem::path& path, const FitsDecodeOptions& options, GuardReplay& replay);
+ImageReadResult readAnalysisFits(const std::filesystem::path& path, const FitsDecodeOptions& options, GuardReplay& replay,
+                                 DenseCFA* layout = nullptr);
+ImageReadResult readRegistrationFits(const std::filesystem::path& path, const FitsDecodeOptions& options, DenseCFA& layout);
+
+// First measurement only. The digest includes the entire source, even if the
+// image HDU is followed by padding, extra HDUs, or a rejected frame.
+ImageReadResult measureFitsWithDigest(const std::filesystem::path& path, const FitsDecodeOptions& options,
+                                      const CalibrationOptions* calibration, GuardReplay* capture, std::string& digest,
+                                      DenseCFA* layout = nullptr);
 
 // Native CFA samples and the integrated RGB of each repaired aperture are
 // preserved. False requests a fresh decode after an unsuccessful replay.
 bool guardDemosaicStars(ImageBuffer& image, std::span<const float> mosaic,
                         const std::array<int, 4>& colors, const std::array<float, 3>& gains,
-                        GuardReplay* replay = nullptr, bool maskNonFinite = false);
+                        GuardReplay* replay, bool maskNonFinite, bool dense16,
+                        const std::string& sourceSHA256 = {});
 }

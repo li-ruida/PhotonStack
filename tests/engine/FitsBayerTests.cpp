@@ -1,4 +1,6 @@
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -36,6 +38,77 @@ void addCard(const std::filesystem::path& path, const std::string& key, const st
     file.write(added.data(), 80);
     file.write(card.data(), 80);
 }
+// Compare a 16-bit FITS against the same physical samples in floating-point
+// FITS. The latter always runs the general double-precision CPU stencil.
+void testIntegerMalvar(const std::filesystem::path& path) {
+    using namespace photonstack;
+    const FitsCodec codec;
+    for (const std::string pattern : {"RGGB", "GRBG", "GBRG", "BGGR"}) {
+        for (const int zero : {0, 32768}) {
+            for (const unsigned width : {2, 5, 12, 13, 20, 53, 101}) {
+                ImageBuffer raw;
+                raw.width = width;
+                raw.height = width == 2 ? 2 : 57;
+                raw.channels = 1;
+                raw.format = PixelFormat::Float32Gray;
+                raw.colorEncoding = ColorEncoding::Linear;
+                const auto writeInteger = [&](bool masked) {
+                    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+                    const auto card = [&](std::string text) {
+                        text.resize(80, ' ');
+                        file.write(text.data(), text.size());
+                    };
+                    card("SIMPLE  =                    T");
+                    card("BITPIX  =                   16");
+                    card("NAXIS   =                    2");
+                    card("NAXIS1  = " + std::to_string(width));
+                    card("NAXIS2  = " + std::to_string(raw.height));
+                    card("BZERO   = " + std::to_string(zero));
+                    if (masked) card("BLANK   = -32768");
+                    card("END");
+                    file << std::string(2880 - std::size_t(file.tellp()), ' ');
+                    raw.pixels.clear();
+                    for (std::size_t i = 0; i < raw.pixelCount(); ++i) {
+                        const auto word = std::uint16_t(i % 13 == 0 ? 0x8000 : i % 11 == 0 ? 0x7fff : i * 35317);
+                        file.put(char(word >> 8));
+                        file.put(char(word & 255));
+                        raw.pixels.push_back(masked && word == 0x8000 ? std::numeric_limits<float>::quiet_NaN()
+                            : float(zero + std::int16_t(word)));
+                    }
+                    file << std::string((2880 - 2 * raw.pixelCount() % 2880) % 2880, '\0');
+                    require(bool(file));
+                };
+                const auto read = [&](const FitsDecodeOptions& options) {
+                    addCard(path, "BAYERPAT", "'" + pattern + "'");
+                    addCard(path, "XBAYROFF", "-1");
+                    addCard(path, "YBAYROFF", "2");
+                    return codec.read(path, options);
+                };
+                for (auto mode : {FitsDemosaic::Malvar, FitsDemosaic::MalvarGuarded}) {
+                    FitsDecodeOptions options{.mode = FitsDecodeMode::Scientific, .maskNonFinitePixels = true,
+                                              .debayer = true, .demosaic = mode};
+                    const auto compare = [&](bool masked) {
+                        writeInteger(masked);
+                        const auto actual = read(options);
+                        require(codec.write(raw, path).ok);
+                        const auto reference = read(options);
+                        require(actual.ok && reference.ok && actual.image.pixels.size() == raw.pixelCount() * 4);
+                        require(reference.image.pixels.size() == actual.image.pixels.size());
+                        require(std::memcmp(actual.image.pixels.data(), reference.image.pixels.data(),
+                                            raw.pixelCount() * 4 * sizeof(float)) == 0);
+                    };
+                    compare(false);
+                    if (width == 53) {
+                        compare(true);
+                        options.cfaInterpolationGains = {.68F, 1, 1.03F};
+                        compare(false);
+                    }
+                }
+            }
+        }
+    }
+}
+
 void testParallelBayerTiles(const std::filesystem::path& path) {
     photonstack::ImageBuffer raw;
     raw.width = 1024; raw.height = 1027; raw.channels = 1;
@@ -95,6 +168,7 @@ void testParallelBayerTiles(const std::filesystem::path& path) {
 int main() {
     const auto path = std::filesystem::temp_directory_path() / "photonstack-bayer-regression.fits";
     const photonstack::FitsCodec codec;
+    testIntegerMalvar(path);
     testParallelBayerTiles(path);
     for (const std::string pattern : {"RGGB", "GRBG", "GBRG", "BGGR"}) {
         for (int offset = 0; offset < 4; ++offset) {

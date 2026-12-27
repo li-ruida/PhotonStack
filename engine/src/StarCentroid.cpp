@@ -24,13 +24,21 @@ double median(std::vector<double> values) {
 // The Gaussian shape is constant across all 225 samples of a model evaluation.
 struct GaussianShape {
     double sx, sy, z, rho, den;
+    std::array<double, side> horizontal, vertical;
+    GaussianShape() = default;
     explicit GaussianShape(const Params& p)
-        : sx(std::exp(p[3])), sy(std::exp(p[4])), z(std::tanh(p[5])), rho(.9 * z), den(1 - rho * rho) {}
+        : sx(std::exp(p[3])), sy(std::exp(p[4])), z(std::tanh(p[5])), rho(.9 * z), den(1 - rho * rho) {
+        for (int i = 0; i < side; ++i) {
+            horizontal[i] = (i - radius - p[1]) / sx;
+            vertical[i] = (i - radius - p[2]) / sy;
+        }
+    }
 };
 
 // A trial already evaluates the Gaussian at all 225 points. Retain those
 // values until acceptance so forming J^T J needs no second set of exp calls.
 struct TrialSamples {
+    GaussianShape shape;
     std::array<double, count> gaussian;
     std::array<double, count> residual;
 };
@@ -59,10 +67,11 @@ bool solve(NormalMatrix& matrix, Params& result) {
 
 double error(const std::array<double, count>& data, const Params& p, TrialSamples& trial) {
     double sum = 0;
-    const GaussianShape shape(p);
+    trial.shape = GaussianShape(p);
+    const auto& shape = trial.shape;
     for (int j = 0; j < count; ++j) {
         const double x = j % side - radius, y = j / side - radius;
-        const double u = (x - p[1]) / shape.sx, v = (y - p[2]) / shape.sy;
+        const double u = shape.horizontal[j % side], v = shape.vertical[j / side];
         const double numerator = u * u + v * v - 2 * shape.rho * u * v;
         trial.gaussian[j] = std::exp(-.5 * numerator / shape.den);
         const double signal = p[0] * trial.gaussian[j];
@@ -73,24 +82,31 @@ double error(const std::array<double, count>& data, const Params& p, TrialSample
 }
 
 NormalMatrix normalEquations(const TrialSamples& trial, const Params& p) {
-    const auto [sx, sy, z, rho, den] = GaussianShape(p);
+    const auto& [sx, sy, z, rho, den, horizontal, vertical] = trial.shape;
     NormalMatrix matrix{};
     for (int j = 0; j < count; ++j) {
         const double x = j % side - radius, y = j / side - radius;
-        const double u = (x - p[1]) / sx, v = (y - p[2]) / sy;
+        const double u = horizontal[j % side], v = vertical[j / side];
         const double numerator = u * u + v * v - 2 * rho * u * v;
         const double signal = p[0] * trial.gaussian[j], residual = trial.residual[j];
         const Params gradient = {trial.gaussian[j], signal * (u - rho * v) / (sx * den),
             signal * (v - rho * u) / (sy * den), signal * (u * u - rho * u * v) / den,
             signal * (v * v - rho * u * v) / den,
             signal * (u * v * den - rho * numerator) / (den * den) * .9 * (1 - z * z), 1, x, y};
-        for (int row = 0; row < parameters; ++row) {
+        for (int row = 0; row < 6; ++row) {
             matrix[row][parameters] += gradient[row] * residual;
             for (int col = row; col < parameters; ++col) {
                 matrix[row][col] += gradient[row] * gradient[col];
             }
         }
+        matrix[6][parameters] += residual;
+        matrix[7][parameters] += x * residual;
+        matrix[8][parameters] += y * residual;
     }
+    // The plane derivatives (1, x, y) form a constant diagonal block on
+    // the symmetric pixel grid. All three sums are small exact integers.
+    matrix[6][6] = count;
+    matrix[7][7] = matrix[8][8] = count * radius * (radius + 1) / 3;
     // J^T J is symmetric. Mirroring retains the per-entry accumulation order.
     for (int row = 1; row < parameters; ++row)
         for (int col = 0; col < row; ++col) matrix[row][col] = matrix[col][row];

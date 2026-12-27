@@ -1,5 +1,7 @@
+#include "Platform/Paths.hpp"
 #include "photonstack/WorkingMemory.hpp"
 #include "photonstack/ParallelRanges.hpp"
+#include "photonstack/Runtime/ResourcePlan.hpp"
 #include "photonstack/SensorPatternBuilder.hpp"
 #include <algorithm>
 #include <atomic>
@@ -201,23 +203,30 @@ SensorPatternResult SensorPatternBuilder::build(const std::vector<std::filesyste
         ensure(std::filesystem::is_directory(parent), "Sensor cache parent must exist");
         const auto available = std::filesystem::space(parent).available;
         constexpr auto reserve = 64ULL * 1024 * 1024;
-        ensure(count <= (std::numeric_limits<std::uintmax_t>::max() / sizeof(Sample)) / inputs.size() &&
-                   available >= reserve && count * sizeof(Sample) * inputs.size() <= available - reserve,
+        ensure(count <= (std::numeric_limits<std::uintmax_t>::max() / sizeof(Sample)) / inputs.size(),
+               "Sensor cache size exceeds the supported limit");
+        const auto budget = detail::optionalMemoryBudget();
+        const auto perFrame = 16ULL * 1024 * 1024 + std::uint64_t(count) * 64;
+        const auto workers = std::clamp<std::size_t>(budget / perFrame, 1, 4);
+        // Workers already own a complete residual plane. Keep a bounded prefix
+        // by moving those buffers after extraction. Reserve the larger of the
+        // parallel workspaces and the six fold planes plus the combine tile.
+        const auto scratch = std::max<std::uint64_t>(workers * perFrame, 24ULL * count + (32ULL << 20));
+        const auto limit = std::min<std::uint64_t>({budget / 3, 4ULL << 30, runtime::remainingBytes(budget, scratch)});
+        const auto resident = std::min<std::size_t>(inputs.size(), limit / (count * sizeof(Sample)));
+        std::vector<std::vector<Sample>> retained(resident);
+        const auto diskCount = inputs.size() - resident;
+        ensure(!diskCount || (available >= reserve && count * sizeof(Sample) * diskCount <= available - reserve),
                "Insufficient sensor cache storage");
-        static std::atomic<unsigned> serial = 0;
-        const auto candidate = parent / ("photonstack-sensor-" +
-                                         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
-                                         "-" + std::to_string(serial++));
-        ensure(std::filesystem::create_directory(candidate), "Cannot create sensor cache");
-        cache.path = candidate;
+        std::error_code cacheError;
+        cache.path = platform::createCacheDirectory(parent, platform::CacheKind::Sensor, cacheError);
+        ensure(!cacheError, "Cannot create sensor cache");
         const auto emit = [&](double p) {
             if (o.progress)
                 o.progress(p);
         };
         emit(0);
         std::vector<std::array<float, 4>> noiseScales(inputs.size());
-        const auto perFrame = 16ULL * 1024 * 1024 + std::uint64_t(count) * 64;
-        const auto workers = std::clamp<std::size_t>(detail::workingMemoryBudget() / perFrame, 1, 4);
         for (std::size_t first = 0; first < inputs.size(); first += workers) {
             const auto batch = std::min(workers, inputs.size() - first);
             detail::runWorkers(batch, [&](std::size_t worker) {
@@ -231,13 +240,16 @@ SensorPatternResult SensorPatternBuilder::build(const std::vector<std::filesyste
                 ensure(image.ok, image.message.c_str());
                 ensure(image.image.width == w && image.image.height == h && image.image.channels == 4,
                        "Unexpected sensor decode geometry");
-                const auto values = residual(image.image);
-                std::ofstream stream(cache.path / (std::to_string(i) + ".bin"), std::ios::binary);
+                auto values = residual(image.image);
                 noiseScales[i] = values.sigma;
-                stream.write(reinterpret_cast<const char*>(values.samples.data()),
-                             std::streamsize(values.samples.size() * sizeof(Sample)));
-                stream.close();
-                ensure(bool(stream), "Cannot write sensor residual cache");
+                if (i < resident) retained[i] = std::move(values.samples);
+                else {
+                    std::ofstream stream(cache.path / (std::to_string(i) + ".bin"), std::ios::binary);
+                    stream.write(reinterpret_cast<const char*>(values.samples.data()),
+                                 std::streamsize(values.samples.size() * sizeof(Sample)));
+                    stream.close();
+                    ensure(bool(stream), "Cannot write sensor residual cache");
+                }
                 identity(result.sources[i]);
             });
             emit(.6 * (first + batch) / inputs.size());
@@ -257,17 +269,20 @@ SensorPatternResult SensorPatternBuilder::build(const std::vector<std::filesyste
             counts[f].resize(count);
         }
         std::vector<std::ifstream> streams;
-        for (std::size_t i = 0; i < inputs.size(); ++i) {
+        for (std::size_t i = resident; i < inputs.size(); ++i) {
             streams.emplace_back(cache.path / (std::to_string(i) + ".bin"), std::ios::binary);
             ensure(bool(streams.back()), "Cannot read sensor cache");
         }
         const auto tileSize = std::max<std::size_t>(1, (32ULL * 1024 * 1024) / (sizeof(Sample) * inputs.size()));
+        std::vector<const Sample*> rows(inputs.size());
         for (std::size_t start = 0; start < count; start += tileSize) {
             const auto n = std::min(tileSize, count - start);
-            std::vector<Sample> tile(n * inputs.size());
-            for (std::size_t i = 0; i < inputs.size(); ++i) {
+            std::vector<Sample> tile(n * diskCount);
+            for (std::size_t i = 0; i < resident; ++i) rows[i] = retained[i].data() + start;
+            for (std::size_t i = 0; i < diskCount; ++i) {
                 streams[i].read(reinterpret_cast<char*>(tile.data() + i * n), std::streamsize(n * sizeof(Sample)));
                 ensure(streams[i].gcount() == std::streamsize(n * sizeof(Sample)), "Truncated sensor cache");
+                rows[resident + i] = tile.data() + i * n;
             }
             const auto workers = std::max<std::size_t>(1, std::min<std::size_t>(8, n / 1024));
             detail::runWorkers(workers, [&](std::size_t worker) {
@@ -278,7 +293,7 @@ SensorPatternResult SensorPatternBuilder::build(const std::vector<std::filesyste
                     sample.clear();
                     double weight = 0;
                     for (std::size_t i = f; i < inputs.size(); i += 3) {
-                        const auto& v = tile[i * n + p];
+                        const auto& v = rows[i][p];
                         if (v.weight > 0) {
                             sample.push_back(v);
                             weight += v.weight;
@@ -292,6 +307,7 @@ SensorPatternResult SensorPatternBuilder::build(const std::vector<std::filesyste
             emit(.6 + .2 * (start + n) / count);
         }
         streams.clear();
+        retained.clear();
         for (unsigned excluded = 0; excluded < 3; ++excluded) {
             auto& model = result.models[excluded];
             model.excludedFold = excluded;

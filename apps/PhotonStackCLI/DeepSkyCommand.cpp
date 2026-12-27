@@ -1,8 +1,11 @@
+#include "PhotonWorkflow.h"
 #include "DeepSkyCommand.hpp"
 #include "WorkerControl.hpp"
+#include "RawReviewChannel.hpp"
 #include "OutputPath.hpp"
 #include "photonstack/StageProfile.hpp"
 #include "DeepSkyPreflight.hpp"
+#include "DeepSkyPlanJSON.hpp"
 #include "photonstack/DeepSkyRecipe.hpp"
 
 #include <algorithm>
@@ -10,9 +13,7 @@
 #include <ctime>
 #include <thread>
 #include <filesystem>
-#if defined(__unix__) || defined(__APPLE__)
-#include <sys/resource.h>
-#endif
+#include "photonstack/Platform/System.hpp"
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -65,11 +66,11 @@ Usage:
                        [--light-limit 3..10000] (default 5000)
                        [--analysis-workers 0..8] [--stack-workers 0..16]
                        [--gpu-acceleration on|off]
-  photonstack deep-sky --recipe <recipe.txt> --output-dir <work-directory> --preflight
+  photonstack deep-sky --recipe <recipe.txt> --output-dir <work-directory> --preflight [--compute-backend auto|cpu|metal]
   photonstack deep-sky --recipe <recipe.txt> --from-master <linear-RGB.fits> --output-dir <new-directory>
   photonstack deep-sky --write-default-recipe <new-recipe.txt> [--input <light-directory>]
   photonstack deep-sky --inspect-recipe <recipe.txt>
-  photonstack deep-sky schema
+  photonstack deep-sky schema [--dependencies]
 
 Options:
   --input                 Read supported light files directly inside a directory.
@@ -81,7 +82,7 @@ Options:
   --stack-workers         Robust stack-combine workers; 0 is automatic (default).
   --gpu-acceleration      Select Metal or CPU when no compute backend is specified.
   --compute-backend       auto, cpu, or metal for calibration, star analysis, resampling and Winsorized stacking.
-  --preflight             Inspect headers and estimate resources; writes no outputs.
+  --preflight             Inspect headers, estimate resources and plan backends without writing outputs.
   --from-master           Refinish an existing linear RGB FITS using a recipe;
                           cannot be combined with --input or --analyze-only.
   --write-default-recipe  Save editable defaults without running processing.
@@ -103,7 +104,7 @@ void strings(std::ostream& out, const std::vector<std::string>& values) {
     for (std::size_t i = 0; i < values.size(); ++i) { if (i) out << ','; out << json(values[i]); }
     out << ']';
 }
-void schema() {
+void schema(bool dependencies = false) {
     std::cout << "{\"type\":\"complete\",\"command\":\"deep-sky schema\",\"version\":1,\"fields\":[";
     bool first = true;
     for (const auto& f : DeepSkyRecipe::schema()) {
@@ -111,7 +112,21 @@ void schema() {
         std::cout << "{\"key\":" << json(f.key) << ",\"label\":" << json(f.label) << ",\"chineseLabel\":" << json(f.chineseLabel)
             << ",\"group\":" << json(f.group) << ",\"type\":" << json(f.type) << ",\"defaultValue\":" << json(f.defaultValue)
             << ",\"minimum\":" << f.minimum << ",\"maximum\":" << f.maximum << ",\"choices\":";
-        strings(std::cout, f.choices); std::cout << '}';
+        strings(std::cout, f.choices);
+        if (dependencies) std::cout << ",\"stage\":" << json(ps_workflow_field_stage(f.key.data(), f.key.size()));
+        std::cout << '}';
+    }
+    if (dependencies) {
+        std::cout << "],\"stages\":[";
+        for (size_t i = 0; i < ps_workflow_stage_count(); ++i) {
+            if (i) std::cout << ',';
+            std::cout << "{\"name\":" << json(ps_workflow_stage(i)) << ",\"inputs\":[";
+            for (size_t j = 0; auto input = ps_workflow_dependency(i, j); ++j) {
+                if (j) std::cout << ',';
+                std::cout << json(input);
+            }
+            std::cout << "]}";
+        }
     }
     std::cout << "]}\n";
 }
@@ -215,42 +230,67 @@ std::string report(const DeepSkyWorkflowResult& r, const DeepSkyRecipe& recipe, 
     }
     out << "]}\n"; return out.str();
 }
-std::uint64_t peakResidentBytes() {
-#if defined(__unix__) || defined(__APPLE__)
-    rusage usage{};
-    if (getrusage(RUSAGE_SELF, &usage) == 0) {
-#ifdef __APPLE__
-        return usage.ru_maxrss;
-#else
-        return std::uint64_t(usage.ru_maxrss) * 1024;
-#endif
-    }
-#endif
-    return 0;
-}
 std::string performanceReport(const detail::StageProfile& profile, const DeepSkyRecipe& recipe,
                               const DeepSkyWorkflowResult& result, double elapsed, double processCPU) {
     std::ostringstream out;
     out << std::setprecision(10) << R"({"version":1,"success":)" << boolean(result.ok)
         << R"(,"wallSeconds":)" << elapsed << R"(,"cpuSeconds":)" << processCPU
-        << R"(,"peakResidentBytes":)" << peakResidentBytes()
+        << R"(,"peakResidentBytes":)" << platform::peakResidentBytes()
         << R"(,"cpuPercent":)" << (elapsed > 0 ? 100 * processCPU / elapsed : 0)
         << R"(,"requestedBackend":)" << json(recipe.options.computeBackend == ComputeBackend::Metal ? "metal" :
             recipe.options.computeBackend == ComputeBackend::CPU ? "cpu" : "auto")
-        << R"(,"inputCount":)" << reportedInputCount(result, recipe) << R"(,"selectedCount":)" << result.selectedCount
+        << R"(,"executionPlan":)";
+    const auto* reference = result.referenceIndex < result.frames.size() ? &result.frames[result.referenceIndex].native : nullptr;
+    photonstack::cli::writeExecutionPlan(out, result.plan, reference ? std::uint64_t(reference->width) * reference->height : 0);
+    out << R"(,"inputCount":)" << reportedInputCount(result, recipe) << R"(,"selectedCount":)" << result.selectedCount
         << R"(,"requestedAnalysisWorkers":)" << recipe.options.analysisWorkers
         << R"(,"requestedStackWorkers":)" << recipe.options.stack.combineWorkers
         << R"(,"peakAnalysisFrames":)" << profile.analysisPeak
         << R"(,"admissionReason":)" << json(profile.admissionReason)
+        << R"(,"resources":{"analysisBudget":)" << profile.resources.analysisBudget
+        << R"(,"analysisReserved":)" << profile.resources.analysisReserved
+        << R"(,"retainedLimit":)" << profile.resources.retainedLimit
+        << R"(,"transientBytes":)" << profile.resources.transientBytes
+        << R"(,"registrationBudget":)" << profile.resources.registrationBudget
+        << R"(,"evictedBytes":)" << profile.resources.evictedBytes
+        << R"(,"stackBudget":)" << profile.resources.stackBudget
+        << R"(,"residentAtCombine":)" << profile.resources.residentAtCombine
+        << R"(,"readAheadLimit":)" << profile.resources.readAheadLimit
+        << R"(,"bufferedBytes":)" << profile.resources.bufferedBytes
+        << R"(,"regionCredit":)" << profile.resources.regionCredit
+        << R"(,"initialWindowBytes":)" << profile.resources.initialWindowBytes
+        << R"(,"recycledWindowBytes":)" << profile.resources.recycledWindowBytes
+        << R"(,"readers":)" << profile.resources.readers << '}'
+        << R"(,"accelerator":{"sharedInputBytes":)" << profile.transfers.sharedInput
+        << R"(,"sharedOutputBytes":)" << profile.transfers.sharedOutput
+        << R"(,"copiedInputBytes":)" << profile.transfers.copiedInput
+        << R"(,"copiedOutputBytes":)" << profile.transfers.copiedOutput
+        << R"(,"bufferAllocations":)" << profile.transfers.allocations
+        << R"(,"bufferReuses":)" << profile.transfers.reuses
+        << R"(,"declined":)" << profile.transfers.declined << '}'
         << R"(,"io":{"lightReads":)" << profile.io.lightReads
+        << R"(,"sourceStorage":)" << json(profile.io.sourceStorage)
+        << R"(,"workStorage":)" << json(profile.io.workStorage)
         << R"(,"repeatReads":)" << profile.io.repeatReads << R"(,"decodedHits":)" << profile.io.decodedHits
+        << R"(,"catalogHits":)" << profile.io.catalogHits << R"(,"catalogRejects":)" << profile.io.catalogRejects
+        << R"(,"fusedRawFrames":)" << profile.io.fusedRawFrames
+        << R"(,"reviewBytes":)" << profile.io.reviewBytes << R"(,"reviewHits":)" << profile.io.reviewHits
         << R"(,"guardHits":)" << profile.io.guardHits << R"(,"hashedBytes":)" << profile.io.hashedBytes
+        << R"(,"fusedHashBytes":)" << profile.io.fusedHashBytes
         << R"(,"residentFrames":)" << profile.io.residentFrames << R"(,"spillFrames":)" << profile.io.spillFrames
+        << R"(,"packedResidentFrames":)" << profile.io.packedResidentFrames
+        << R"(,"packedResidentBytes":)" << profile.io.packedResidentBytes
         << R"(,"spillSourceBytes":)" << profile.io.spillSourceBytes << R"(,"spillBytes":)" << profile.io.spillBytes
         << R"(,"readCalls":)" << profile.io.readCalls << R"(,"readBytes":)" << profile.io.readBytes
         << R"(,"readWorkerSeconds":)" << profile.io.readNanos * 1e-9
         << R"(,"unpackWorkerSeconds":)" << profile.io.unpackNanos * 1e-9
         << R"(,"windowHits":)" << profile.io.windowHits << R"(,"reopenedFiles":)" << profile.io.reopenedFiles
+        << R"(,"bandedFrames":)" << profile.io.bandedFrames << R"(,"directBlocks":)" << profile.io.directBlocks
+        << R"(,"rawRegionFrames":)" << profile.io.rawRegionFrames << R"(,"regionFallbacks":)" << profile.io.regionFallbacks
+        << R"(,"cacheRegionFrames":)" << profile.io.cacheRegionFrames << R"(,"reviewRegionFrames":)" << profile.io.reviewRegionFrames
+        << R"(,"cacheRegionFallbacks":)" << profile.io.cacheRegionFallbacks
+        << R"(,"partialFrames":)" << profile.io.partialFrames << R"(,"releasedRegionBytes":)" << profile.io.releasedRegionBytes
+        << R"(,"deferredFrames":)" << profile.io.deferredFrames << R"(,"sourceWindowBytes":)" << profile.io.sourceWindowBytes
         << R"(,"unselectedSpillBytes":)" << profile.io.unselectedSpillBytes
         << R"(,"peakRetainedBytes":)" << profile.io.peakRetainedBytes << '}'
         << R"(,"stages":[)";
@@ -304,6 +344,7 @@ int runDeepSkyCommand(const std::vector<std::string>& args) {
         if (args.size() == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help")) {
             help(); return 0;
         }
+        if (args == std::vector<std::string>{"schema", "--dependencies"}) { schema(true); return 0; }
         if (args == std::vector<std::string>{"schema"}) { schema(); return 0; }
         if (args.size() == 2 && args[0] == "--inspect-recipe") {
             const fs::path path = fs::absolute(args[1]);
@@ -389,9 +430,12 @@ int runDeepSkyCommand(const std::vector<std::string>& args) {
             throw std::invalid_argument("Received " + std::to_string(recipe.inputs.size()) +
                 " lights, exceeding the configured limit of " + std::to_string(recipe.options.lightLimit));
         output = fs::absolute(output).lexically_normal();
+        recipe.options.computeBackend = computeBackend.value_or(gpuAcceleration.has_value()
+            ? (*gpuAcceleration ? ComputeBackend::Metal : ComputeBackend::CPU) : ComputeBackend::Automatic);
+        recipe.options.gpuAcceleration = recipe.options.computeBackend != ComputeBackend::CPU && gpuAcceleration.value_or(true);
         if (preflight) {
             if (analysisOnly || !fromMaster.empty() || !analysisCache.empty() || analysisWorkers.has_value() || stackWorkers.has_value() ||
-                (gpuAcceleration.has_value() || computeBackend.has_value()))
+                gpuAcceleration.has_value())
                 throw std::invalid_argument("--preflight estimates the full light workflow and cannot be combined with run worker overrides");
             std::cout << inspectDeepSkyPlan(recipe, output).json();
             return 0;
@@ -401,11 +445,12 @@ int runDeepSkyCommand(const std::vector<std::string>& args) {
         recipe.options.analysisCache = analysisCache;
         recipe.options.analysisWorkers = analysisWorkers.value_or(0);
         recipe.options.stack.combineWorkers = stackWorkers.value_or(0);
-        recipe.options.computeBackend = computeBackend.value_or(gpuAcceleration.has_value()
-            ? (*gpuAcceleration ? ComputeBackend::Metal : ComputeBackend::CPU) : ComputeBackend::Automatic);
-        recipe.options.gpuAcceleration = recipe.options.computeBackend != ComputeBackend::CPU && gpuAcceleration.value_or(true);
         if (!fromMaster.empty() && (analysisOnly || !inputDirectory.empty() || recipePath.empty() || !analysisCache.empty()))
             throw std::invalid_argument("--from-master requires a recipe and cannot analyze or import lights");
+        #ifdef __APPLE__
+        cli::RawReviewChannel channel;
+        if (channel.receive()) recipe.options.reviewMemory = &channel;
+        #endif
         runtime::WorkerControl control;
         control.checkpoint();
         const auto progress = [&control](const std::string& stage, double fraction, std::size_t frame, std::size_t total) {

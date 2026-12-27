@@ -1,9 +1,15 @@
 #include "DeepSkyAnalysisCache.hpp"
+#include "Platform/DecoderIdentity.hpp"
+#include "Platform/Paths.hpp"
 #ifdef PHOTONSTACK_CMAKE_BUILD
 #include "photonstack/AnalysisIdentity.hpp"
+#else
+#include "Platform/Executable.hpp"
 #endif
 #include "photonstack/DeepSkyRecipe.hpp"
 #include "photonstack/FileDigest.hpp"
+#include "photonstack/FitsCodec.hpp"
+#include "photonstack/RawCodec.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -14,32 +20,42 @@
 #include <sstream>
 #include <stdexcept>
 #include <type_traits>
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
 
 namespace photonstack::detail {
 namespace {
 namespace fs = std::filesystem;
 void check(bool value, const char* message = "Invalid analysis cache");
-const std::string& engineIdentity() {
-#ifdef PHOTONSTACK_ANALYSIS_ID
-    static const std::string identity = PHOTONSTACK_ANALYSIS_ID;
+void implementationIdentity(std::ostream& key, const DeepSkyWorkflowOptions& options, const DeepSkyExecutionPlan& plan,
+                            const std::vector<DeepSkyFrameReport>& lights, const std::vector<DeepSkyFrameReport>& calibration) {
+    bool fits = false, raster = false, raw = false;
+    const auto classify = [&](const fs::path& path) {
+        if (isFitsPath(path)) fits = true;
+        else {
+            raster = true;
+            raw |= isRawPath(path);
+        }
+    };
+    for (const auto& frame : lights) classify(frame.input);
+    for (const auto& frame : calibration) classify(frame.input);
+    // Masters are decoded using the supplied path. An alias can have a
+    // different extension from the content-verified, canonical path.
+    for (const auto* paths : {&options.darks, &options.biases, &options.flats})
+        for (const auto& path : *paths) classify(path);
+    if (raster) key << "decoder " << std::quoted(platform::decoderIdentity(raw)) << '\n';
+#ifdef PHOTONSTACK_CMAKE_BUILD
+    key << "abi " << analysis::abi << "\ncommon " << analysis::common << '\n';
+    if (fits) key << "fits " << analysis::fits << '\n';
+    if (raster) key << "raster " << analysis::raster << '\n';
+    if (raw) key << "raw " << analysis::raw << '\n';
+    if (!calibration.empty()) key << "calibration " << analysis::calibration << '\n';
+    key << "measurement " << analysis::measurement << '\n';
+    if (plan.alignFrames) key << "registration " << analysis::registration << '\n';
 #else
     // SwiftPM does not provide CMake's source fingerprint. Binding to the exact
     // host executable also detects a rebuilt bridge with the same app version.
-    static const std::string identity = [] {
-#ifdef __APPLE__
-        std::uint32_t count = 0; _NSGetExecutablePath(nullptr, &count);
-        check(count > 0 && count < (1U << 20));
-        std::vector<char> path(count); check(_NSGetExecutablePath(path.data(), &count) == 0);
-        return fileSHA256(fs::canonical(path.data()));
-#else
-        return fileSHA256(fs::canonical("/proc/self/exe"));
+    static const std::string identity = fileSHA256(platform::executablePath());
+    key << "executable " << identity << '\n';
 #endif
-    }();
-#endif
-    return identity;
 }
 constexpr std::uint64_t maxBytes = 768ULL << 20;
 constexpr std::size_t maxGrid = 512 * 512, maxStars = 100000, maxText = 16384;
@@ -124,30 +140,35 @@ void validateFrame(const DeepSkyFrameReport& f, const SequenceFrameSample& s) {
     if (s.ok) check(f.native.ok && r.ok && !r.usedFallback && f.native.width == s.width && f.native.height == s.height);
 }
 } // namespace
-std::string analysisFingerprint(const DeepSkyWorkflowOptions& o, ComputeBackend backend, const RawDecodeOptions& effectiveRaw,
+std::string analysisFingerprint(const DeepSkyWorkflowOptions& o, const DeepSkyExecutionPlan& plan, const RawDecodeOptions& effectiveRaw,
     const std::vector<DeepSkyFrameReport>& lights, const std::vector<DeepSkyFrameReport>& calibration) {
-    DeepSkyRecipe recipe; recipe.options = o;
-    std::istringstream rows(recipe.serialize());
+    check(plan.cacheSupported(), "Analysis checkpoint not supported for this execution plan");
+    const auto backend = plan.backend;
     std::ostringstream key; key.imbue(std::locale::classic()); key << std::setprecision(17);
-    key << "PhotonStack analysis cache 1\n" << engineIdentity() << '\n'
+    // The binary envelope stays at v1. A new key domain makes pre-stage
+    // checkpoints miss without migrating, deleting or trusting old payloads.
+    key << "PhotonStack analysis key 2\n"
         << sizeof(std::size_t) << ':' << int(std::endian::native == std::endian::little) << '\n';
-    std::string line;
-    while (std::getline(rows,line)) {
-        if (line.starts_with("decode.") || line.starts_with("raw.") || line.starts_with("registration.") ||
-            line.starts_with("calibration.") || line.starts_with("selection.sample-side ") ||
-            line.starts_with("selection.measure-stars ")) key << line << '\n';
-    }
+#if defined(__aarch64__) || defined(_M_ARM64)
+    key << "arm64\n";
+#elif defined(__x86_64__) || defined(_M_X64)
+    key << "x86_64\n";
+#endif
+    implementationIdentity(key, o, plan, lights, calibration);
+    key << DeepSkyRecipe::measurementParameters(o);
     // The recipe only carries user controls. Include the decoder settings
     // resolved for these canonical lights, including the calibration policy.
     key << "effective-raw " << effectiveRaw.linearOutput << ' ' << effectiveRaw.useGPU << ' '
         << effectiveRaw.suppressSharpening << '\n';
     const auto& d = o.stack.registration.starDetection;
-    key << int(backend) << ' ' << o.gpuAcceleration << ' ' << d.sigmaThreshold << ' ' << d.minPeak << ' ' << d.border << ' '
+    // On a CPU-only host, automatic and explicit CPU use the same effective decoder and registration.
+    key << int(backend) << ' ' << (backend != ComputeBackend::CPU && o.gpuAcceleration) << ' '
+        << d.sigmaThreshold << ' ' << d.minPeak << ' ' << d.border << ' '
         << d.maxStars << ' ' << d.robustStatistics << ' ' << d.countAllDetections << ' '
         << o.stack.registration.similarityFallbackToTranslation << ' ' << o.stack.registration.collectAlignmentStars << '\n';
     for (const auto* group : {&lights,&calibration}) {
         key << group->size() << '\n';
-        for (const auto& f : *group) key << std::quoted(f.input.string()) << ' ' << f.bytes << ' ' << f.sha256 << '\n';
+        for (const auto& f : *group) key << std::quoted(platform::utf8Path(f.input)) << ' ' << f.bytes << ' ' << f.sha256 << '\n';
     }
     const auto text = key.str();
     return bytesSHA256({reinterpret_cast<const unsigned char*>(text.data()),text.size()});

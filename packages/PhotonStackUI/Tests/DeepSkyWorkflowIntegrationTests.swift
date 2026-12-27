@@ -1079,3 +1079,45 @@ func concurrentReviewObserversShareOneRender() async throws {
     #expect(store.cachedURL(input.path, model: model) == nil)
     #expect(store.cachedURL(other.path, model: model) == next)
 }
+@Test(.enabled(if: ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"] != nil)) @MainActor
+func plannedDeepSkyRunCanBypassAValidCheckpointWithoutReplacingIt() async throws {
+    let cli = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"]))
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("DeepSkyPlan-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    var project = PhotonStackProject(name: "Execution plan")
+    let lights = (0..<6).map { root.appendingPathComponent("light-\($0).fits") }
+    for (index, file) in lights.enumerated() { try writeDeepSkyTestLight(file, frame: index) }
+    project.addAssets(from: lights)
+    var settings = DeepSkySettings()
+    settings.values = ["registration.mode": "none", "selection.measure-stars": "off", "selection.apply": "off",
+                       "background.model": "none", "develop.stellar-balance": "off"]
+    project.deepSkySettings = settings
+    let service = CLIProcessingService(executableURL: cli)
+    let model = PhotonStackWorkspaceModel(project: project, autosaveEnabled: false, processingService: service,
+        settingsRepository: AppSettingsRepository(settingsURL: root.appendingPathComponent("settings.json")),
+        previewDirectory: root.appendingPathComponent("work"))
+    model.setComputeBackend(.cpu)
+    await model.loadDeepSkySchema()
+    let estimate = try await model.inspectDeepSkyResources(recipe: model.deepSkyRecipeText(), destination: root)
+    let execution = try #require(estimate.executionPlan)
+    #expect(execution.requestedBackend == .cpu && execution.combinePreference == .cpu)
+    #expect(execution.analysisCache == .eligible && execution.registrationBackend == nil)
+    #expect(execution.summary(chinese: true).contains("CPU"))
+    await model.runDeepSkyWorkflow(analyzeOnly: true)
+    let checkpoint = URL(fileURLWithPath: try #require(model.deepSkySettings.lastReport?.analysisCache))
+    let originalCache = try Data(contentsOf: checkpoint)
+    await model.runDeepSkyWorkflow(analyzeOnly: false)
+    let hit = try #require(model.deepSkySettings.lastReport)
+    try #require(hit.analysisReused == true && hit.success)
+    await model.runDeepSkyWorkflow(analyzeOnly: false, forceFresh: true)
+    let fresh = try #require(model.deepSkySettings.lastReport)
+    #expect(model.errorMessage == nil)
+    #expect(fresh.success && fresh.analysisReused == false && fresh.analysisCacheStatus == "written")
+    #expect(fresh.analysisCache != hit.analysisCache && fresh.master != hit.master)
+    #expect(try Data(contentsOf: checkpoint) == originalCache)
+    #expect(fresh.masterSHA256 == hit.masterSHA256 && fresh.developedSHA256 == hit.developedSHA256)
+    #expect(fresh.frames == hit.frames)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: model.deepSkyWorkingDirectory.path)
+        .allSatisfy { !$0.hasPrefix("recipe-") })
+}

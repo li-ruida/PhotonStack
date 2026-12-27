@@ -1,5 +1,4 @@
 import Foundation
-import ImageIO
 import os
 import PhotonStackAppCore
 
@@ -15,10 +14,12 @@ struct AtomicOutputTransaction: Sendable {
     private let mayCleanStaging = OSAllocatedUnfairLock(initialState: true)
 
     init?(arguments: [String], workingDirectory: URL, externalOutputIndex: Int? = nil) {
-        // These workflows own their new directories and durable journals.
-        // Moving generic staging directories breaks stored paths; deleting
-        // them on failure/cancellation also destroys resumable completed work.
-        if externalOutputIndex == nil && (arguments.first == "deep-sky" || arguments.first == "calibration-run") { return nil }
+        self.init(task: ProcessingTask(arguments), arguments: arguments, workingDirectory: workingDirectory,
+                  externalOutputIndex: externalOutputIndex)
+    }
+
+    init?(task: ProcessingTask, arguments: [String], workingDirectory: URL, externalOutputIndex: Int?) {
+        if externalOutputIndex == nil && task.ownsOutput { return nil }
         let outputIndex: Int
         let isDirectory: Bool
         if let externalOutputIndex, arguments.indices.contains(externalOutputIndex) {
@@ -54,18 +55,7 @@ struct AtomicOutputTransaction: Sendable {
         self.temporaryURL = temporaryURL
         self.processArguments = processArguments
         self.isDirectory = isDirectory
-        self.requiresNewDestination = externalOutputIndex != nil || Self.requiresNewOutput(arguments)
-    }
-
-    private static func requiresNewOutput(_ arguments: [String]) -> Bool {
-        guard let command = arguments.first else { return false }
-        if command == "convert" && arguments.contains("--fits-original") { return true }
-        if command == "develop" { return arguments.contains("--statistics-reference") }
-        if ["spcc", "star-layers", "background-review", "frequency-stack", "suppress-grid",
-            "review-preview", "denoise-nonlocal", "calibration-declare", "sensor-quality",
-            "ser-extract", "plugin-run", "time-series"].contains(command) { return true }
-        return ["spcc-", "sky-annotat", "plate-solve", "ghs-", "psf-", "channel-",
-                "narrowband-", "sensor-master-", "xisf-"].contains { command.hasPrefix($0) }
+        self.requiresNewDestination = externalOutputIndex != nil || task.requiresNewDestination
     }
 
     func commit() throws {
@@ -131,12 +121,6 @@ struct AtomicOutputTransaction: Sendable {
     func restoreDestinationPath(in text: String) -> String {
         text.replacingOccurrences(of: temporaryURL.path, with: destinationURL.path)
     }
-}
-
-private enum ExpectedOutputValidation {
-    case valid
-    case missing
-    case invalid
 }
 
 private final class ProcessBox: @unchecked Sendable {
@@ -232,17 +216,20 @@ public final class CLIProcessingService: ProcessingService {
 
     private let workingDirectoryURL: URL?
     private let embeddedPreviews: Bool
+    private let reviewMemory: RawReviewMemory?
 
     public init(executableURL: URL, workingDirectoryURL: URL? = nil) {
         self.executableURL = executableURL
         self.workingDirectoryURL = workingDirectoryURL
         self.embeddedPreviews = false
+        self.reviewMemory = nil
     }
 
     init(bundledWorker: URL) {
         executableURL = bundledWorker
         workingDirectoryURL = nil
         embeddedPreviews = true
+        reviewMemory = RawReviewMemory()
     }
 
     /// Run a user-selected image tool directly, with a staged, validated output.
@@ -963,15 +950,30 @@ public final class CLIProcessingService: ProcessingService {
     }
 
     private func run(_ arguments: [String], externalOutputIndex: Int? = nil) async throws -> ProcessingCommandResult {
-        try await ProcessingScheduler.shared.run(.init(arguments)) {
-            try await self.execute(arguments, externalOutputIndex: externalOutputIndex)
+        let task = ProcessingTask(arguments)
+        return try await ProcessingScheduler.shared.runAdmitted(task.work) { allowance in
+            let transfer = task.work == .sequence ? self.reviewMemory?.prepare(arguments) : nil
+            let result = try await self.execute(arguments, task: task, externalOutputIndex: externalOutputIndex,
+                                                optionalMemoryBytes: allowance, review: transfer)
+            if let transfer { self.reviewMemory?.publish(transfer) }
+            return result
         }
     }
 
-    private func execute(_ arguments: [String], externalOutputIndex: Int?) async throws -> ProcessingCommandResult {
-        let control = arguments.first == "deep-sky" && arguments.contains("--recipe")
-            && arguments.contains("--output-dir") ? WorkerPauseControl.current : nil
-        let workerInput = try control?.connect()
+    private func execute(_ arguments: [String], task: ProcessingTask, externalOutputIndex: Int?,
+                         optionalMemoryBytes: UInt64?, review: RawReviewMemory.Transfer?) async throws -> ProcessingCommandResult {
+        let requested = task.pauseAtCheckpoints ? WorkerPauseControl.current : nil
+        let control = requested ?? (review == nil ? nil : WorkerPauseControl())
+        let connection: (input: FileHandle, attached: Bool)?
+        if let requested {
+            connection = try requested.connect(review: review?.file)
+        } else {
+            connection = try? control?.connect(review: review?.file)
+        }
+        // The socket now owns the consumer's descriptor. Drop the parent's
+        // copy before the worker starts so it can free the pages after import.
+        if let review, review.publishAt == nil { try? review.file.close() }
+        let workerInput = connection?.input
         defer {
             try? workerInput?.close()
             control?.disconnect()
@@ -982,7 +984,7 @@ public final class CLIProcessingService: ProcessingService {
         let progressScope = ProcessingProgressContext.progressScope
         let workingDirectory = workingDirectoryURL ?? executableURL.deletingLastPathComponent()
         let outputTransaction = AtomicOutputTransaction(
-            arguments: arguments,
+            task: task, arguments: arguments,
             workingDirectory: workingDirectory,
             externalOutputIndex: externalOutputIndex
         )
@@ -1012,9 +1014,15 @@ public final class CLIProcessingService: ProcessingService {
                 if let rawCache = inheritedEnvironment["LIBRAW_DATA_PATH"] {
                     environment["LIBRAW_DATA_PATH"] = rawCache
                 }
+                let memoryKey = "PHOTONSTACK_OPTIONAL_MEMORY_BYTES"
+                environment[memoryKey] = optionalMemoryBytes.map(String.init) ?? inheritedEnvironment[memoryKey]
+                for key in ["PHOTONSTACK_SOURCE_STORAGE", "PHOTONSTACK_WORK_STORAGE"] {
+                    environment[key] = inheritedEnvironment[key]
+                }
                 if let workerInput {
                     process.standardInput = workerInput
                     environment["PHOTONSTACK_WORKER_CONTROL"] = "stdin-v1"
+                    if connection?.attached == true { environment["PHOTONSTACK_RAW_REVIEW"] = "memory-v1" }
                 }
                 process.environment = environment
                 process.standardOutput = outputPipe
@@ -1067,9 +1075,13 @@ public final class CLIProcessingService: ProcessingService {
                                 maximumBytes: ProcessOutputAccumulator.standardOutputLimit
                             ))
                         } else if process.terminationStatus == 0 {
-                            if let expectedOutput = externalOutputIndex.map({ (path: processArguments[$0], isDirectory: false) }) ?? Self.expectedOutput(in: processArguments) {
-                                let outputPath = outputTransaction?.destinationURL.path ?? expectedOutput.path
-                                switch Self.validateOutput(expectedOutput, relativeTo: workingDirectory, command: arguments.first, external: externalOutputIndex != nil) {
+                            if let transaction = outputTransaction {
+                                let outputPath = transaction.destinationURL.path
+                                let check = StagedOutputValidator(
+                                    command: arguments.first, external: externalOutputIndex != nil,
+                                    imageProbe: MacImageProbe.readable
+                                )
+                                switch check.validate(transaction.temporaryURL, directory: transaction.isDirectory) {
                                 case .valid:
                                     break
                                 case .missing:
@@ -1135,201 +1147,6 @@ public final class CLIProcessingService: ProcessingService {
         } onCancel: {
             processBox.terminate()
         }
-    }
-
-    private static func expectedOutput(in arguments: [String]) -> (path: String, isDirectory: Bool)? {
-        // Assessment-only runs intentionally contain no image. The typed shared
-        // workflow service validates the report and any required image outputs.
-        if arguments.first == "deep-sky" || arguments.first == "calibration-run" { return nil }
-        if let index = arguments.firstIndex(of: "--output"), arguments.indices.contains(index + 1) {
-            return (arguments[index + 1], false)
-        }
-        if let index = arguments.firstIndex(of: "--output-dir"), arguments.indices.contains(index + 1) {
-            return (arguments[index + 1], true)
-        }
-        return nil
-    }
-
-    private static func validateOutput(
-        _ expectedOutput: (path: String, isDirectory: Bool),
-        relativeTo workingDirectory: URL,
-        command: String?, external: Bool
-    ) -> ExpectedOutputValidation {
-        let url = URL(fileURLWithPath: expectedOutput.path, relativeTo: workingDirectory).standardizedFileURL
-        var isDirectory = ObjCBool(false)
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
-              isDirectory.boolValue == expectedOutput.isDirectory
-        else {
-            return .missing
-        }
-        guard expectedOutput.isDirectory == false else {
-            if command == "time-series" {
-                for name in ["recipe.txt","report.json","report.sha256","lightcurve.csv","measurements.csv"] {
-                    let file=url.appendingPathComponent(name)
-                    guard let values=try? file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
-                          values.isRegularFile==true,values.isSymbolicLink != true,let size=values.fileSize,size>0,size<=64*1024*1024 else{return .invalid}
-                }
-                return .valid
-            }
-            if command == "plugin-run" {
-                for name in ["input.fits","result.fits","definition.psplugin","plugin.json","plugin.log"] {
-                    let file=url.appendingPathComponent(name)
-                    guard let values=try? file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
-                          values.isRegularFile==true,values.isSymbolicLink != true,let size=values.fileSize,
-                          (name=="plugin.log" ? size>=0 : size>0) else{return .invalid}
-                    if name.hasSuffix(".fits") && !isReadableFITS(file) {return .invalid}
-                }
-                return .valid
-            }
-            if command == "xisf-export" {
-                // XISF is an interchange product, not an ImageIO preview. The
-                // typed exchange service additionally verifies all SHA records.
-                let image=url.appendingPathComponent("image.xisf")
-                guard let info=try? image.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
-                      info.isRegularFile==true,info.isSymbolicLink != true,let size=info.fileSize,size>=16,
-                      let handle=try? FileHandle(forReadingFrom:image) else{return .invalid}
-                defer{try? handle.close()}
-                guard let bytes=try? handle.read(upToCount:16),bytes.count==16,
-                      bytes.prefix(8)==Data("XISF0100".utf8),bytes.suffix(4)==Data(repeating:0,count:4) else{return .invalid}
-                let length=(0..<4).reduce(0){$0 | (Int(bytes[8+$1]) << (8*$1))}
-                guard length>0,length<=4*1024*1024,size>16+length else{return .invalid}
-                for name in ["exchange.json","metadata.xml"] {
-                    guard let value=try? url.appendingPathComponent(name).resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
-                          value.isRegularFile==true,value.isSymbolicLink != true,let count=value.fileSize,count>0,count<=4*1024*1024 else{return .invalid}
-                }
-                return .valid
-            }
-            if command == "spcc-narrowband-profile" {
-                // This command creates response data, not an image. The UI
-                // subsequently inspects the full scientific profile with the CLI.
-                for (name, header) in [("profile.txt", "PhotonStack-SpectralProfile-2"),
-                                       ("base-profile.txt", "PhotonStack-SpectralProfile-1")] {
-                    let file = url.appendingPathComponent(name)
-                    guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-                          values.isRegularFile == true, values.isSymbolicLink != true,
-                          let size = values.fileSize, size > 0, size <= 16 * 1024 * 1024,
-                          let bytes = try? Data(contentsOf: file), bytes.count <= 16 * 1024 * 1024,
-                          let text = String(data: bytes, encoding: .utf8),
-                          text.split(maxSplits: 1, whereSeparator: \.isWhitespace).first == Substring(header) else { return .invalid }
-                }
-                return .valid
-            }
-            guard let enumerator = FileManager.default.enumerator(
-                at: url,
-                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-                options: [.skipsHiddenFiles]
-            ) else {
-                return .missing
-            }
-            var foundRegularFile = false
-            var foundReadableImage = false
-            var batch: [URL] = []
-            func validateBatch(_ urls: [URL]) -> Bool {
-                guard !urls.isEmpty else { return true }
-                let valid = OSAllocatedUnfairLock(initialState: true)
-                let workers = min(4, urls.count)
-                DispatchQueue.concurrentPerform(iterations: workers) { worker in
-                    for i in stride(from: worker, to: urls.count, by: workers) {
-                        guard valid.withLock({ $0 }) else { return }
-                        if !Self.isReadableImage(urls[i], external: external) {
-                            valid.withLock { $0 = false }
-                            return
-                        }
-                    }
-                }
-                return valid.withLock { $0 }
-            }
-            for case let childURL as URL in enumerator {
-                guard let values = try? childURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else {
-                    return .invalid
-                }
-                guard values.isRegularFile == true else {
-                    continue
-                }
-                foundRegularFile = true
-                guard (values.fileSize ?? 0) > 0 else {
-                    return .invalid
-                }
-                if Self.isRecognizedImage(childURL) {
-                    batch.append(childURL)
-                    if batch.count == 32 {
-                        guard validateBatch(batch) else { return .invalid }
-                        batch.removeAll(keepingCapacity: true)
-                    }
-                    foundReadableImage = true
-                }
-            }
-            guard foundRegularFile else {
-                return .missing
-            }
-            return foundReadableImage && validateBatch(batch) ? .valid : .invalid
-        }
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = attributes[.size] as? NSNumber,
-              size.int64Value > 0
-        else {
-            return .missing
-        }
-
-        guard Self.isRecognizedImage(url) else {
-            return .valid
-        }
-        return Self.isReadableImage(url, external: external) ? .valid : .invalid
-    }
-
-    private static func isRecognizedImage(_ url: URL) -> Bool {
-        let imageExtensions: Set<String> = [
-            "png", "jpg", "jpeg", "tif", "tiff", "heic", "heif", "hif",
-            "fit", "fits", "fts",
-        ]
-        return imageExtensions.contains(url.pathExtension.lowercased())
-    }
-
-    private static func isReadableImage(_ url: URL, external: Bool) -> Bool {
-        if ["fit", "fits", "fts"].contains(url.pathExtension.lowercased()) {
-            return isReadableFITS(url)
-        }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              CGImageSourceGetCount(source) > 0
-        else {
-            return false
-        }
-        if !external, CGImageSourceGetStatus(source) == .statusComplete,
-           CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
-           let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
-           let width = properties[kCGImagePropertyPixelWidth as String] as? NSNumber, width.intValue > 0,
-           let height = properties[kCGImagePropertyPixelHeight as String] as? NSNumber, height.intValue > 0 {
-            return true
-        }
-        let options = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: 8,
-            kCGImageSourceShouldCacheImmediately: true,
-        ] as CFDictionary
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options) != nil
-    }
-
-    private static func isReadableFITS(_ url: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            return false
-        }
-        defer { try? handle.close() }
-        let header: Data
-        let fileSize: UInt64
-        do {
-            guard let data = try handle.read(upToCount: 80) else {
-                return false
-            }
-            header = data
-            fileSize = try handle.seekToEnd()
-        } catch {
-            return false
-        }
-        guard header.count == 80, fileSize >= 2_880 else {
-            return false
-        }
-        let keyword = String(decoding: header.prefix(10), as: UTF8.self)
-        return keyword.hasPrefix("SIMPLE  =") || keyword.hasPrefix("XTENSION=")
     }
 }
 #endif

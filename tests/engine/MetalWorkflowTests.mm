@@ -240,7 +240,8 @@ void winsorLaneBoundaries() {
             sample[3] = 1;
         }
         for (bool weighted : {false, true}) {
-            std::vector<float> weights(weighted ? frames : 0, 1.F), centers;
+            std::vector<float> weights(weighted ? frames : 0, 1.F);
+            PixelStorage centers;
             check(detail::metalWinsorCenters(tile, pixels, frames, weights, centers), "Metal centers unavailable");
             check(centers.size() == pixels * 6, "Metal center shape");
             for (unsigned p = 0; p < pixels; ++p) for (unsigned c = 0; c < 3; ++c) {
@@ -297,12 +298,27 @@ void curves(detail::StageProfile& profile) {
 
 int main() {
     try {
-        std::vector<float> probe(65536, 1), mask;
+        PixelStorage mask;
         if (!MTLCreateSystemDefaultDevice()) {
             std::cout << "Metal device unavailable\n";
             return 77;
         }
-        check(detail::metalPeakMask(probe, 1, mask), "Metal kernel compilation or dispatch failed");
+        {
+            detail::StageProfile traffic;
+            const detail::StageScope scope({&traffic, detail::Stage::Other, true});
+            // Deliberately misaligned input and a padded last page on output.
+            PixelStorage source(262144 + 33, 0.5F);
+            const auto input = std::span<const float>(source).subspan(1);
+            check(detail::metalPeakMask(input, 1, mask), "Metal kernel compilation or dispatch failed");
+            check(traffic.transfers.copiedInput == input.size_bytes(), "misaligned input must be staged");
+            check(mask.size() == input.size() / 32 && std::all_of(mask.begin(), mask.end(),
+                  [](float x) { return x == 0; }), "peak mask content or padding");
+            check(traffic.transfers.sharedOutput + traffic.transfers.copiedOutput == mask.size() * sizeof(float),
+                  "logical output size must exclude page padding");
+            if (MTLCreateSystemDefaultDevice().hasUnifiedMemory)
+                check(traffic.transfers.sharedOutput > 0, "unified device did not share mask storage");
+            check(!detail::metalPeakMask({}, 1, mask) && traffic.transfers.declined > 0, "invalid geometry");
+        }
         detail::StageProfile profile;
         calibrationAndRegistration(profile);
         curves(profile);

@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <span>
 #include <utility>
 
 namespace photonstack::registration {
@@ -11,23 +12,82 @@ inline bool validImageStructure(const ImageBuffer& image) {
     return !image.empty() && image.channels > 0 && image.pixels.size() == image.sampleCount();
 }
 
-inline bool validImageBuffer(const ImageBuffer& image) {
-    if (!validImageStructure(image)) return false;
+inline bool validImageSamples(std::span<const float> samples, bool* opaqueRGBA) {
+    // Test coverage during the finite scan, before selecting the fast
+    // bicubic sampler. One masked pixel keeps the general path for all rows.
+    if (opaqueRGBA) {
+        if (samples.size() % 4) return false;
+        unsigned masked = 0;
+        for (std::size_t i = 0; i < samples.size();) {
+            const auto end = i + std::min<std::size_t>(4096, samples.size() - i);
+            unsigned invalid = 0;
+            for (; i < end; i += 4) {
+                const auto* p = samples.data() + i;
+                for (unsigned c = 0; c < 4; ++c) invalid |= !std::isfinite(p[c]);
+                masked |= p[3] != 1.F;
+            }
+            if (invalid) return false;
+        }
+        *opaqueRGBA = !masked;
+        return true;
+    }
     // Reduce a block at a time so the finite scan can use SIMD without
     // sacrificing early exit on a corrupt image.
-    for (std::size_t i = 0; i < image.pixels.size();) {
-        const auto end = i + std::min<std::size_t>(4096, image.pixels.size() - i);
+    for (std::size_t i = 0; i < samples.size();) {
+        const auto end = i + std::min<std::size_t>(4096, samples.size() - i);
         unsigned invalid = 0;
-        for (; i < end; ++i) invalid |= !std::isfinite(image.pixels[i]);
+        for (; i < end; ++i) invalid |= !std::isfinite(samples[i]);
         if (invalid) return false;
     }
     return true;
+}
+
+inline bool validImageBuffer(const ImageBuffer& image, bool* opaqueRGBA = nullptr) {
+    if (!validImageStructure(image)) return false;
+    if (opaqueRGBA) *opaqueRGBA = false;
+    return validImageSamples(image.pixels, image.channels == 4 ? opaqueRGBA : nullptr);
 }
 
 inline bool finiteSimilarityTransform(const SimilarityTransform& transform) {
     return std::isfinite(transform.scale) && std::isfinite(transform.rotationRadians) &&
            std::isfinite(transform.dx) && std::isfinite(transform.dy);
 }
+
+// Map in the full image coordinate system, including when the sampler only
+// has a window of source rows. Keep the arithmetic identical for both paths.
+struct RoundedTranslation {
+    Translation shift;
+    std::pair<int, int> operator()(std::uint32_t x, std::uint32_t y) const {
+        return {int(std::lround(float(x) - shift.dx)), int(std::lround(float(y) - shift.dy))};
+    }
+};
+
+struct InverseSimilarity {
+    float scale, cosine, sine, dx, dy;
+    explicit InverseSimilarity(SimilarityTransform t)
+        : scale(std::max(1.0e-6F, t.scale)), cosine(std::cos(t.rotationRadians)),
+          sine(std::sin(t.rotationRadians)), dx(t.dx), dy(t.dy) {}
+
+    std::pair<float, float> operator()(std::uint32_t x, std::uint32_t y) const {
+        const float targetX = static_cast<float>(x) - dx;
+        const float targetY = static_cast<float>(y) - dy;
+        return {(cosine * targetX + sine * targetY) / scale,
+                (-sine * targetX + cosine * targetY) / scale};
+    }
+};
+
+struct InverseAffine {
+    float a, b, c, d, dx, dy;
+    static float determinant(AffineTransform t) { return t.a * t.d - t.b * t.c; }
+    InverseAffine(AffineTransform t, float det)
+        : a(t.d / det), b(-t.b / det), c(-t.c / det), d(t.a / det), dx(t.dx), dy(t.dy) {}
+
+    std::pair<float, float> operator()(std::uint32_t x, std::uint32_t y) const {
+        const float targetX = static_cast<float>(x) - dx;
+        const float targetY = static_cast<float>(y) - dy;
+        return {a * targetX + b * targetY, c * targetX + d * targetY};
+    }
+};
 
 inline bool finiteAffineTransform(const AffineTransform& transform) {
     return std::isfinite(transform.a) && std::isfinite(transform.b) && std::isfinite(transform.c) &&

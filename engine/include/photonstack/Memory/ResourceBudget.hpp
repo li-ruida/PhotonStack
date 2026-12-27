@@ -52,10 +52,12 @@ public:
     std::uint64_t used() const { return account_->used.load(std::memory_order_relaxed); }
     std::uint64_t peak() const { return account_->peak.load(std::memory_order_relaxed); }
 
-    [[nodiscard]] Lease tryReserve(std::uint64_t bytes) const noexcept {
+    // A stage can impose a lower ceiling without invalidating live leases.
+    [[nodiscard]] Lease tryReserve(std::uint64_t bytes, std::uint64_t ceiling = UINT64_MAX) const noexcept {
         if (!bytes) return {};
+        const auto limit = ceiling < capacity() ? ceiling : capacity();
         auto before = used();
-        while (bytes <= capacity() - before) {
+        while (before < limit && bytes <= limit - before) {
             const auto after = before + bytes;
             if (!account_->used.compare_exchange_weak(before, after, std::memory_order_relaxed)) continue;
             auto high = peak();

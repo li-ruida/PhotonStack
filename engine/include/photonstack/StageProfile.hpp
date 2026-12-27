@@ -68,13 +68,32 @@ struct StageMetrics {
 // Logical traffic at the application boundary, not physical SSD writes.
 // Cumulative read durations are per-worker and may overlap.
 struct WorkflowIO {
-    std::atomic<std::uint64_t> lightReads{}, repeatReads{}, decodedHits{}, guardHits{}, hashedBytes{},
-        residentFrames{}, spillFrames{}, spillSourceBytes{}, spillBytes{}, readCalls{}, readBytes{},
-        readNanos{}, unpackNanos{}, peakRetainedBytes{}, unselectedSpillBytes{}, windowHits{}, reopenedFiles{};
+    const char* sourceStorage = "unused";
+    const char* workStorage = "unused";
+    std::atomic<std::uint64_t> catalogHits{}, catalogRejects{}, fusedRawFrames{}, reviewBytes{}, reviewHits{};
+    std::atomic<std::uint64_t> rawRegionFrames{}, regionFallbacks{}, partialFrames{}, releasedRegionBytes{};
+    std::atomic<std::uint64_t> cacheRegionFrames{}, reviewRegionFrames{}, cacheRegionFallbacks{};
+    std::atomic<std::uint64_t> lightReads{}, repeatReads{}, decodedHits{}, guardHits{}, hashedBytes{}, fusedHashBytes{},
+        residentFrames{}, packedResidentFrames{}, packedResidentBytes{}, spillFrames{}, spillSourceBytes{}, spillBytes{}, readCalls{}, readBytes{},
+        readNanos{}, unpackNanos{}, peakRetainedBytes{}, deferredFrames{}, bandedFrames{}, directBlocks{}, sourceWindowBytes{}, unselectedSpillBytes{}, windowHits{}, reopenedFiles{};
 };
 
 struct StageProfile {
     WorkflowIO io;
+    // Submitted buffer traffic, excluding the on-device center intermediate.
+    // Shared bytes are borrowed until the synchronous command completes.
+    struct {
+        std::atomic<std::uint64_t> sharedInput{}, sharedOutput{}, copiedInput{}, copiedOutput{};
+        std::atomic<std::uint64_t> allocations{}, reuses{}, declined{};
+    } transfers;
+    // Stage-level decisions, separate from measured RSS and cumulative I/O.
+    struct {
+        std::uint64_t analysisBudget{}, analysisReserved{}, retainedLimit{}, transientBytes{};
+        std::uint64_t registrationBudget{}, evictedBytes{};
+        std::uint64_t stackBudget{}, residentAtCombine{}, readAheadLimit{}, bufferedBytes{};
+        std::uint64_t regionCredit{}, initialWindowBytes{}, recycledWindowBytes{};
+        std::size_t readers{};
+    } resources;
     void sampleResidentMemory();
     std::mutex mutex;
     std::array<StageMetrics, unsigned(Stage::Count)> stages{};

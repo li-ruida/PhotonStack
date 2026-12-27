@@ -8,7 +8,7 @@ extension PhotonStackWorkspaceModel {
         guard !hasActiveProcessing, !editGraphNeedsReplay else {
             throw PhotonStackAppCore.WorkflowError("请等待处理结束并应用当前修改后再保存 / Finish processing and apply pending edits first")
         }
-        var capturedPlan = fullResolutionExportReplayPlan()
+        var capturedPlan: EditGraphReplayPlan?
         if canvasMode == .layerComposite {
             let layers = visiblePreviewLayers
             // Normal, opaque successive adjustment results cover earlier layers. This is
@@ -24,37 +24,16 @@ extension PhotonStackWorkspaceModel {
                 }
             }
             capturedPlan = editGraphReplayPlan(targetURL: topURL, finalOperationIsEligible: isFullResolutionExportOperation)
+        } else {
+            capturedPlan = fullResolutionExportReplayPlan()
         }
         guard let plan = capturedPlan else {
             throw PhotonStackAppCore.WorkflowError("当前图片没有处理记录。请先堆栈或应用调整，再保存流程。 / Process a result first; a flattened image has no recoverable workflow.")
         }
-        var operations = plan.operations.filter { $0.isEnabled }
-        // Project replay starts at the pinned master. Reusable workflows
-        // produce their own master from the corresponding stack recipe.
-        if let copy = operations.first, copy.isFITSReviewCopy,
-           let sourceID = copy.parameters["sourceStackID"] {
-            let sources = project.editGraph.operations.filter { $0.id.uuidString == sourceID }
-            guard sources.count == 1, let stack = sources.first, stack.isEnabled,
-                  stack.kind == .stack, stack.parameters["mode"] == "deepSkyRecipe" else {
-                throw WorkflowError("找不到该副本对应的堆栈配方，请检查处理历史。 / The original stack recipe for this copy is missing or ambiguous.")
-            }
-            operations.insert(stack, at: 0)
-        }
-        // Sequence macros replay their own decoding/calibration. Earlier preview operations
-        // are not a per-frame pipeline and must not be applied to just the first exposure.
-        if let sequenceIndex = operations.lastIndex(where: { $0.kind == .stack || $0.kind == .drizzle }) {
-            var sequence = operations[sequenceIndex]
-            if sequence.kind == .stack, sequence.parameters["mode"] != "deepSkyRecipe",
-               let calibration = calibrationOperation(before: sequence), calibration.isEnabled {
-                sequence.parameters.merge(calibration.parameters) { value, _ in value }
-                sequence.parameters["calibrationApplied"] = "true"
-            }
-            operations = [sequence] + Array(operations.dropFirst(sequenceIndex + 1))
-        }
+        let operations = try replayPlanner.workflowOperations(for: plan)
         var steps: [WorkflowStep] = []
         var notices: [String] = []
         for operation in operations {
-            guard isFullResolutionExportOperation(operation) else { continue }
             if operation.kind == .stack, operation.parameters["mode"] == "deepSkyRecipe" {
                 guard let recipe = operation.parameters["recipe"] else { throw PhotonStackAppCore.WorkflowError("缺少原始堆栈参数 / Missing stack recipe") }
                 try FileManager.default.createDirectory(at: previewDirectory, withIntermediateDirectories: true)

@@ -6,10 +6,8 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
-#include <unistd.h>
-#ifdef __APPLE__
-#include <stdio.h>
-#endif
+#include "JobPlatform.hpp"
+#include "photonstack/Platform/ExclusiveRename.hpp"
 
 namespace photonstack::cli {
 
@@ -27,10 +25,7 @@ class NewOutputFile {
   public:
     explicit NewOutputFile(const std::filesystem::path& destination) : destination_(destination) {
         requireNewOutputPath(destination_);
-        auto pattern = (destination.parent_path() / ".photonstack-output-XXXXXX").string();
-        if (!mkdtemp(pattern.data()))
-            throw std::system_error(errno, std::generic_category(), "Cannot create output staging directory");
-        directory_ = pattern;
+        directory_ = stagingDirectory(destination.parent_path(), ".photonstack-output-XXXXXX");
     }
     NewOutputFile(const NewOutputFile&) = delete;
     NewOutputFile& operator=(const NewOutputFile&) = delete;
@@ -40,9 +35,8 @@ class NewOutputFile {
     }
     std::filesystem::path file() const { return directory_ / ("result" + destination_.extension().string()); }
     void publish() const {
-#ifdef __APPLE__
-        if (renamex_np(file().c_str(), destination_.c_str(), RENAME_EXCL) != 0)
-            throw std::system_error(errno, std::generic_category(), "Cannot publish new output file");
+#if defined(__APPLE__) || defined(_WIN32)
+        photonstack::platform::renameExclusive(file(), destination_, "Cannot publish new output file");
 #else
         std::filesystem::create_hard_link(file(), destination_);
 #endif

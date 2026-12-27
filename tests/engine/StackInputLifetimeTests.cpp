@@ -1,5 +1,6 @@
 #include "photonstack/FitsCodec.hpp"
 #include "photonstack/Stacker.hpp"
+#include "photonstack/WorkingMemory.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -82,7 +83,20 @@ int main() {
                 options.collectNoiseDiagnostic = true;
                 options.frameNoiseVariances = {1, 2, 1, 3, 1, 2};
             }
+            // Small stacks should have no transient planes on disk unless
+            // the caller explicitly relies on closed files before release.
+            const bool fits = detail::optionalMemoryBudget() >= (512ULL << 20);
+            bool combined = false;
+            options.progress = [&](const StackProgress& p) {
+                if (robust && !combined && p.stage == StackProgressStage::Combining) {
+                    combined = true;
+                    if (fits) for (const auto& item : fs::recursive_directory_iterator(cacheRoot))
+                        require(!item.is_regular_file());
+                }
+            };
             const auto baseline = Stacker().stack(paths, options);
+            require(!robust || combined);
+            options.progress = {};
             require(baseline.ok);
             require(fs::is_empty(cacheRoot));
             std::vector<std::size_t> consumed;

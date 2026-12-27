@@ -1,22 +1,9 @@
 import Foundation
 import PhotonStackAppCore
 
-/// A workspace preference, independent of transient comparison gestures.
-enum FITSPreviewMode: String, CaseIterable {
-    case neutral, auto, linear, structure, spectral, spcc
-    case spectralStructure = "spectral-structure"
+typealias FITSPreviewMode = ReviewTransferMode
 
-    var requiresSpectralRecipe: Bool { self == .spectral || self == .spectralStructure || self == .spcc }
-    var emphasizesStructure: Bool { self == .structure || self == .spectralStructure }
-    var renderVersion: Int { emphasizesStructure ? 4 : 2 }
-    var displayCacheKey: String { "\(rawValue)-v\(renderVersion)" }
-
-    func supportsRenderVersion(_ recorded: String?) -> Bool {
-        // Old display copies replay their recorded transfer, even when the
-        // same FITS file now uses a newer transfer for a fresh preview.
-        recorded == String(renderVersion) || (emphasizesStructure && (recorded == "2" || recorded == "3"))
-    }
-
+extension ReviewTransferMode {
     var usesLinearReview: Bool { self == .neutral || self == .spectral || emphasizesStructure }
     var availableModes: [Self] {
         requiresSpectralRecipe ? [.spectral, .spectralStructure, .spcc] : [.neutral, .structure, .auto, .linear]

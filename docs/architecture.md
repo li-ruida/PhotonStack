@@ -9,9 +9,11 @@ processing engine and a command-line interface.
 apps/
   PhotonStackCLI/       C++ command-line executable
   PhotonStackMac/       SwiftUI macOS application entry point
+core/                   C++20 recipe dependency policy with a C interface
 engine/
   include/photonstack/  Public C++ engine headers
   src/                  C++20 engine implementation and Apple RAW decoder
+  src/Platform/         Native paths, source handles, digests, raster and GPU adapters
 packages/
   PhotonStackAppCore/   Project, settings, and workspace models
   PhotonStackProcessing/ Swift-to-engine processing services
@@ -44,6 +46,137 @@ Swift packages. Image-processing operations are implemented by the shared C++
 engine and exposed to the app through the repository's bridge and CLI-facing
 services. The CLI links the same engine directly.
 
+## Workflow and project compatibility
+
+SwiftPM and CMake compile the same `core/PhotonWorkflow.cpp`. The Mac app and
+CLI use its stage membership and ordered input edges. Run
+`photonstack deep-sky schema --dependencies` for the stage of each field and
+the ordered graph. Plain `schema` keeps its original response. A new field
+defaults to invalidating the entire workflow. Assign a narrower scope only
+after checking the first operation that reads the field. Stage order and input
+order contribute to persisted fingerprints. The Swift display policy ignores
+legacy defaults while the receipt policy also accounts for stack line order.
+
+`ProjectReplayPlanner` in AppCore resolves preview, export and reusable workflow
+lineage against one snapshot. An explicit operation ID has priority. The
+legacy path fallback requires a unique enabled producer. Only preview can
+fall back to the saved workspace preview. A FITS display copy starts at its
+recorded master. Capturing the copy as a workflow can restore its original
+stack recipe. Layer dependency traversal visits each layer, artifact and edit
+ID once and shares a compiled edit graph within that traversal. Discard these
+lookups after each decision so relinks and symlink changes are observed.
+
+AppCore owns `EditOperationDefinition`, `EditParameters`, `ProcessingLimits`
+and the branch mutations on `EditGraph`. An operation definition supplies
+editable fields, structural validation and the ordered key material used
+by replay. Keep missing-value defaults at the original call site and preserve
+unknown keys when changing an existing operation. Reordering builds one
+producer and consumer index per action. Only an unambiguous linear branch
+can be rewired. A FITS display copy still breaks an upstream dependency.
+
+Both legacy JSON and journal revisions retain their existing schema. Preserve
+asset and artifact UUIDs, source paths, archived product hashes and transfer
+versions. Opening a document does not migrate it. For loose offline originals,
+select the replacement of their common parent directory. Recovery tries the
+relative subpath, then the historical flat filename. Each candidate must pass
+the existing digest, file generation and symlink checks. Unverified originals
+stay offline. Backup manifests retain their UUID layout and separate mosaic
+and calibration checks. Recovery still requires confirmation in the app.
+
+`ProjectResourcePath` interprets a stored absolute path or file URL before
+the host tries to open it. A drive or a UNC server and share form a volume.
+Directory and filename case is preserved. Backslashes inside a POSIX
+filename are literal. Archive restoration uses only the validated leaf under
+the product UUID and rejects duplicate normalized product keys. External
+Windows paths on macOS stay offline until relinked. Neither the drive letter
+nor a UNC host grants access to a local file with the same suffix.
+
+`ReviewRenderRequest` builds the preview command from typed transfer and decode
+settings. The cache uses those same decode flags. A v5 cache key selects a
+candidate only. Keep the build, image and receipt checks before reuse.
+`StagedOutputValidator` checks files and scientific bundles before the CLI
+service publishes them. The macOS adapter provides ImageIO decoding.
+The standalone portable target includes workflow policy. Project persistence,
+document UI and platform image decoding still require their own host adapters.
+
+## Platform boundaries
+
+| Concern | Shared behavior | Host implementation |
+| --- | --- | --- |
+| Image input and output | `ImageCodec` selects FITS, validates options, handles display conversion and measures output range | `Platform/RasterBackend.cpp` and `RasterMetadata.cpp` own ImageIO, Core Graphics, Apple RAW dispatch and profile selection |
+| Compute | Algorithms own scientific eligibility and CPU fallback. `Runtime/ComputePolicy.hpp` owns size thresholds and device limits | `Platform/Accelerator.hpp` binds a typed `Compute/KernelSet.hpp` at compile time |
+| Files | Native filesystem paths for I/O, UTF-8 at metadata boundaries, exclusive creation for scientific copies | `Platform/Paths` creates private cache directories and new files. Windows uses wide paths, POSIX uses owner-only directories |
+| Provenance | `DigestingFileReader` hashes each byte once, checks the original handle and checks the named file after reading | `Platform/SourceFile.hpp` handles positional reads and identity. `Platform/SHA256.hpp` selects the OS digest provider |
+| Documents | AppCore maintains project semantics and the public `FileVersionStamp` name | PhotonStorage owns file generations, SHA-256 representations, database path resolution and SQLite connections |
+
+Preserve the generation strings used by existing projects. Archived products
+use five fields. The v2 source stamp also includes modification seconds and
+nanoseconds. Revision digests remain 32-byte SQLite blobs. File and graph
+digests remain lowercase hexadecimal strings. Resolve the database parent
+before opening the leaf with no-follow semantics. A file stamp can invalidate
+an optimization but cannot establish authenticity of an archived product.
+
+### Compute dispatch
+
+Each kernel binding is optional. The compiler can remove missing operations
+on CPU-only builds. A provider can support a subset of warp, CFA, calibration,
+measurement, curves and reduction. Return a declined dispatch before publishing
+an invalid result so the caller can run the original CPU implementation.
+Keep registration, reduction and measurement thresholds consistent with
+preflight. Preserve the existing operation order and precision of each path.
+
+Metal borrows aligned buffers through synchronous completion on devices with
+unified memory. Only page-padded storage can extend a partial last page.
+Unaligned inputs and devices without sharing use staging buffers. The
+`accelerator` object in `performance.json` counts logical bytes submitted by
+successful commands, buffer allocations and reuse, and declined dispatches.
+Repeated submissions count repeatedly. These totals are independent of
+resident memory and file I/O.
+
+## Image backends
+
+The host selects one raster implementation at build time. macOS retains
+ImageIO, Core Graphics and Core Image RAW. The lightweight portable target
+keeps the unsupported raster stubs. The full Linux and Windows targets define
+`PHOTONSTACK_SYSTEM_RASTER`. All three use the existing FITS codec and
+processing kernels. The Swift project host still depends on CryptoKit and
+a Swift SQLite module. Project schemas, asset identifiers and graph keys
+are independent of the raster library.
+
+- `SystemRaster.cpp` handles profiles, orientation and proxy sizing. Little
+  CMS converts embedded RGB or grayscale profiles into display sRGB.
+  Untagged images default to sRGB. A PNG with gamma 1 and no profile is
+  treated as linear. Generated profiles use a fixed creation timestamp so
+  repeat TIFF encodes have the same file digest.
+- `RasterIO.cpp` uses libpng, libjpeg-turbo and LibTIFF. The engine stores
+  straight Float32 RGBA. PNG carries straight alpha, TIFF output carries
+  associated alpha and JPEG flattens over black in linear light. TIFF input
+  supports contiguous strips of unsigned 8/16-bit gray or RGB with optional
+  alpha. Tiled, planar and floating-point TIFF layouts are outside this
+  implementation. HEIF remains Apple-only.
+- `RawBackend.cpp` uses the LibRaw C API. Camera white balance, sensor
+  correction and interpolation produce 16-bit linear RGB. The shared RAW
+  adjustments then apply black level, balance, exposure and output transfer.
+  Fast, balanced and high use LibRaw quality levels 0, 1 and 3. Decoder
+  support, camera rendering and metadata coverage can differ from Core Image.
+- `PixelSource` converts arbitrary byte ranges with the same quantizer as
+  whole-image output. At 64 MiB of encoded pixels, macOS TIFF output uses
+  a direct provider. ImageIO controls the size and order of its reads.
+  A one-pass row producer retains the memory or private file path because
+  ImageIO can revisit earlier rows. ImageIO can allocate internal buffers
+  and a digest-only request still retains the encoded file.
+- System TIFF output converts one scanline at a time. Ordinary writes go
+  directly to libtiff. Digest and row-producer requests need seekable storage
+  for the final directory offsets. They use memory below 64 MiB and a private
+  file at or above that size. A rejected sequence leaves the destination
+  untouched. The system raster limit remains 2^28 pixels. Decoding,
+  proxy scaling and PNG/JPEG output can still require full image buffers.
+
+Compare scientific samples separately from container hashes and ICC-managed
+readback when validating across hosts. Within one backend, verify both the
+final file digest and the row-producer digest. See the
+[CPU worker checks](build.md#linux-and-windows-cpu-worker).
+
 ## Workspace responsibilities
 
 `PhotonStackRootView` composes the main split view and routes import, document,
@@ -58,6 +191,15 @@ stay coordinated here until narrower state owners can preserve those contracts.
 Pure wire-report validation is extracted into `WorkspaceReportDecoder`, with
 forwarding methods maintaining the existing model API. It has no dependency on
 workspace selection, task ownership or view rendering.
+
+`ProjectReplayPlanner` resolves source-based export names and `ExportOptions`
+selects effective depth and values. AppCore applies manual deep-sky selections.
+The workspace still handles file panels, overwrite protection and cancellation.
+`ImageWorkerRequest` in Processing serializes crop, temporal cloud correction,
+XISF exchange, channel operations, PSF operations and saved-recipe requests.
+The console keeps its explicit argument entry point. New typed commands
+must preserve the worker's argument order, optional fields and existing
+staging and result checks.
 
 `DeepSkySettingsView` reads labels, defaults, limits and applicability from the
 engine schema. Its concise presentation hides advanced defaults, never modified
@@ -85,31 +227,220 @@ guarantee for tested cases, not photometric calibration or an image-quality scor
 
 ## Resource lifetime, result reuse and storage
 
-Analysis-only runs measure eligible FITS frames concurrently within a CPU and
+`DeepSkyRunPlan` maps a desktop request to the products it needs. Assessment
+and full stacking get a new output directory and can offer an analysis
+checkpoint. A fresh run skips checkpoint discovery. An explicit refinish
+requires an unchanged stack recipe, the master and any required noise bundle.
+The service validates those inputs again during execution. A display replay
+can use a verified result under its preview or recorded-export policy. A
+scientific replay rebuilds the recorded recipe to obtain the cropped FITS.
+`DeepSkyWorkerCommand` owns the worker arguments for these paths and preflight.
+
+`DeepSkyExecutionPlan` in the engine is shared by preflight and processing.
+It resolves the requested backend against the compiled worker and checks the
+device only for a potential Metal path. Automatic registration retains the
+validated 64–240 frame FITS family. Automatic combination has an independent
+16-frame threshold and needs at least 16,384 reference pixels. Preflight
+uses header dimensions. Execution uses the measured reference. Combination
+alone does not disqualify an analysis checkpoint. A Metal registration plan
+stays ineligible even if one kernel falls back to CPU. Kernel telemetry in
+`performance.json` records the devices actually used. Plans remain transient
+and do not participate in the saved recipe or project schema.
+
+### Analysis checkpoint identity
+
+The desktop offers a candidate from the registration graph. The worker verifies
+the checksum and computes its own key from the ordered canonical paths, byte
+counts, content digests, calibration roles, effective decoder options, execution
+backend and measurement parameters. `ps_workflow_field_in_checkpoint` shares
+the recipe policy with the desktop. Unknown fields default to a miss. Sampling
+geometry and star measurement affect the key. Assessment thresholds, manual
+decisions and later processing are evaluated again on every run.
+
+On a cold, cache-eligible FITS run the first decode supplies the file digest
+through `DigestingFileReader`. Header padding, skipped regions and trailing
+bytes are covered. Repeated reads of a byte range never feed the digest twice.
+An existing checkpoint requires full validation before reuse. Independent
+noise, sensor-pattern and CFA drizzle workflows still establish distinct input
+identities before measurement. The `io.fusedHashBytes` counter is a subset of
+`io.hashedBytes` and records how much validation shared the decode pass.
+
+The CMake worker derives versioned SHA-256 digests in
+[`engine/AnalysisIdentity.cmake`](../engine/AnalysisIdentity.cmake).
+The common code, build configuration and measurement implementation always
+participate. FITS, system raster, RAW, calibration and registration code enter
+the key when those paths are used. RAW includes the raster fallback. Master
+construction depends on the stacker. Mixed read/write codecs remain conservative.
+Unclassified source files and headers participate in the common digest. When
+moving code between stages, review the unit lists and extend
+[`test_analysis_identity.py`](../tests/cli/test_analysis_identity.py).
+
+The Mac worker checks the selected Apple compiler and SDK at configure time.
+Its build timestamp and Git label remain available for provenance. A SwiftPM
+host without the generated header still uses the executable digest. The cache
+holds measurements, transforms and temporal grids together, so a change in
+any participating stage rebuilds that checkpoint as a unit. The v2 key uses
+the existing v1 binary envelope. Earlier keys safely miss. No project migration
+is required. Display previews, saved recipes and full-result receipts retain
+their existing validation rules.
+
+### Measurement and registration
+
+Analysis and full runs measure eligible FITS frames concurrently within a CPU and
 memory budget. Results are consumed in input order, including reference selection
 and its tie break. Registration workers share a read-only reference image and
 star catalog. Translation voting uses a bounded histogram and falls back to
-the original vote ordering for tied peaks. On a second uncalibrated Malvar-guarded
-FITS read, the decoder checks the scientific mosaic's SHA-256, image dimensions,
-CFA phase, gains and mask setting before reapplying stellar corrections in order.
-The bounded aperture data lives only for this analysis. Workers interpolate the
+the original vote ordering for tied peaks.
+
+For scientific Malvar interpolation of uncalibrated 16-bit Bayer data, the
+CPU reconstructs adjacent colour and green samples together. The fast path
+requires unit scale and gains, a zero offset of 0 or 32768 and no BLANK
+keyword. The stencil sums are exact in binary32. Borders, incomplete blocks
+and other sample domains use the general interpolation path.
+
+On repeat reads of uncalibrated Malvar-guarded FITS, the decoder checks
+dimensions, CFA phase, gains, mask setting and a SHA-256 digest before
+reapplying stellar corrections in order. The default digest covers the
+scientific mosaic. For dense integer input with a verified reader and at
+most 1 MiB of non-pixel data, the decoder can use the entire file instead.
+The header and integer samples then determine the mosaic exactly. Each
+repeat read must revalidate the same representation. The 64 MiB allowance
+covers registration and, for streaming stacks, the final read of selected
+frames. Records stay local to one run. Missing or incomplete records trigger
+normal stellar detection. The report counts verified replays in `io.guardHits`.
+
+Workers interpolate the
 temporal sampling grid and the adjacent pixels used to measure noise with the
 selected transform and interpolation method. With alignment disabled, the first decode supplies
 both the native measurements and the temporal grid. The grids are released
 after assessment. Completed reports retain the scalar measurements and decisions.
 Sigma/MAD clipping reuses each worker's retained-sample scratch.
 
+On cold RAW runs an admitted measurement worker hashes its source before
+decoding. Cache candidates still complete validation before reuse. CPU
+measurement of uncalibrated, all-RAW sequences can admit a second decoder
+when both native workspaces fit. The decoder settings, admission limits
+for registration and ordered publication of results stay independent.
+
+### Memory planning and preflight
+
+`Runtime/ResourcePlan.hpp` contains the host-independent calculations. The
+platform adapter samples available memory. The engine uses that estimate for
+optional caches and concurrent work. A launcher may lower the estimate for its
+child process. The full-resolution output and one active worker can exceed this
+allowance. Required allocations such as CFA drizzle retain their own safety
+checks.
+
+The analysis pass accounts for calibration masters and guarded demosaic replay
+before dividing the remainder between retained frames and transient scratch.
+At the transition to registration, all measurement workers have joined. If the
+new allowance falls below the planned scratch, the coordinator reduces worker
+admission and discards decoded inputs from the end of the queue as needed.
+The input identity checks still apply when the worker reads an image again.
+The streaming stack keeps calibration masters until its final input read.
+Other paths release them before combine.
+
+For separate measurement and registration passes, decoded lights can also
+use the idle registered-frame allowance. The aggregate limit stays fixed.
+Ordered measurement drops planes that can no longer fit before returning
+results to the queue. The coordinator samples occupancy once before starting
+the warps. When large images use the extra allowance, it limits simultaneous
+warps while keeping the worker pool available for parallel pixel operations.
+Streaming reducers borrow cached inputs during registration and consume them
+on the final pass. The reference can transfer ownership after all solves join.
+
+Large sequences of 16-bit guarded FITS can retain compact native lights.
+Each candidate RGB value must round-trip to its original Float32 bits.
+Other samples and non-unit coverage use verbatim RGBA exceptions. When
+exceptions exceed 2.5% of pixels the frame falls back to normal retention
+or a fresh read. A streaming reducer may read one upcoming FITS light
+while warping the current one. It still accumulates in selection order.
+
+After measurement, a run with at least 8 GiB available and no drop in
+the original allowance can trade scratch for registered frames if the
+estimated packed sequence fits. The new retention limit is at most 7/16
+of that allowance and 6 GiB. Worker admission uses the reduced scratch
+budget. When source windows are unavailable, a uniform full-plane FITS run
+of at least 64 candidates can also retain a partial sequence. It may use
+up to 3/8 of the allowance and 5 GiB only when the original registration
+worker ceiling still fits in the remaining scratch. The ceiling stays fixed.
+Actual reservations use encoded lengths, including exceptions.
+
+Standalone median, Sigma, Winsorized Sigma and percentile stacks use the
+same tile reader and lossless frame storage as the deep-sky reducer. They
+reserve the reference and overlapping decoder workspaces before retaining
+at most a quarter of the allowance and 3 GiB of frames. A zero allowance
+keeps row streaming to the original disk cache. Callers that supply an
+`inputConsumed` callback still get a fully closed file before each callback.
+If a full set of expanded files would exceed free space, the optional cache
+can check disk headroom incrementally as frames spill.
+
+Sensor-pattern estimation keeps a prefix of its original Float32 residual
+and confidence planes. The prefix fits within one third of the budget and
+4 GiB after reserving extraction workers and the fold combination workspace.
+Remaining planes use the existing sequential files. A tile visits the two
+stores in original frame order. All residuals are released before model
+evaluation and correction.
+
 Robust stacking limits its tile data to `StackOptions.combineTileBytes` (64 MiB by
 default). When a whole row across all frames exceeds this budget, tiles split rows
 at pixel boundaries. A budget smaller than one all-frame pixel fails before any
-input-consumed callback. File read buffers have a separate 64 MiB budget; output,
-diagnostic, registration and finishing images remain additional allocations.
+input-consumed callback. Before allocating file windows, the robust combiner
+reserves space for selected resident frames, the actual output and diagnostic
+planes, tile buffers and packed block decoders. It can disable the second tile
+and reduce concurrent decoders while preserving strip boundaries. Read-ahead
+uses at most half the sampled allowance and fits within the remaining space.
+The preflight estimate is advisory. Actual buffering depends on the selected
+frames and live memory at combine time.
+
+### Source and temporary volumes
+
+`Platform/StorageProfile.hpp` resolves volume hints. `Storage/AccessPlan.hpp`
+sets concurrency ceilings and the maximum encoded read window per disk file.
+An observed network volume reduces concurrency for mixed input directories.
+The temporary directory is classified independently when a file is needed.
+The Mac worker forwards these optional environment settings.
+
+| Setting | Applies to | Accepted values |
+| --- | --- | --- |
+| `PHOTONSTACK_SOURCE_STORAGE` | Measurement, registration and reads from original FITS during integration | `local`, `ssd`, `hdd`, `network` |
+| `PHOTONSTACK_WORK_STORAGE` | Reads of registered temporary planes | `local`, `ssd`, `hdd`, `network` |
+
+| Profile | Maximum concurrent frames | Maximum tile readers | Additional encoded window |
+| --- | ---: | ---: | ---: |
+| Local or SSD | 32 | 8 | 0 |
+| HDD | 2 | 1 | 4 MiB |
+| Network | 4 | 4 | 2 MiB |
+
+Unset or unknown values use native network detection and otherwise retain
+local defaults. Use the HDD hint for known rotating disks. A USB connection
+alone gives no reliable indication of drive type. The reader reserves decoded
+windows first and coalesces complete adjacent encoded blocks only when at
+least two blocks fit. All additional encoded windows together use at most
+256 MiB of the existing read-ahead allowance. Memory-backed frames bypass
+file opens. `performance.json` records the chosen profiles, logical spill
+bytes, read calls and packed resident bytes. Device write totals can differ
+because filesystem caching and other processes affect the physical drive.
+These decisions, offsets and buffers expire with the run. Project files,
+recipe fields and archived science products do not store them.
+
+[Windowed registration](architecture-v2.md#temporary-frame-storage) interleaves
+source reads across many selected frames. With no hint, it is restricted to
+the startup data volume on Apple Silicon. The `ssd` hint explicitly enables
+eligibility on other fast volumes. Other hints retain the ordinary aligned
+cache for the whole sequence. Source windows include CPU registration work
+and use the combine worker budget. The table's tile reader limits apply to
+the ordinary cache path. A slow temporary volume also limits mixed reads.
+
+### Preflight estimates
 
 `DeepSkyPreflight` shares the canonical C++ recipe and header inspector. Opening
 the resource estimate requests an asynchronous read-only plan. The view drops
 stale results after settings or destination changes. Capacity reflects the disk
 space available at the time of the check. See the CLI resource-planning contract
 for the scope of the buffer and storage estimates.
+
+### Result receipts and storage
 
 `DeepSkyResultReuse` records an exact canonical recipe, app/CLI identities, source
 content hashes, report hash and developed-image hash. Source identity includes
@@ -146,6 +477,14 @@ acceptance and native UI inspection distinct. A successful report proves executi
 not the absence of residual gradients, clipping, trails or lost faint structure.
 Real-image acceptance uses explicit input manifests, fresh output directories and
 source hash checks; existing projects and originals are not fixtures.
+
+Use `tools/scripts/qa/workflow_parity.py` once per engine and backend with
+the same recipe and fresh output directories. Pass the first run to
+`--baseline` for exact comparisons and use `--verify-inputs` to check
+originals. For a known accelerator workload add `--require-accelerator`
+or `--require-shared-output` on unified memory. A CPU run rejects unexpected
+accelerator activity. Compare CPU and Metal against their own prior results.
+Use the separate backend comparison for cross-backend numerical tolerances.
 
 ## Build structure
 

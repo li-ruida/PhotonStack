@@ -17,6 +17,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 
 namespace {
@@ -27,8 +28,17 @@ constexpr std::size_t maxPixels = 16 * 1024 * 1024;
 
 template <class T> T number(const std::string& token) {
     T value{};
-    const auto [end, error] = std::from_chars(token.data(), token.data() + token.size(), value);
-    if (error != std::errc{} || end != token.data() + token.size() || !std::isfinite(double(value)))
+    bool valid;
+    if constexpr (requires { std::from_chars(token.data(), token.data() + token.size(), value); }) {
+        const auto [end, error] = std::from_chars(token.data(), token.data() + token.size(), value);
+        valid = error == std::errc{} && end == token.data() + token.size();
+    } else {
+        // Older libc++ has only the integer overload.
+        std::istringstream input(token);
+        input.imbue(std::locale::classic());
+        valid = !token.starts_with('+') && (input >> std::noskipws >> value) && input.eof();
+    }
+    if (!valid || !std::isfinite(double(value)))
         throw std::invalid_argument("Invalid finite plan number: " + token);
     return value;
 }
@@ -283,7 +293,7 @@ int runFrequencyStack(const std::vector<std::string>& args) {
     // numerator/information spectra before admitting the one-read RGB path.
     const auto bins = plan.fh * stride;
     const auto parallelBytes = plan.w * plan.h * 32ULL + plan.fw * plan.fh * 48ULL + bins * 160ULL;
-    const std::size_t channelsPerPass = parallelBytes <= photonstack::detail::workingMemoryBudget() ? 3 : 1;
+    const std::size_t channelsPerPass = parallelBytes <= photonstack::detail::optionalMemoryBudget() ? 3 : 1;
     for (std::size_t first = 0; first < 3; first += channelsPerPass) {
         std::vector<FrequencyCoadd> accumulators;
         accumulators.reserve(channelsPerPass);

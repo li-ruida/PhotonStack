@@ -138,6 +138,13 @@ int main() {
         require(detail::analysisFrameCapacity(0, 0, 20, 192, 3 * gib, 12) == 1);
 
         require(detail::analysisFrameCapacity(2 * megapixel, 0, 2050, 64, 12 * gib, 16) == 16);
+        {
+            const detail::ScopedRangeWorkerLimit parent(2);
+            detail::orderedAnalysisFrames(6, [](std::size_t) { return true; },
+                [](std::size_t) { return 8U; },
+                [](std::size_t) { return detail::rangeWorkerLimit; },
+                [](std::size_t, std::size_t inner) { require(inner == 1); });
+        }
 
         // Frame 0 waits for frame 1 to finish. Results must nevertheless
         // be committed in source order, on the thread issuing progress.

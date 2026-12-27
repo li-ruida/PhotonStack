@@ -1,19 +1,22 @@
-#include "photonstack/StageProfile.hpp"
+#include "DeepSkyWorkflowInternal.hpp"
 #include "RegisteredStackCache.hpp"
-#include "WideFieldRestoration.hpp"
-#include "photonstack/DeepSkyWorkflow.hpp"
-#include "photonstack/BackgroundDenoiser.hpp"
+#include "FrameReadAhead.hpp"
 #include "photonstack/FitsCodec.hpp"
 #include "photonstack/MonoStack.hpp"
 #include "photonstack/FileDigest.hpp"
 #include "photonstack/SensorPatternBuilder.hpp"
 #include "photonstack/DeepSkyRecipe.hpp"
-#include "CoverageCrop.hpp"
 #include "DeepSkyNoiseReference.hpp"
 #include "DeepSkyDrizzle.hpp"
 #include "DeepSkyAnalysisScheduling.hpp"
 #include "DeepSkyAnalysisCache.hpp"
+#include "Registration/MovingStarCatalog.hpp"
+#include "Registration/BandRenderer.hpp"
+#include "RawReviewCache.hpp"
 #include "DemosaicStarGuard.hpp"
+#include "photonstack/Storage/CompactLight.hpp"
+#include "Platform/StorageProfile.hpp"
+#include "Platform/RasterBackend.hpp"
 #include <fstream>
 #include <iomanip>
 
@@ -22,9 +25,9 @@
 #include "photonstack/ImageCodec.hpp"
 #include "photonstack/ImageInspector.hpp"
 #include "photonstack/RawCodec.hpp"
-#include "photonstack/NonlocalDenoiser.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -37,13 +40,11 @@ namespace photonstack {
 namespace fs = std::filesystem;
 namespace {
 
-struct WorkflowFailure : std::runtime_error {
-    std::string code;
-    WorkflowFailure(std::string code, std::string message) : std::runtime_error(message), code(std::move(code)) {}
-};
-void ensure(bool ok, const std::string& code, const std::string& message) {
-    if (!ok) throw WorkflowFailure(code, message);
-}
+using detail::workflow::WorkflowFailure;
+using detail::workflow::ensure;
+using detail::workflow::finishImage;
+using detail::workflow::write;
+
 struct OwnedWorkDirectory {
     fs::path path;
     ~OwnedWorkDirectory() { if (!path.empty()) { std::error_code e; fs::remove_all(path, e); } }
@@ -53,255 +54,21 @@ void checkIdentity(const DeepSkyFrameReport& frame) {
         fs::last_write_time(frame.input).time_since_epoch().count() == frame.modifiedTicks,
         "InputChanged", "Source changed during processing: " + frame.input.string());
 }
-void write(const ImageBuffer& image, const fs::path& output) {
-    const detail::StageScope timer(detail::Stage::Write);
-    ImageWriteOptions options;
-    options.bitDepth = ImageWriteBitDepth::Sixteen;
-    const auto r = ImageCodec().write(image, output, options);
-    ensure(r.ok, r.errorCode, r.message);
-}
-ImageBuffer denoiseMap(const ImageBuffer& image, double noise, double amount) {
-    const auto w = image.width, h = image.height;
-    std::vector<double> summed(std::size_t(w + 1) * (h + 1), 0);
-    std::vector<float> residual(image.pixelCount(), 0);
-    const auto luma = [&](std::size_t p) {
-        return .2126 * image.pixels[p * image.channels] + .7152 * image.pixels[p * image.channels + 1] +
-            .0722 * image.pixels[p * image.channels + 2];
-    };
-    for (std::uint32_t y = 0; y < h; ++y) {
-        double row = 0;
-        for (std::uint32_t x = 0; x < w; ++x) {
-            row += luma(std::size_t(y) * w + x);
-            summed[std::size_t(y + 1) * (w + 1) + x + 1] = row + summed[std::size_t(y) * (w + 1) + x + 1];
-        }
-    }
-    for (std::uint32_t y = 0; y < h; ++y)
-        for (std::uint32_t x = 0; x < w; ++x) {
-            const auto x0 = x > 2 ? x - 2 : 0, y0 = y > 2 ? y - 2 : 0;
-            const auto x1 = std::min(w, x + 3), y1 = std::min(h, y + 3);
-            const double sum = summed[std::size_t(y1) * (w + 1) + x1] - summed[std::size_t(y0) * (w + 1) + x1] -
-                summed[std::size_t(y1) * (w + 1) + x0] + summed[std::size_t(y0) * (w + 1) + x0];
-            residual[std::size_t(y) * w + x] = float(std::max(0.0, luma(std::size_t(y) * w + x) - sum / ((x1 - x0) * (y1 - y0))));
-        }
-    ImageBuffer blend;
-    blend.width = w; blend.height = h; blend.channels = 1; blend.format = PixelFormat::Float32Gray;
-    blend.pixels.resize(blend.sampleCount());
-    const double start = std::max(1.e-6, 5 * noise), span = std::max(1.e-6, 12.5 * noise);
-    for (std::uint32_t y = 0; y < h; ++y)
-        for (std::uint32_t x = 0; x < w; ++x) {
-            double peak = 0;
-            for (std::uint32_t yy = y > 3 ? y - 3 : 0; yy < std::min(h, y + 4); ++yy)
-                for (std::uint32_t xx = x > 3 ? x - 3 : 0; xx < std::min(w, x + 4); ++xx)
-                    peak = std::max(peak, double(residual[std::size_t(yy) * w + xx]));
-            blend.pixels[std::size_t(y) * w + x] = float(amount * (1 - std::clamp((peak - start) / span, 0.0, 1.0)));
-        }
-    return blend;
-}
-void finishImage(ImageBuffer stacked, const fs::path& directory, const DeepSkyWorkflowOptions& o,
-                 DeepSkyWorkflowResult& result, const std::function<void(const std::string&, double)>& emit,
-                 ImageBuffer noise = {}) {
-        const detail::StageScope timer(detail::Stage::Develop);
-        const bool independent = o.noiseModel==DeepSkyNoiseModel::IndependentLuminance;
-        ensure(o.noiseModel==DeepSkyNoiseModel::Scene || independent, "ArgumentInvalid", "Invalid luminance noise model");
-        ensure(!independent || (o.denoiseH==0 && !noise.empty() && noise.width==stacked.width && noise.height==stacked.height),
-               "NoiseReferenceInvalid", "Independent luminance noise requires a matching stack diagnostic and NLM disabled");
-        ensure(std::isfinite(o.denoiseH) && (o.denoiseH == -1 || o.denoiseH >= 0) &&
-               std::isfinite(o.denoiseBlend) && o.denoiseBlend >= 0 && o.denoiseBlend <= 1 &&
-               std::isfinite(o.multiscale.luminance) && o.multiscale.luminance >= 0 && o.multiscale.luminance <= 1 &&
-               std::isfinite(o.multiscale.chroma) && o.multiscale.chroma >= 0 && o.multiscale.chroma <= 1 &&
-               o.multiscale.scales >= 1 && o.multiscale.scales <= 6 &&
-               std::isfinite(o.backgroundDenoiseStrength) && o.backgroundDenoiseStrength >= 0 && o.backgroundDenoiseStrength <= 1,
-               "ArgumentInvalid", "Invalid denoise options");
-        emit("crop", .86);
-        // Resampling a constant unit mask can round down by one Float32 ULP.
-        // A single such interior pixel splits the common-coverage rectangle.
-        // Canonicalize only that neighbor on the working copy, leaving the
-        // linear master and genuinely fractional coverage untouched.
-        if (stacked.channels == 4) {
-            const float roundedUnit = std::nextafter(1.0F, 0.0F);
-            for (std::size_t i = 3; i < stacked.pixels.size(); i += 4)
-                if (stacked.pixels[i] == roundedUnit) stacked.pixels[i] = 1.0F;
-        }
-        auto rectangle = detail::coverageRectangle(stacked, o.cropCoverage);
-        ensure(rectangle.width > 2ULL * o.cropInset + 15 && rectangle.height > 2ULL * o.cropInset + 15,
-            "CoverageInsufficient", "No sufficiently large common-coverage rectangle; review registration and crop settings");
-        rectangle.x += o.cropInset; rectangle.y += o.cropInset;
-        rectangle.width -= 2 * o.cropInset; rectangle.height -= 2 * o.cropInset;
-        result.cropX = rectangle.x; result.cropY = rectangle.y; result.cropWidth = rectangle.width; result.cropHeight = rectangle.height;
-        auto image = detail::crop(std::move(stacked), rectangle);
-        if (independent) noise = detail::crop(std::move(noise), rectangle);
-        if (!o.developEnabled) {
-            // Preserve the same product slots for project replay. The FITS copy
-            // contains cropped linear samples. The TIFF writer only encodes
-            // linear RGB as 16-bit sRGB, with no per-channel sky subtraction.
-            result.backgroundMaster = directory / "stack-cropped.fits";
-            result.developed = directory / "stack-preview.tiff";
-            emit("write", .95);
-            write(image, result.backgroundMaster);
-            // FITS in detector counts can lie entirely above the sRGB unit
-            // interval. Only when most covered pixels would be solid white,
-            // express the viewing copy in peak-relative units, equally for RGB.
-            std::size_t valid = 0, white = 0;
-            float peak = 1;
-            for (std::size_t i = 0; i < image.pixels.size(); i += image.channels) {
-                const auto* p = image.pixels.data() + i;
-                if ((image.channels == 4 && !(p[3] > 0)) || !std::isfinite(p[0]) ||
-                    !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
-                ++valid;
-                white += std::min({p[0], p[1], p[2]}) >= 1;
-                peak = std::max({peak, p[0], p[1], p[2]});
-            }
-            if (white > valid / 2 && peak > 1) {
-                result.development.whitePoint = peak;
-                for (std::size_t i = 0; i < image.pixels.size(); i += image.channels)
-                    for (int c = 0; c < 3; ++c) image.pixels[i + c] /= peak;
-            }
-            write(image, result.developed);
-            return;
-        }
-        if (o.alignChannels) {
-            const detail::StageScope channelTimer(detail::Stage::Channels);
-            emit("align-color-channels", .87);
-            result.channelAlignment = ChannelAlignment().apply(image);
-            ensure(result.channelAlignment.ok, result.channelAlignment.errorCode, result.channelAlignment.message);
-            if(independent) {
-                auto transformed=ChannelAlignment().applyMeasured(noise,result.channelAlignment);
-                ensure(transformed.ok,transformed.errorCode,transformed.message);
-                noise=std::move(transformed.image);
-            }
-            image = std::move(result.channelAlignment.image);
-        }
-        emit("background", .88);
-        if (o.background == DeepSkyBackground::Polynomial || o.background == DeepSkyBackground::PolynomialAndGrid) {
-            const detail::StageScope backgroundTimer(detail::Stage::Background);
-            auto options = o.polynomial;
-            for (auto& e : options.exclusions) { e.x -= rectangle.x; e.y -= rectangle.y; }
-            auto background = BackgroundExtractor().extractPolynomial(image, options);
-            ensure(background.ok, background.errorCode, background.message); image = std::move(background.image);
-        }
-        if (o.background == DeepSkyBackground::Grid || o.background == DeepSkyBackground::PolynomialAndGrid) {
-            const detail::StageScope backgroundTimer(detail::Stage::Background);
-            auto options = o.grid;
-            options.exclusions = o.polynomial.exclusions;
-            for (auto& e : options.exclusions) { e.x -= rectangle.x; e.y -= rectangle.y; }
-            auto background = BackgroundExtractor().extractGrid(image, options);
-            ensure(background.ok, background.errorCode, background.message); image = std::move(background.image);
-        }
-        result.backgroundMaster = directory / "stack-background.fits"; write(image, result.backgroundMaster);
-        // The reference is this run's own background-corrected image: matching
-        // calibration, units, channel alignment and crop, never an unrelated
-        // file. Keep one optional full-size RGB copy; no extra disk snapshot.
-        ImageBuffer developmentReference;
-        if (o.lockDenoiseStretch) developmentReference = image;
-        if (o.denoiseH != 0) {
-            emit("denoise", .91);
-            auto q = o.quality; q.measureStars = false;
-            const auto measured = SequenceQualityAnalyzer().sample(image, q);
-            ensure(measured.ok, measured.errorCode, measured.message);
-            result.denoiseH = o.denoiseH < 0 ? std::max(1.e-6, measured.noise * 3) : o.denoiseH;
-            auto blend = denoiseMap(image, measured.noise, o.denoiseBlend);
-            auto denoised = NonlocalDenoiser().apply(image, blend, {.h = result.denoiseH});
-            ensure(denoised.ok, denoised.errorCode, denoised.message); image = std::move(denoised.image);
-            if (o.saveDenoiseStages) write(image, directory / "stack-denoised.fits");
-        }
-        if (o.multiscale.luminance > 0 || o.multiscale.chroma > 0) {
-            emit("multiscale-denoise", .94);
-            auto q = o.quality; q.measureStars = false;
-            const auto measured = SequenceQualityAnalyzer().sample(image, q);
-            ensure(measured.ok, measured.errorCode, measured.message);
-            auto blend = denoiseMap(image, measured.noise, 1);
-            auto multiscale=o.multiscale;
-            if(independent) multiscale.noiseReferenceScope=MultiscaleNoiseReferenceScope::LuminanceOnly;
-            // The fitted additive background is held fixed for this conditional
-            // noise estimate. Subtracting the scene's model from a zero-signal
-            // diagnostic would introduce false structure. Background-fit error,
-            // shared patterns and PSF leakage are not modeled by this reference.
-            auto reduced = MultiscaleDenoiser().apply(image, blend, multiscale, independent?&noise:nullptr);
-            ensure(reduced.ok, reduced.errorCode, reduced.message); image = std::move(reduced.image);
-            result.independentLuminanceNoise=independent && o.multiscale.luminance>0;
-            if (o.saveDenoiseStages) write(image, directory / "stack-multiscale.fits");
-        }
-        if (o.backgroundDenoiseStrength > 0) {
-            emit("background-denoise", .945);
-            auto q = o.quality; q.measureStars = false;
-            const auto measured = SequenceQualityAnalyzer().sample(image, q);
-            ensure(measured.ok, measured.errorCode, measured.message);
-            auto blend = denoiseMap(image, measured.noise, 1);
-            // The same explicit target regions used for background extraction
-            // retain their pixels exactly, with a smooth transition outside.
-            for (const auto& e : o.polynomial.exclusions) {
-                ensure(std::isfinite(e.x) && std::isfinite(e.y) && std::isfinite(e.major) &&
-                    std::isfinite(e.minor) && std::isfinite(e.angleDegrees) && e.major > 0 && e.minor > 0,
-                    "ArgumentInvalid", "Invalid background denoise target region");
-                const double a = e.angleDegrees * 3.14159265358979323846 / 180;
-                const double ca = std::cos(a), sa = std::sin(a);
-                for (unsigned y=0;y<image.height;++y) for (unsigned x=0;x<image.width;++x) {
-                    const double dx = x + double(rectangle.x) - e.x, dy = y + double(rectangle.y) - e.y;
-                    const double radius = std::hypot((ca*dx+sa*dy)/e.major, (-sa*dx+ca*dy)/e.minor);
-                    const double t = std::clamp((radius-1)*5, 0., 1.);
-                    blend.pixels[std::size_t(y)*image.width+x] *= float(t*t*(3-2*t));
-                }
-            }
-            auto reduced = BackgroundDenoiser().apply(image, blend, o.backgroundDenoiseStrength);
-            ensure(reduced.ok, reduced.errorCode, reduced.message); image = std::move(reduced.image);
-            if (o.saveDenoiseStages) write(image, directory / "stack-background-denoised.fits");
-        }
-        ensure(o.starRestoration >= 0 && o.starRestoration <= 1, "ArgumentInvalid", "Invalid star restoration strength");
-        if (o.starRestoration > 0) {
-            emit("star-restoration", .948);
-            auto q = o.quality;
-            q.measureStars = false;
-            const auto measured = SequenceQualityAnalyzer().sample(image, q);
-            if (measured.ok)
-                result.restoredFieldNodes = detail::restoreWideFieldStars(
-                    image, float(o.starRestoration), float(measured.noise), o.recoverStarWings);
-            if (o.saveDenoiseStages) write(image, directory / "stack-stars-restored.fits");
-        }
-        emit("develop", .95);
-        result.development = AstroDevelop().apply(image, o.develop,
-            o.lockDenoiseStretch ? &developmentReference : nullptr);
-        result.denoiseStretchLocked = o.lockDenoiseStretch && result.development.ok;
-        ensure(result.development.ok, result.development.errorCode, result.development.message);
-        result.developed = directory / "developed.tiff"; write(result.development.image, result.developed);
-        result.development.image = {};
-}
 } // namespace
 
-DeepSkyWorkflowOptions::DeepSkyWorkflowOptions() {
-    stack.method = StackMethod::WinsorizedSigmaClip;
-    stack.winsorizedSigma = {.sigmaLow = 3, .sigmaHigh = 3};
-    stack.sigma = {.sigmaLow = 3, .sigmaHigh = 3, .medianMad = false, .iterations = 3};
-    stack.alignSimilarity = true;
-    stack.fitsDemosaic = FitsDemosaic::MalvarGuarded;
-    stack.interpolation = RegistrationInterpolation::Bicubic;
-    stack.normalizeBackground = true;
-    stack.registration.minimumMatches = 30;
-    stack.registration.similarityFallbackToTranslation = false;
-    stack.collectRejectionMaps = true;
-    quality.applySelection = true;
-    polynomial.extraction.preserveBrightness = false;
-    polynomial.extraction.clampOutput = false;
-    grid.extraction.preserveBrightness = false;
-    grid.extraction.clampOutput = false;
-    grid.columns = 6; grid.rows = 8;
-    grid.extrapolateEdges = true;
-    multiscale.luminance = .6; multiscale.chroma = .8;
-    develop.toneCurve = AstroToneCurve::Asinh;
-    develop.shadowNeutralization = .8F;
-    develop.starColorCleanup = .8F;
-    develop.background = .018F; develop.brightness = 1; develop.saturation = .8F;
-}
-
-DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, const fs::path& directory,
-                                         const DeepSkyWorkflowOptions& o, const DeepSkyProgress& progress) const {
+static DeepSkyWorkflowResult runLights(const std::vector<fs::path>& inputs, const fs::path& directory,
+                                      const DeepSkyWorkflowOptions& o, const DeepSkyProgress& progress,
+                                      double& lastFraction, std::vector<std::optional<FileVersion>>& inputVersions) {
     DeepSkyWorkflowResult result;
     OwnedWorkDirectory work;
-    double lastFraction = 0;
+    const bool retry = !inputVersions.empty();
     const auto emit = [&](const std::string& stage, double fraction, std::size_t step = 0, std::size_t total = 0) {
         lastFraction = std::clamp(fraction, lastFraction, 1.);
         if (progress) progress(stage, lastFraction, step, total ? total : inputs.size());
     };
     try {
+        result.plan = DeepSkyExecutionPlan::forLights(inputs, o);
+        const auto& plan = result.plan;
         ensure(std::isfinite(o.drizzleScale) && o.drizzleScale>=1 && o.drizzleScale<=3 &&
                std::isfinite(o.drizzlePixfrac) && o.drizzlePixfrac>=.1 && o.drizzlePixfrac<=1,
                "ArgumentInvalid", "Invalid CFA Drizzle geometry");
@@ -310,7 +77,7 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                !o.stack.alignDistortion && !o.sensorPattern && o.noiseModel==DeepSkyNoiseModel::Scene &&
                o.darks.empty() && o.biases.empty() && o.flats.empty()),
                "CfaDrizzleUnsupported", "CFA Drizzle requires average without rejection, normalization or distortion; calibrate sensor lights first");
-        const bool independentNoise=o.noiseModel==DeepSkyNoiseModel::IndependentLuminance && !o.analysisOnly;
+        const bool independentNoise = o.noiseModel == DeepSkyNoiseModel::IndependentLuminance && !plan.analysisOnly();
         ensure(o.noiseModel==DeepSkyNoiseModel::Scene || o.noiseModel==DeepSkyNoiseModel::IndependentLuminance,
                "ArgumentInvalid", "Invalid luminance noise model");
         ensure(!independentNoise || (o.denoiseH==0 && o.stack.method==StackMethod::SigmaClip),
@@ -337,14 +104,13 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         std::set<fs::path> unique;
         std::set<std::string> sourceDigests;
         FitsSensorIdentity sensorIdentity;
-        bool cacheSupported = !o.sensorPattern && !o.cfaDrizzle && !o.stack.alignDistortion &&
-            o.noiseModel == DeepSkyNoiseModel::Scene;
+        bool cacheSupported = plan.cacheSupported();
         if (!cacheSupported) {
             result.analysisCacheStatus = "unsupported";
-            result.analysisCacheMessage = "Analysis reuse is not supported for sensor-pattern, CFA drizzle, distortion or independent-noise modes; recomputing";
+            result.analysisCacheMessage = plan.cacheMessage();
         }
         result.frames.resize(inputs.size());
-        std::vector<std::optional<FileVersion>> inputVersions(inputs.size());
+        if (!retry) inputVersions.resize(inputs.size());
         const auto checkLight = [&](std::size_t i) {
             const auto& frame = result.frames[i];
             std::error_code error;
@@ -353,36 +119,19 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
             ensure(inputVersions[i] && regularFileVersion(frame.input) == inputVersions[i], "InputChanged",
                    "Source changed during processing: " + inputs[i].string());
         };
-        // Promote only the real-data validated family. Sparse grid analysis,
-        // small batches and unrelated algorithms retain their CPU path.
-        const bool automaticMetal = o.computeBackend == ComputeBackend::Automatic &&
-            !o.analysisOnly && !o.sensorPattern && inputs.size() >= 64 && inputs.size() <= 240 &&
-            o.darks.empty() && o.biases.empty() && o.flats.empty() &&
-            o.stack.alignSimilarity && o.stack.interpolation == RegistrationInterpolation::Bicubic &&
-            o.stack.fitsDemosaic == FitsDemosaic::MalvarGuarded && o.stack.debayerFits &&
-            o.stack.method == StackMethod::WinsorizedSigmaClip && o.stack.frameWeights.empty() &&
-            std::all_of(inputs.begin(), inputs.end(), [](const auto& path) { return isFitsPath(path); });
-        const auto backend = !o.gpuAcceleration ? ComputeBackend::CPU :
-            automaticMetal ? ComputeBackend::Metal : o.computeBackend;
-        // Sparse analysis renders on CPU, while full-image Metal warps may differ
-        // at threshold boundaries. Keep that family on the existing cold path.
-        if (cacheSupported && backend == ComputeBackend::Metal) {
-            cacheSupported = false;
-            result.analysisCacheStatus = "unsupported";
-            result.analysisCacheMessage = "Analysis reuse is not supported for Metal full-image registration; recomputing";
-        }
+        const auto backend = plan.backend;
         const detail::StageScope execution({detail::currentStage.profile, detail::currentStage.stage,
-                                            backend == ComputeBackend::Metal});
+                                            plan.metalRegistration()});
         ImageReadOptions readOptions;
         readOptions.raw = o.stack.raw; readOptions.raw.linearOutput = true;
-        readOptions.raw.useGPU = o.gpuAcceleration && backend != ComputeBackend::CPU;
+        readOptions.raw.useGPU = backend != ComputeBackend::CPU;
         // Calibration inputs must retain the same decoder response as existing
         // masters. Decide how to read lights after capturing their identities.
         readOptions.raw.suppressSharpening = false;
         readOptions.fits.mode = FitsDecodeMode::Scientific;
         readOptions.fits.maskNonFinitePixels = true;
         readOptions.fits.debayer = o.stack.debayerFits;
-        readOptions.fits.preferMetal = backend == ComputeBackend::Metal;
+        readOptions.fits.preferMetal = plan.metalRegistration();
         readOptions.fits.demosaic = o.stack.fitsDemosaic;
         readOptions.fits.cfaInterpolationGains = o.stack.cfaInterpolationGains;
         const ImageCodec codec;
@@ -430,11 +179,13 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         const auto masterValidation = Calibrator::validateMasters(calibration);
         calibration.masterValidation = &masterValidation;
         const bool calibrated = calibration.dark || calibration.bias || calibration.flat;
-        const bool alignFrames = o.stack.alignTranslation || o.stack.alignSimilarity ||
-                                 o.stack.alignAffine || o.stack.alignDistortion;
+        const bool alignFrames = plan.alignFrames;
+        const auto available = detail::optionalMemoryBudget();
+        const auto masterBytes = (masterDark.pixels.size() + masterBias.pixels.size() + masterFlat.pixels.size()) * sizeof(float);
+        const bool rawStack = std::all_of(inputs.begin(), inputs.end(), isRawPath);
         std::vector<detail::GuardReplay> guardReplay;
         constexpr std::size_t replayBudget = 64 * 1024 * 1024;
-        if (alignFrames && !o.sensorPattern && !calibrated && readOptions.fits.debayer &&
+        if (!rawStack && available >= replayBudget && alignFrames && !o.sensorPattern && !calibrated && readOptions.fits.debayer &&
             readOptions.fits.demosaic == FitsDemosaic::MalvarGuarded) {
             const auto perFrame = std::min<std::size_t>(5000,
                 replayBudget / inputs.size() / std::max<std::size_t>(80, sizeof(detail::GuardAperture)));
@@ -443,17 +194,48 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         }
         auto* io = detail::currentStage.profile ? &detail::currentStage.profile->io : nullptr;
         std::vector<unsigned char> readOnce(io ? inputs.size() : 0);
-        const auto readLight = [&](std::size_t index) {
+        // A candidate must be authenticated before using any cached evidence.
+        // Cold FITS runs can hash the same chunks that supply the first decode.
+        const auto measureDigest = [&](const fs::path& path) {
+            return cacheSupported && !plan.validateCandidate && !independentNoise && !o.sensorPattern &&
+                !o.cfaDrizzle && (isFitsPath(path) || isRawPath(path));
+        };
+        std::vector<detail::DenseCFA> layouts;
+        const auto recordRead = [&](std::size_t index) {
             if (io) {
                 ++io->lightReads;
                 if (std::exchange(readOnce[index], 1)) ++io->repeatReads;
             }
+        };
+        const auto readLight = [&](std::size_t index, bool measuring = false) {
+            recordRead(index);
             const auto& path = result.frames[index].input;
-            if (!guardReplay.empty() && isFitsPath(path)) {
-                auto decoded = detail::readAnalysisFits(path, readOptions.fits, guardReplay[index]);
+            auto* layout = layouts.empty() ? nullptr : &layouts[index];
+            const bool digestNow = measuring && measureDigest(path);
+            if (digestNow && isRawPath(path)) {
+                // Cold RAW jobs may hash in the admitted worker, before the
+                // decoder opens the file. Cache candidates stay on preflight.
+                const detail::StageScope digestStage(detail::Stage::InputHash);
+                result.frames[index].sha256 = fileSHA256(path);
+                if (io) io->hashedBytes += result.frames[index].bytes;
+                checkLight(index);
+            }
+            if (digestNow && isFitsPath(path)) {
+                auto& frame = result.frames[index];
+                auto decoded = detail::measureFitsWithDigest(path, readOptions.fits, calibrated ? &calibration : nullptr,
+                    guardReplay.empty() ? nullptr : &guardReplay[index], frame.sha256, layout);
+                if (io) {
+                    io->hashedBytes += frame.bytes;
+                    io->fusedHashBytes += frame.bytes;
+                }
+                return decoded;
+            }
+            if (!guardReplay.empty() && (measuring || guardReplay[index].ready()) && isFitsPath(path)) {
+                auto decoded = detail::readAnalysisFits(path, readOptions.fits, guardReplay[index], layout);
                 if (io && guardReplay[index].replayedLastRead()) ++io->guardHits;
                 return decoded;
             }
+            if (layout && isFitsPath(path)) return detail::readRegistrationFits(path, readOptions.fits, *layout);
             if (!calibrated) return codec.read(path, readOptions);
             if (isFitsPath(path)) return FitsCodec().read(path, readOptions.fits, &calibration);
             auto read = codec.read(path, readOptions);
@@ -465,66 +247,190 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         };
         const SequenceQualityAnalyzer analyzer;
         std::vector<fs::path> aligned(inputs.size());
-        const bool directCache = o.usesRegisteredCache();
-        const bool streamSelected = o.streamsSelectedFrames();
+        const bool directCache = plan.registeredCache;
+        const bool streamSelected = plan.streamSelected;
         const auto suffix = directCache ? ".f32" : ".fits";
         std::vector<detail::RegisteredFrame> registered(inputs.size());
         const bool assessNativeGrid = !alignFrames;
         // Analysis ends after assessment. Reserve the stack/finish range only
         // for full runs, so the review progress bar uses its full scale.
-        const double measureEnd = o.analysisOnly ? (assessNativeGrid ? .96 : .40) : .20;
-        const double alignEnd = o.analysisOnly ? .98 : .55;
+        const double measureEnd = plan.analysisOnly() ? (assessNativeGrid ? .96 : .40) : .20;
+        const double alignEnd = plan.analysisOnly() ? .98 : .55;
         std::vector<SequenceFrameSample> samples(inputs.size());
         std::size_t reference = 0;
         double best = -1;
-        const auto cpuLimit = std::min<std::size_t>(detail::hardwareWorkerLimit(),
-            o.analysisWorkers == 0 ? detail::hardwareWorkerLimit() : o.analysisWorkers);
-        const auto available = cpuLimit > 1 ? detail::workingMemoryBudget() : 0;
-        const auto masterBytes = (masterDark.pixels.size() + masterBias.pixels.size() + masterFlat.pixels.size()) * sizeof(float);
+        const auto cpuLimit = o.analysisWorkers ? std::min<std::size_t>(detail::rangeWorkerLimit, o.analysisWorkers)
+                                                : detail::rangeWorkerLimit;
         const auto reserved = masterBytes + (guardReplay.empty() ? 0 : replayBudget);
         // Include simultaneous RGBA, interpolation planes, warp, and calibrated intermediates.
-        const std::uint64_t pixelBytes = 64 + (calibrated ? 32 : 0) + (o.sensorPattern ? 32 : 0) +
+        const std::uint64_t pixelBytes = runtime::analysisScratchBytesPerPixel +
+            (calibrated ? 32 : 0) + (o.sensorPattern ? 32 : 0) +
             (o.stack.fitsDemosaic == FitsDemosaic::Menon || o.stack.fitsDemosaic == FitsDemosaic::Ratio ? 64 : 0);
         const auto stars = std::uint64_t(o.stack.registration.starDetection.maxStars);
         // The translation vote tie path can retain a hash bin for every pair.
         const auto matchingBytes = stars > 8192 ? available : std::max<std::uint64_t>(128ULL << 20, 128 * stars * stars);
-        const auto unreserved = available > reserved ? available - reserved : 0;
+        const auto unreserved = cpuLimit > 1 ? runtime::remainingBytes(available, reserved) : 0;
         runtime::FrameResources resources(inputs.size(), unreserved,
-            alignFrames || (streamSelected && !o.analysisOnly), directCache && !o.analysisOnly);
-        const auto memoryBudget = resources.transientBytes();
-        storage::SpillWriter cacheWriter;
-        const auto saveAligned = [&](std::size_t index, auto&& image) {
+            alignFrames || (streamSelected && !plan.analysisOnly()), directCache && !plan.analysisOnly());
+        if (auto* profile = detail::currentStage.profile) {
+            auto& r = profile->resources;
+            r.analysisBudget = available;
+            r.analysisReserved = reserved;
+            r.retainedLimit = resources.retainedLimit();
+            r.transientBytes = resources.transientBytes();
+        }
+        const auto cacheWriterBlock = storage::PackedFrame::blockSamplesFor(
+            o.stack.combineTileBytes, inputs.size(), available);
+        storage::SpillWriter cacheWriter(cacheWriterBlock, rawStack);
+        std::optional<storage::SpillWriter> bandWriter;
+        storage::SpillWriter::RegionLease regionLease;
+        std::atomic<bool> regionDecode{raster::supportsRawBands};
+        std::uint64_t bandLimit = 0;
+        const auto candidates = o.quality.overrides.size() == inputs.size()
+            ? inputs.size() - std::count(o.quality.overrides.begin(), o.quality.overrides.end(), FrameSelectionOverride::Reject)
+            : inputs.size();
+        const auto recordStorage = [&](std::size_t index, std::size_t bytes) {
+            const auto retained = registered[index].residentBytes();
+            if (!retained) resources.releaseRegistered(index);
+            if (io) {
+                const auto spill = registered[index].spillBytes();
+                if (retained && registered[index].packed) io->packedResidentBytes += retained;
+                if (!spill) {
+                    ++io->residentFrames;
+                    if (registered[index].packed) ++io->packedResidentFrames;
+                } else {
+                    if (retained) ++io->partialFrames;
+                    ++io->spillFrames;
+                    io->spillSourceBytes += bytes;
+                    io->spillBytes += spill;
+                }
+            }
+        };
+        const auto saveAligned = [&](std::size_t index, auto&& image, bool lastReference = false) {
             if (o.quality.overrides.size() == inputs.size() &&
                 o.quality.overrides[index] == FrameSelectionOverride::Reject) return;
             if (o.cfaDrizzle || streamSelected) return; // Only the measured transform is used; raw CFA is accumulated later.
             aligned[index] = work.path / (std::to_string(index) + suffix);
             if (directCache) {
                 const auto bytes = image.pixels.size() * sizeof(float);
-                const bool resident = resources.retainRegistered(index, bytes);
-                const auto r = detail::writeRegisteredFrame(aligned[index], std::forward<decltype(image)>(image),
-                                                             o.stack.normalizeBackground,
-                                                             registered[index], resident, &cacheWriter);
-                if (resident && !registered[index].resident) resources.releaseRegistered(index);
-                if (io && r.ok) {
-                    if (registered[index].resident) ++io->residentFrames;
-                    else {
-                        ++io->spillFrames;
-                        io->spillSourceBytes += bytes;
-                        io->spillBytes += registered[index].packed ? registered[index].packed->offsets.back() : bytes;
+                if (regionLease && (lastReference || index == reference) && image.channels == 4 &&
+                    image.colorEncoding == ColorEncoding::Linear && image.pixels.size() == image.sampleCount()) {
+                    // The unwarped native reference can use the last fraction
+                    // of the cache even when its complete plane cannot fit.
+                    using Writer = storage::SpillWriter;
+                    const auto r = detail::writeRegisteredBands(aligned[index], image.width, image.height,
+                        o.stack.normalizeBackground, registered[index], *bandWriter, 0, {},
+                        [&](const auto& sink) { return sink(image.pixels); }, nullptr, nullptr,
+                        [&](std::size_t n) { return resources.retainRegion(n, resources.retainedLimit()); });
+                    ensure(r != Writer::BandResult::WriteFailed, "TemporaryStorageWriteFailed",
+                           "Unable to write registered frame: " + aligned[index].string());
+                    if (r == Writer::BandResult::Stored) {
+                        recordStorage(index, bytes);
+                        return;
                     }
                 }
+                storage::SpillWriter::Reserve reserve;
+                const auto count = result.analysisReused ? result.selectedCount : candidates;
+                if (image.pixels.size() >= storage::PackedFrame::samplesPerBlock &&
+                    runtime::StackMemoryPlan::compactFrames(resources.retainedLimit(), bytes, count)) {
+                    // After the last warp, return scratch to the reference on
+                    // long runs. Shorter runs can peak in the combine pass.
+                    const bool releaseScratch = lastReference &&
+                        (bandWriter || count / 2 > resources.retainedLimit() / (bytes / 2));
+                    reserve = [&, bytes, count, releaseScratch](std::size_t length) {
+                        const auto total = resources.retainedLimit();
+                        const auto limit = rawStack && !releaseScratch
+                            ? runtime::StackMemoryPlan::rawCacheLimit(total, bytes, count, length) : total;
+                        return resources.retainRegistered(index, length, limit);
+                    };
+                }
+                const bool resident = !reserve && resources.retainRegistered(index, bytes);
+                const auto r = detail::writeRegisteredFrame(aligned[index], std::forward<decltype(image)>(image),
+                                                             o.stack.normalizeBackground,
+                                                             registered[index], resident,
+                                                             bandWriter ? &*bandWriter : &cacheWriter, reserve);
+                if (r.ok) recordStorage(index, bytes);
                 ensure(r.ok, r.errorCode, r.message);
             } else write(image, aligned[index]);
         };
-        std::vector<ImageReadResult> decodedCache(inputs.size());
-        const auto takeLight = [&](std::size_t i) {
-            if (decodedCache[i].image.empty()) return readLight(i);
+        struct CachedLight {
+            ImageReadResult read;
+            storage::CompactLight compact;
+            std::shared_ptr<const detail::RegisteredFits> native;
+            std::shared_ptr<const storage::PackedFrame> raw;
+            std::unique_ptr<detail::RawReviewCache::View> review;
+            std::optional<detail::MovingStarCatalog> catalog;
+            std::size_t bytes() const {
+                if (raw) return raw->resident.size() + (catalog ? catalog->bytes() : 0);
+                if (catalog) return catalog->bytes();
+                return native ? native->bytes() : read.image.pixels.size() * sizeof(float) + compact.bytes();
+            }
+            bool restoreRows(unsigned overlap, const std::function<bool(const ImageBuffer&)>& consume) const {
+                const auto& packed = review ? review->index : *raw;
+                const auto bytes = review ? review->encoded : std::span<const char>(packed.resident);
+                return packed.restoreRows(bytes, read.image.width, read.image.height, overlap, consume);
+            }
+        };
+        std::vector<CachedLight> decodedCache(inputs.size());
+        const auto takeLight = [&](std::size_t i, bool keepCompact = false,
+                                   std::shared_ptr<const detail::RegisteredFits>* native = nullptr) {
+            auto& slot = decodedCache[i];
+            if (slot.catalog && !slot.raw) {
+                slot = {};
+                resources.releaseDecoded(i);
+            }
+            if (!slot.read.ok) return readLight(i);
+            if (slot.native) {
+                auto captured = std::exchange(slot, {});
+                resources.releaseDecoded(i);
+                if (!captured.native->restoreNative(captured.read.image)) {
+                    if (native) native->reset();
+                    captured = {};
+                    return readLight(i);
+                }
+                if (native) *native = std::move(captured.native);
+                if (io) ++io->decodedHits;
+                return std::move(captured.read);
+            }
+            if (slot.raw || slot.review || slot.compact.bytes()) {
+                auto decoded = slot.read; // metadata only
+                const bool fromReview = bool(slot.review);
+                bool restored = false;
+                if (slot.raw || slot.review) {
+                    try {
+                        decoded.image.pixels.resize(decoded.image.sampleCount());
+                        restored = slot.review ? slot.review->index.restore(decoded.image.pixels, slot.review->encoded)
+                                               : slot.raw->restore(decoded.image.pixels);
+                    } catch (const std::bad_alloc&) {}
+                } else restored = slot.compact.decode(decoded.image.pixels);
+                if (!keepCompact || !restored || fromReview) {
+                    slot = {};
+                    resources.releaseDecoded(i);
+                }
+                if (!restored) {
+                    decoded = {};
+                    return readLight(i);
+                }
+                if (io) ++io->decodedHits;
+                if (io && fromReview) ++io->reviewHits;
+                return decoded;
+            }
             if (io) ++io->decodedHits;
             resources.releaseDecoded(i);
-            return std::move(decodedCache[i]);
+            return std::exchange(slot.read, {});
         };
-        const auto frameCapacity = [&](std::size_t i, std::uint64_t referencePixels) -> std::size_t {
+        auto sourceAccess = storage::AccessPlan::forMedium(storage::Medium::Local);
+        bool windowed = directCache && !plan.analysisOnly() && !retry &&
+            !o.stack.alignDistortion && !calibrated && !o.sensorPattern && !o.cfaDrizzle &&
+            (!readOptions.fits.debayer || readOptions.fits.demosaic == FitsDemosaic::Bilinear ||
+             readOptions.fits.demosaic == FitsDemosaic::Malvar || readOptions.fits.demosaic == FitsDemosaic::MalvarGuarded) &&
+            candidates >= 64 && cpuLimit >= 4 && available >= (2ULL << 30);
+        fs::path previousDirectory;
+        bool reviewActive = false;
+        const auto frameCapacity = [&](std::size_t i, std::uint64_t referencePixels,
+                                       std::uint64_t referenceReserve = 0) -> std::size_t {
             const auto& f = result.frames[i];
+            const auto memoryBudget = runtime::remainingBytes(resources.transientBytes(), referenceReserve);
             const auto admitted = [&](std::size_t n, const char* reason) {
                 if (detail::currentStage.profile && n < cpuLimit)
                     detail::currentStage.profile->admissionReason = reason;
@@ -543,13 +449,48 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
             // Extremely narrow images can be enlarged by the detector's
             // minimum proxy width. Their scratch use is outside this estimate.
             if (width < 16 || height < 16) return admitted(1, "small or narrow frame");
-            return admitted(detail::analysisFrameCapacity(std::uint64_t(width) * height, referencePixels, inputs.size(), o.quality.sampleSide,
-                                                  memoryBudget, cpuLimit, pixelBytes + (isFitsPath(f.input) ? 0 : 64), matchingBytes), "frame size, CPU and memory admission");
+            auto capacity = detail::analysisFrameCapacity(std::uint64_t(width) * height, referencePixels,
+                inputs.size(), o.quality.sampleSide, memoryBudget, cpuLimit, pixelBytes + (isFitsPath(f.input) ? 0 : 64),
+                matchingBytes);
+            // A native RAW measurement never holds a warped plane or a
+            // calibration master alongside the unmodified decoder output.
+            // Permit one more CPU decoder only if both 80-byte workspaces,
+            // the shared grid and per-worker scratch still fit.
+            if (capacity == 1 && !referencePixels && !result.analysisReused && backend == ComputeBackend::CPU &&
+                readOptions.raw.suppressSharpening && !calibrated && !o.sensorPattern && isRawPath(f.input)) {
+                capacity = detail::analysisFrameCapacity(std::uint64_t(width) * height, 0, inputs.size(),
+                    o.quality.sampleSide, memoryBudget, std::min<std::size_t>(cpuLimit, 2), pixelBytes + 16,
+                    matchingBytes);
+            }
+            // Automatic RAW reference selection already budgets the pinned
+            // candidate separately. No worker warps during that pass. Drop
+            // only the warp plane from its estimate, and only admit a third
+            // decoder when a complete candidate and all scratch still fit.
+            if (capacity == 2 && referenceReserve && directCache && readOptions.raw.useGPU &&
+                std::uint64_t(width) * height <= referenceReserve / 16) {
+                capacity = detail::analysisFrameCapacity(std::uint64_t(width) * height, 0, inputs.size(),
+                    o.quality.sampleSide, memoryBudget, std::min<std::size_t>(cpuLimit, 3), pixelBytes + 48,
+                    matchingBytes);
+            }
+            if (reviewActive)
+                capacity = std::min(capacity, runtime::StackMemoryPlan::rawReviewWorkers(std::uint64_t(width) * height));
+            if (capacity > sourceAccess.sourceWorkers)
+                return admitted(sourceAccess.sourceWorkers, "source storage concurrency");
+            return admitted(capacity, "frame size, CPU and memory admission");
         };
         const auto prepareMeasurement = [&](std::size_t i) {
             auto& f = result.frames[i];
             f.input = fs::canonical(inputs[i]);
-            inputVersions[i] = regularFileVersion(f.input);
+            const auto parent = f.input.parent_path();
+            if (previousDirectory != parent) {
+                if (windowed && !platform::supportsWindowedReads(parent)) windowed = false;
+                const auto access = platform::storageProfile(parent, "PHOTONSTACK_SOURCE_STORAGE");
+                if (access.sourceWorkers < sourceAccess.sourceWorkers) sourceAccess = access;
+                previousDirectory = parent;
+                if (io) io->sourceStorage = sourceAccess.name;
+            }
+            if (retry) checkLight(i);
+            else inputVersions[i] = regularFileVersion(f.input);
             ensure(unique.insert(f.input).second, "DuplicateInput", "A light was supplied more than once");
             ensure(fs::is_regular_file(f.input), "InputInvalid", "Expected a regular image file");
             f.bytes = fs::file_size(f.input); f.modifiedTicks = fs::last_write_time(f.input).time_since_epoch().count();
@@ -560,7 +501,7 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                 ensure(sensor.sameAcquisition(sensorIdentity), "SensorPatternConflict", "All sensor acquisition settings must match");
             }
             if(o.cfaDrizzle) detail::validateDrizzleSource(f.input, inputs.front());
-            if(o.sensorPattern || independentNoise || o.cfaDrizzle || cacheSupported) {
+            if ((o.sensorPattern || independentNoise || o.cfaDrizzle || cacheSupported) && !measureDigest(f.input)) {
                 const detail::StageScope digestStage(detail::Stage::InputHash);
                 f.sha256=fileSHA256(f.input);
                 if (io) io->hashedBytes += f.bytes;
@@ -574,20 +515,21 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         // Identity capture precedes reuse and holds the same source versions through
         // the entire run. No cache-provided pathname is ever used to read a light.
         for (std::size_t i = 0; i < inputs.size(); ++i) prepareMeasurement(i);
+        if (windowed) layouts.resize(inputs.size());
         // readLight uses the canonical path, whose extension may differ from
         // a symlink supplied by the caller. Keep all calibrated runs unchanged.
         readOptions.raw.suppressSharpening = o.darks.empty() && o.biases.empty() && o.flats.empty() &&
             std::all_of(result.frames.begin(), result.frames.end(),
                         [](const auto& frame) { return isRawPath(frame.input); });
         std::string cacheFingerprint;
-        if (cacheSupported) {
-            try { cacheFingerprint = detail::analysisFingerprint(o, backend, readOptions.raw, result.frames, calibrationIdentities); }
+        if (cacheSupported && plan.validateCandidate) {
+            try { cacheFingerprint = detail::analysisFingerprint(o, plan, readOptions.raw, result.frames, calibrationIdentities); }
             catch (const std::exception& e) {
                 cacheSupported = false;
                 result.analysisCacheStatus = "write-failed";
                 result.analysisCacheMessage = e.what();
             }
-            if (cacheSupported && !o.analysisCache.empty()) {
+            if (cacheSupported) {
                 try {
                     auto cached = detail::readAnalysisCache(o.analysisCache, cacheFingerprint, inputs.size());
                     for (std::size_t i = 0; i < inputs.size(); ++i) {
@@ -609,33 +551,381 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                 }
             }
         }
+        const bool rawPair = rawStack && readOptions.raw.suppressSharpening && alignFrames &&
+            !o.sensorPattern && !o.cfaDrizzle && inputs.size() >= 8;
+        auto partialLimit = detail::rangeWorkerLimit;
+        const auto beginRegistration = [&] {
+            if (cpuLimit <= 1) return;
+            const auto live = detail::optionalMemoryBudget();
+            const auto before = resources.retainedBytes();
+            resources.beginRegistration(runtime::remainingBytes(live, reserved),
+                                        [&](std::size_t i) { decodedCache[i] = {}; });
+            const auto& native = result.frames[reference].native;
+            const auto frameBytes = std::uint64_t(native.width) * native.height * 4 * sizeof(float);
+            const auto count = result.analysisReused ? result.selectedCount : candidates;
+            if (directCache && !plan.analysisOnly() && !o.sensorPattern &&
+                runtime::StackMemoryPlan::compactFrames(resources.retainedLimit(), frameBytes, count))
+                resources.rebalanceForSpill(runtime::remainingBytes(live, reserved), frameBytes, count);
+            if (rawPair && directCache && !plan.analysisOnly() && !o.stack.alignDistortion && count >= 16 &&
+                frameBytes >= (16U << 20) && resources.transientBytes() >= frameBytes &&
+                runtime::StackMemoryPlan::compactFrames(resources.retainedLimit(), frameBytes, count)) {
+                const auto block = storage::PackedFrame::registeredBlockSamples(
+                    native.width, o.stack.combineTileBytes, count, live);
+                bandWriter.emplace(block, true);
+                bandLimit = resources.retainedLimit();
+                // Only use consumable regions for substantial frames. The
+                // transform may still require a complete input to solve.
+                const bool regional = frameBytes >= (32U << 20) && live >= (2ULL << 30);
+                if (regional) regionLease = [&](std::size_t n) { return resources.retainRegion(n, bandLimit); };
+                const auto pixels = std::uint64_t(native.width) * native.height;
+                const auto extra = std::min(unreserved / 32, frameBytes / 4 * 3);
+                const auto workers = std::min({cpuLimit, sourceAccess.sourceWorkers,
+                    resources.registrationWorkers(detail::rangeWorkerLimit, pixels)});
+                const auto capacity = [&](std::uint64_t scratch) {
+                    return detail::analysisFrameCapacity(pixels, result.analysisReused ? 0 : pixels,
+                        inputs.size(), o.quality.sampleSide,
+                        scratch, workers, pixelBytes + 64, matchingBytes);
+                };
+                const auto scratch = resources.transientBytes();
+                if (!result.analysisReused && count >= 32 && capacity(scratch) >= 2 &&
+                    capacity(runtime::remainingBytes(scratch, extra)) == capacity(scratch)) {
+                    resources.rebalanceForSpill(runtime::remainingBytes(live, reserved), frameBytes, count,
+                                                true, bandLimit + extra);
+                    // The reference remains live through every solve. Leave
+                    // its packed share unused until all frame workers join.
+                    bandLimit = std::max(bandLimit, runtime::remainingBytes(resources.retainedLimit(), frameBytes / 2));
+                }
+                if (regional) {
+                    // The first strips need only a small window. Spend some
+                    // of the deferred read-ahead on extra compressed blocks
+                    // if this cannot lower the frame worker ceiling.
+                    const auto access = platform::storageProfile(work.path, "PHOTONSTACK_WORK_STORAGE");
+                    const auto previous = resources.retainedLimit();
+                    const auto credit = access.registrationCredit(frameBytes, count, previous, block * sizeof(float));
+                    const auto free = resources.transientBytes();
+                    if (credit && capacity(free) >= 2 &&
+                        capacity(runtime::remainingBytes(free, credit)) == capacity(free)) {
+                        resources.rebalanceForSpill(runtime::remainingBytes(live, reserved), frameBytes, count,
+                                                    true, previous + credit);
+                        const auto admitted = resources.retainedLimit() - previous;
+                        bandLimit += admitted;
+                        if (auto* profile = detail::currentStage.profile) profile->resources.regionCredit = admitted;
+                    }
+                }
+            }
+            windowed = windowed && runtime::StackMemoryPlan::windowedRegistration(
+                live, resources.retainedLimit(), frameBytes, native.width, count);
+            const auto pixels = std::uint64_t(native.width) * native.height;
+            // Some full-plane runs cannot use source windows.
+            // Borrow spare scratch only when the original worker ceiling still
+            // fits. Do not raise that ceiling as a side effect of a larger cache.
+            if (!windowed && alignFrames && directCache && !plan.analysisOnly() && !result.analysisReused &&
+                !o.sensorPattern && pixels && count >= 64 && unreserved >= (8ULL << 30) &&
+                resources.retainedLimit() < runtime::FrameResources::partialSpillLimit(unreserved) &&
+                runtime::StackMemoryPlan::compactFrames(resources.retainedLimit(), frameBytes, count) &&
+                std::all_of(result.frames.begin(), result.frames.end(), [&](const auto& f) {
+                    return !f.native.ok || (isFitsPath(f.input) && f.native.width == native.width &&
+                                            f.native.height == native.height);
+                })) {
+                const auto scratch = unreserved - runtime::FrameResources::partialSpillLimit(unreserved);
+                const auto ceiling = resources.registrationWorkers(detail::rangeWorkerLimit, pixels);
+                const auto workers = std::min({cpuLimit, ceiling, sourceAccess.sourceWorkers});
+                if (detail::analysisFrameCapacity(pixels, pixels, inputs.size(), o.quality.sampleSide,
+                        scratch, workers, pixelBytes, matchingBytes) >= workers) {
+                    const auto previous = resources.retainedLimit();
+                    resources.rebalanceForSpill(runtime::remainingBytes(live, reserved), frameBytes, count, true);
+                    if (resources.retainedLimit() > previous) partialLimit = ceiling;
+                }
+            }
+            if (auto* profile = detail::currentStage.profile) {
+                if (resources.retainedLimit() > profile->resources.retainedLimit) {
+                    profile->resources.retainedLimit = resources.retainedLimit();
+                    profile->resources.transientBytes = resources.transientBytes();
+                }
+                profile->resources.registrationBudget = live;
+                profile->resources.evictedBytes = before - resources.retainedBytes();
+            }
+        };
         if (result.analysisReused) emit("analysis-cache-reuse", alignEnd, inputs.size());
         const Registration registration(o.stack.interpolation, backend);
+        const auto deferRegistration = [&](std::size_t i, const ImageBuffer& source, const RegistrationResult* fit,
+                                           SequenceFrameSample* deviceSample = nullptr,
+                                           const detail::RegisteredFits* native = nullptr) {
+            if (!windowed || !layouts[i].offset || !inputVersions[i] ||
+                (o.quality.overrides.size() == inputs.size() &&
+                 o.quality.overrides[i] == FrameSelectionOverride::Reject)) return false;
+            detail::RegisteredFits::Transform transform;
+            if (fit) {
+                if (o.stack.alignAffine) transform = fit->affine;
+                else if (o.stack.alignSimilarity) transform = fit->transform;
+                else transform = fit->translation;
+            } else if (!result.analysisReused && !runtime::StackMemoryPlan::windowedRegistration(
+                           available, resources.retainedLimit(), source.pixels.size() * sizeof(float),
+                           source.width, candidates)) {
+                // Without alignment the initial measurement also produces
+                // final frames, before beginRegistration can check geometry.
+                return false;
+            }
+            const auto free = runtime::remainingBytes(resources.retainedLimit(), resources.retainedBytes());
+            auto frame = detail::RegisteredFits::make(result.frames[i].input, *inputVersions[i], layouts[i], source,
+                transform, o.stack.interpolation, std::min<std::uint64_t>(free, 16U << 20), plan.metalRegistration(), native);
+            if (!frame) return false;
+            if (frame->usesMetal() && deviceSample) {
+                auto quality = o.quality;
+                quality.measureStars = false;
+                *deviceSample = analyzer.sample(source, quality,
+                    [&](const RegistrationPixelGrid& grid) { return frame->measure(source, grid); });
+                if (!deviceSample->ok) return false;
+            }
+            std::array<float, 3> background{};
+            if (o.stack.normalizeBackground) {
+                background = detail::registeredBackground(source, *frame);
+                if (frame->usesMetal() && !std::isfinite(background[0])) return false;
+            }
+            if (!resources.retainRegistered(i, frame->bytes())) return false;
+            auto& slot = registered[i];
+            slot.width = source.width;
+            slot.height = source.height;
+            slot.background = background;
+            slot.deferred = std::move(frame);
+            aligned[i] = work.path / (std::to_string(i) + suffix);
+            if (io) ++io->deferredFrames;
+            return true;
+        };
         std::vector<double> registeredVariances(inputs.size(),0);
         std::vector<DistortionTransform> distortions(inputs.size());
+        const auto storeBands = [&](std::size_t i, const ImageBuffer* source, const RegistrationResult& fit,
+                                    const RegistrationPixelGrid* grid, ImageBuffer* samplesOut) {
+            if (!bandWriter || (o.quality.overrides.size() == inputs.size() &&
+                o.quality.overrides[i] == FrameSelectionOverride::Reject)) return false;
+            const auto& native = result.frames[i].native;
+            const auto width = source ? source->width : native.width;
+            const auto height = source ? source->height : native.height;
+            if (source && (source->channels != 4 || source->colorEncoding != ColorEncoding::Linear ||
+                           source->empty() || source->pixels.size() != source->sampleCount())) return false;
+            auto& slot = decodedCache[i];
+            const bool cached = !source && slot.read.ok && (slot.raw || slot.review);
+            if (!source) {
+                if (!regionLease || !native.ok || width != result.frames[reference].native.width ||
+                    height != result.frames[reference].native.height) return false;
+                if (cached) {
+                    const auto& image = slot.read.image;
+                    if (image.channels != 4 || image.colorEncoding != ColorEncoding::Linear ||
+                        image.width != width || image.height != height) return false;
+                } else if (slot.read.ok || !regionDecode.load(std::memory_order_relaxed) ||
+                           readOptions.raw.blackLevelMode != RawBlackLevelMode::Camera ||
+                           readOptions.raw.whiteBalanceMode == RawWhiteBalanceMode::Auto) return false;
+            }
+            detail::BandTransform transform = fit.translation;
+            if (o.stack.alignAffine) transform = fit.affine;
+            else if (o.stack.alignSimilarity) transform = fit.transform;
+            auto path = work.path / (std::to_string(i) + suffix);
+            // The bounded warp replaces the old full-plane scratch reserve.
+            // Decoded inputs and packed outputs still share one hard limit.
+            const auto free = runtime::remainingBytes(bandLimit, resources.retainedBytes());
+            bool attempted = false;
+            const auto status = detail::writeRegisteredBands(path, width, height, o.stack.normalizeBackground, registered[i],
+                *bandWriter, free, [&](std::size_t n) { return resources.retainRegistered(i, n, bandLimit); },
+                [&](const auto& sink) {
+                    if (source)
+                        return detail::renderRegistrationBands(*source, transform, o.stack.interpolation, backend, sink);
+                    const auto decode = [&](unsigned overlap, const auto& accept) {
+                        attempted = true;
+                        if (cached) {
+                            // This worker owns the input until the synchronous
+                            // consumer returns. Keep it intact for dense retry.
+                            return slot.restoreRows(overlap, accept);
+                        }
+                        recordRead(i);
+                        return raster::tryReadRawBands(result.frames[i].input, readOptions, {width, height, accept, overlap});
+                    };
+                    // On replay the reference need not be held for matching.
+                    // Forward its native pixels without even an identity warp.
+                    if (i == reference)
+                        return decode(0, [&](const ImageBuffer& rows) { return sink(rows.pixels); });
+                    return detail::renderRegistrationRegions(width, height, transform, o.stack.interpolation, backend,
+                                                             decode, sink);
+                }, grid, samplesOut, regionLease);
+            if (status == storage::SpillWriter::BandResult::Declined) {
+                // A producer or decoder decline may have already read the
+                // source. Bound retries to work in flight at the first miss.
+                if (attempted && cached) {
+                    if (io) ++io->cacheRegionFallbacks;
+                } else if (attempted) {
+                    regionDecode.store(false, std::memory_order_relaxed);
+                    if (io) ++io->regionFallbacks;
+                }
+                return false;
+            }
+            ensure(status == storage::SpillWriter::BandResult::Stored, "TemporaryStorageWriteFailed",
+                   "Unable to write registered frame: " + path.string());
+            aligned[i] = std::move(path);
+            recordStorage(i, std::size_t(width) * height * 4 * sizeof(float));
+            if (cached) {
+                if (io) {
+                    ++io->decodedHits;
+                    ++io->cacheRegionFrames;
+                    if (slot.review) { ++io->reviewHits; ++io->reviewRegionFrames; }
+                }
+                slot = {};
+                resources.releaseDecoded(i);
+            } else if (!source && io) ++io->rawRegionFrames;
+            if (io && i != reference) ++io->bandedFrames;
+            return true;
+        };
+        const bool reviewEligible = o.reviewMemory && rawPair && cacheSupported && resources.cachesDecoded() &&
+            runtime::StackMemoryPlan::rawReviewLimit(unreserved, 0);
+        const bool shareReview = reviewEligible && plan.analysisOnly() && !result.analysisReused;
+        reviewActive = shareReview;
+        std::size_t reviewBytes = 0;
+        if (o.reviewMemory && !shareReview && !result.analysisReused) o.reviewMemory->release();
         if (!result.analysisReused) {
+            // A fixed reference lets the worker sample and warp the same
+            // pixels. For automatic selection keep the original score and
+            // input-order tie break, even when the winner changes late.
+            const bool singlePass = rawPair && o.referenceIndex >= 0;
+            const bool catalogEligible = rawPair && !singlePass && !o.stack.alignDistortion &&
+                !o.stack.registration.refineSimilarityCentroids && stars <= 8192 && resources.cachesDecoded();
+            // The provisional winner is one transient reference, never an
+            // extra retained plane. Leave analysis-only workers that space
+            // for the full-resolution detector alongside the native sample.
+            const auto pinLimit = rawPair && !singlePass && !plan.analysisOnly() && resources.cachesDecoded()
+                ? std::min<std::uint64_t>(resources.transientBytes() / 16, 512ULL << 20) : 0;
+            std::atomic<double> committedRank{-1};
+            const auto referenceRank = [&](const SequenceFrameSample& native, std::size_t i) {
+                // Missing shape measurements must not win by looking like a zero-
+                // width star. Keep a coverage-only fallback when all are unknown.
+                const double score = native.medianFwhm > 0
+                    ? 1 + native.validFraction * std::sqrt(double(native.starCount) + 1) *
+                        (1 - .5 * native.medianEccentricity) / std::max(1.0, native.medianFwhm * native.medianFwhm)
+                    : native.validFraction;
+                return o.stack.alignDistortion && o.referenceIndex < 0
+                    ? detail::distortionReferenceScore(score, i, inputs.size()) : score;
+            };
+            ImageReadResult ref;
+            CachedLight packedRef;
+            const bool regionalCandidates = catalogEligible && directCache && !plan.analysisOnly() &&
+                candidates >= 16 && unreserved >= (2ULL << 30);
             struct Measurement {
                 SequenceFrameSample native;
                 std::string readError, readMessage;
-                ImageReadResult decoded;
+                CachedLight decoded;
+                ImageReadResult candidate;
+            };
+            const auto use = alignFrames && directCache && !o.sensorPattern
+                ? runtime::FrameResources::Use::measurementBeforeRegistration
+                : runtime::FrameResources::Use::overlapping;
+            const auto rawPixelLimit = [&](std::uint64_t bytes) {
+                // During review, leave space for luminance and coverage
+                // planes without serializing the RAW decoders. Check again
+                // on ordered commit in case other workers filled the cache.
+                const auto limit = resources.retainedLimit();
+                if (shareReview && singlePass)
+                    return std::min(limit, runtime::StackMemoryPlan::rawReviewLimit(unreserved, bytes));
+                if (plan.analysisOnly() && catalogEligible && unreserved < (8ULL << 30))
+                    return limit - std::min(limit / 6, bytes * 3 / 4);
+                return limit;
+            };
+            // Packing is destructive. After a miss at the end of the
+            // allowance keep the remaining stars instead of repeatedly
+            // encoding frames that cannot be kept. This is just a hint.
+            std::atomic<std::uint64_t> rejectedSpace{0};
+            const auto packRaw = [&](ImageReadResult& decoded, CachedLight& retained, bool mayPin = false) {
+                const auto bytes = decoded.image.pixels.size() * sizeof(float);
+                const auto estimate = bytes / 2;
+                if (decoded.backend != ImageReadBackend::AppleRaw) return false;
+                // A better candidate can use the already reserved reference
+                // slot even if earlier workers fill the ordinary cache.
+                const bool regional = regionalCandidates && bytes >= (32U << 20);
+                const bool pin = regional && mayPin && bytes <= pinLimit;
+                if (!pin && !resources.canRetainDecoded(estimate, use)) return false;
+                if (!shareReview && (bytes < (16U << 20) || !runtime::StackMemoryPlan::compactFrames(
+                        resources.retainedLimit(), bytes, rawPair ? inputs.size() : candidates))) return false;
+                if (bytes < cacheWriterBlock * sizeof(float)) return false;
+                const auto free = runtime::remainingBytes(rawPixelLimit(bytes), resources.retainedBytes());
+                if (!pin && (free < estimate || (catalogEligible && free <= rejectedSpace.load(std::memory_order_relaxed))))
+                    return false;
+                // A cold alignment can solve from the same native detector
+                // while keeping the pixels compressed up to the warp.
+                if (regional) {
+                    try { retained.catalog = detail::MovingStarCatalog::capture(decoded.image, o.stack.registration); }
+                    catch (const std::bad_alloc&) {} // The dense solve remains available.
+                }
+                // A failed reservation never spills a second RAW copy.
+                retained.raw = cacheWriter.packForReuse(std::move(decoded.image.pixels), pin ? pinLimit : free);
+                if (retained.raw) retained.read = std::move(decoded);
+                else if (catalogEligible) rejectedSpace.store(free, std::memory_order_relaxed);
+                return true;
             };
             const auto measure = [&](std::size_t i) -> Measurement {
-                const detail::FrameActivity activity;
-                auto decoded = readLight(i);
-                if (!decoded.ok) return {{}, decoded.errorCode, decoded.message, {}};
+                auto decoded = readLight(i, true);
+                if (!decoded.ok) return {{}, decoded.errorCode, decoded.message, {}, {}};
                 auto native = analyzer.sample(decoded.image, o.quality, {}, assessNativeGrid);
-                if (native.ok && assessNativeGrid && !o.analysisOnly && !o.sensorPattern)
-                    saveAligned(i, decoded.image);
-                return {std::move(native), {}, {}, resources.cachesDecoded() ? std::move(decoded) : ImageReadResult{}};
+                if (singlePass) return {std::move(native), {}, {}, {}, std::move(decoded)};
+                if (native.ok && assessNativeGrid && !plan.analysisOnly() && !o.sensorPattern &&
+                    !deferRegistration(i, decoded.image, nullptr))
+                    saveAligned(i, std::move(decoded.image));
+                CachedLight retained;
+                const auto bytes = decoded.image.pixels.size() * sizeof(float);
+                if (native.ok && alignFrames && (rawPair || (directCache && !plan.analysisOnly())) && !o.sensorPattern &&
+                    packRaw(decoded, retained, regionalCandidates &&
+                            referenceRank(native, i) > committedRank.load(std::memory_order_relaxed))) {
+                    return {std::move(native), {}, {}, std::move(retained), {}};
+                }
+                if (native.ok && rawPair && decoded.backend == ImageReadBackend::AppleRaw &&
+                    !resources.canRetainDecoded(bytes, use)) {
+                    // A rejected transform needs no second RAW decode. Keep
+                    // only the registration detector's exact native stars,
+                    // never the downsampled quality detector's list.
+                    if (catalogEligible && resources.canRetainDecoded(
+                            sizeof(detail::MovingStarCatalog) + stars * sizeof(Star), use)) {
+                        try { retained.catalog = detail::MovingStarCatalog::capture(decoded.image, o.stack.registration); }
+                        catch (const std::bad_alloc&) {} // optional, fall back to the ordinary solve
+                    }
+                    // An earlier input has already won a tie. Its score can only
+                    // increase while this candidate waits for ordered commit.
+                    if (bytes > pinLimit || referenceRank(native, i) <= committedRank.load(std::memory_order_relaxed))
+                        decoded = {};
+                    return {std::move(native), {}, {}, std::move(retained), std::move(decoded)};
+                }
+                // Capture the exact native corrections once. Both the transform
+                // solve and the later Metal windows can use the same evidence.
+                if (native.ok && windowed && alignFrames && plan.metalRegistration() && layouts[i].offset &&
+                    inputVersions[i] && runtime::StackMemoryPlan::windowedRegistration(available,
+                        resources.retainedLimit(), bytes, decoded.image.width, candidates)) {
+                    retained.native = detail::RegisteredFits::make(result.frames[i].input, *inputVersions[i],
+                        layouts[i], decoded.image, {}, o.stack.interpolation, 16U << 20);
+                    if (retained.native) PixelStorage().swap(decoded.image.pixels);
+                }
+                if (!retained.native && native.ok && !guardReplay.empty() && decoded.backend == ImageReadBackend::Fits &&
+                    decoded.image.sourceBitsPerChannel == 16 && bytes >= (1U << 20) &&
+                    runtime::StackMemoryPlan::compactFrames(resources.retainedLimit(), bytes, inputs.size()) &&
+                    resources.canRetainDecoded(storage::CompactLight::minimumBytes(decoded.image.pixelCount()), use)) {
+                    retained.compact = storage::CompactLight::encode(decoded.image);
+                    if (retained.compact.bytes()) PixelStorage().swap(decoded.image.pixels);
+                }
+                if (native.ok && (retained.native || retained.compact.bytes() || resources.canRetainDecoded(bytes, use)))
+                    retained.read = std::move(decoded);
+                return {std::move(native), {}, {}, std::move(retained), {}};
             };
             const auto recordMeasurement = [&](std::size_t i, Measurement measured) {
                 auto& f = result.frames[i];
                 checkLight(i);
                 if (!measured.readError.empty()) { f.errorCode = measured.readError; f.message = measured.readMessage; return; }
                 f.native = std::move(measured.native);
-                const auto bytes = measured.decoded.image.pixels.size() * sizeof(float);
-                if (f.native.ok && resources.retainDecoded(i, bytes)) {
+                if (measured.decoded.raw && measured.decoded.catalog &&
+                    !resources.canRetainDecoded(measured.decoded.bytes(), use) &&
+                    resources.canRetainDecoded(measured.decoded.raw->resident.size(), use))
+                    measured.decoded.catalog.reset();
+                const auto bytes = measured.decoded.bytes();
+                const bool room = !measured.decoded.raw || bytes <= runtime::remainingBytes(
+                    rawPixelLimit(measured.decoded.read.image.sampleCount() * sizeof(float)), resources.retainedBytes());
+                if (bytes && room && resources.retainDecoded(i, bytes, use)) {
                     decodedCache[i] = std::move(measured.decoded);
+                } else if (measured.decoded.catalog && resources.retainDecoded(i, measured.decoded.catalog->bytes(), use)) {
+                    // A packed plane can lose its reservation at ordered
+                    // commit. Its exact star list may still avoid a reread.
+                    decodedCache[i].catalog = std::move(measured.decoded.catalog);
                 }
                 // Reports retain scalar evidence only. With alignment disabled,
                 // this is already the final temporal grid; move it into assessment.
@@ -648,39 +938,75 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                     samples[i].coverage = std::move(coverage);
                 }
                 if (!f.native.ok) { f.errorCode = f.native.errorCode; f.message = f.native.message; return; }
-                // Missing shape measurements must not win by looking like a zero-
-                // width star. Keep a coverage-only fallback when all are unknown.
+                if (singlePass) {
+                    // Never change a reference concurrently in use by a warp.
+                    best = 0;
+                    return;
+                }
                 const detail::StageScope referenceTimer(detail::Stage::Reference);
-                const double score = f.native.medianFwhm > 0
-                    ? 1 + f.native.validFraction * std::sqrt(double(f.native.starCount) + 1) *
-                        (1 - .5 * f.native.medianEccentricity) / std::max(1.0, f.native.medianFwhm * f.native.medianFwhm)
-                    : f.native.validFraction;
-                const double rank = o.stack.alignDistortion && o.referenceIndex < 0
-                    ? detail::distortionReferenceScore(score, i, inputs.size()) : score;
-                if (rank > best) { best = rank; reference = i; }
+                const double rank = referenceRank(f.native, i);
+                if (rank > best) {
+                    best = rank;
+                    committedRank.store(rank, std::memory_order_relaxed);
+                    reference = i;
+                    ref = std::move(measured.candidate);
+                    packedRef = {};
+                    if (regionalCandidates && measured.decoded.raw && measured.decoded.raw->resident.size() <= pinLimit) {
+                        packedRef.raw = std::move(measured.decoded.raw);
+                        packedRef.read = std::move(measured.decoded.read);
+                    }
+                }
             };
-            detail::orderedAnalysisFrames(inputs.size(), [&](std::size_t i) {
-                checkLight(i); emit("measure", measureEnd * i / inputs.size(), i + 1); return true;
-            },
-                [&](std::size_t i) { return frameCapacity(i, 0); }, measure, recordMeasurement);
+            const auto measureFrame = [&](std::size_t i) {
+                const detail::FrameActivity activity;
+                return measure(i);
+            };
+            if (singlePass) {
+                reference = std::size_t(o.referenceIndex);
+                checkLight(reference);
+                emit("measure", 0, 1);
+                auto first = measureFrame(reference);
+                ref = std::move(first.candidate);
+                recordMeasurement(reference, std::move(first));
+            }
+            // If an explicit reference fails, still report all native failures
+            // and preserve the original NoUsableFrames / ReferenceInvalid order.
+            if (!singlePass || !result.frames[reference].native.ok) {
+                detail::orderedAnalysisFrames(inputs.size(), [&](std::size_t i) {
+                    if (singlePass && i == std::size_t(o.referenceIndex)) return false;
+                    checkLight(i); emit("measure", measureEnd * i / inputs.size(), i + 1); return true;
+                }, [&](std::size_t i) { return frameCapacity(i, 0, pinLimit); }, measureFrame, recordMeasurement);
+            }
             ensure(best >= 0, "NoUsableFrames", "None of the inputs has usable scientific samples");
             if (o.referenceIndex >= 0) reference = std::size_t(o.referenceIndex);
             ensure(result.frames[reference].native.ok, "ReferenceInvalid", "Selected reference is not usable");
             result.referenceIndex = reference; result.frames[reference].reference = true;
-            ImageReadResult ref;
             if (!assessNativeGrid) {
-                ref = takeLight(reference);
+                beginRegistration();
+                if (packedRef.raw) {
+                    // The winner now replaces its optional star-only entry.
+                    resources.releaseDecoded(reference);
+                    decodedCache[reference] = std::move(packedRef);
+                }
+                if (ref.ok) {
+                    decodedCache[reference] = {};
+                    resources.releaseDecoded(reference);
+                    if (io) {
+                        if (singlePass) ++io->fusedRawFrames;
+                        else ++io->decodedHits;
+                    }
+                } else ref = takeLight(reference, shareReview);
                 ensure(ref.ok, ref.errorCode, ref.message);
             }
             checkLight(reference);
             std::optional<PreparedRegistrationReference> prepared;
-            if (alignFrames && std::any_of(result.frames.begin(), result.frames.end(),
-                    [&](const auto& f) { return f.native.ok && !f.reference; }))
+            if (alignFrames && (singlePass || std::any_of(result.frames.begin(), result.frames.end(),
+                    [&](const auto& f) { return f.native.ok && !f.reference; })))
                 prepared.emplace(registration.prepareReference(std::move(ref.image), o.stack.registration, o.stack.alignDistortion));
             const auto& referenceImage = prepared ? prepared->image() : ref.image;
             const auto prepareAlignment = [&](std::size_t i) {
                 auto& f = result.frames[i];
-                if (!f.native.ok) { samples[i].errorCode = f.errorCode; return false; }
+                if (!singlePass && !f.native.ok) { samples[i].errorCode = f.errorCode; return false; }
                 emit("align", measureEnd + (alignEnd - measureEnd) * i / inputs.size(), i + 1);
                 checkLight(i);
                 if (assessNativeGrid) {
@@ -695,21 +1021,70 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                 RegistrationResult registration;
                 DistortionTransform distortion;
                 SequenceFrameSample sample;
+                std::optional<Measurement> measured;
+            };
+            const auto rejected = [&](const RegistrationResult& fit) {
+                return !fit.ok || fit.usedFallback || fit.matches < o.stack.registration.minimumMatches;
             };
             const auto align = [&](std::size_t i) {
                 const detail::FrameActivity activity;
                 AlignedMeasurement measured;
                 ImageReadResult decoded;
-                if (i != reference) {
-                    decoded = takeLight(i);
+                std::shared_ptr<const detail::RegisteredFits> native;
+                bool solved = false;
+                if (singlePass && i != reference) {
+                    auto& first = measured.measured.emplace(measure(i));
+                    decoded = std::move(first.candidate);
+                    if (!first.native.ok) return measured;
+                    if (io) ++io->fusedRawFrames;
+                } else if (i != reference && prepared && decodedCache[i].catalog) {
+                    using Model = detail::MovingStarCatalog::Model;
+                    const auto model = o.stack.alignAffine ? Model::Affine :
+                        o.stack.alignSimilarity ? Model::Similarity : Model::Translation;
+                    auto fit = decodedCache[i].catalog->match(*prepared, model);
+                    decodedCache[i].catalog.reset();
+                    if (!decodedCache[i].raw) resources.releaseDecoded(i);
+                    if (fit) {
+                        if (io) ++io->catalogHits;
+                        measured.registration = std::move(*fit);
+                        if (rejected(measured.registration)) {
+                            decodedCache[i] = {};
+                            resources.releaseDecoded(i);
+                            if (io) ++io->catalogRejects;
+                            return measured;
+                        }
+                        solved = true;
+                    }
+                }
+                // A successful catalog solve already established geometry.
+                // Use the reference only to define the quality grid. All
+                // measured pixels come from this light's registered rows.
+                if (solved && regionLease) {
+                    auto quality = o.quality;
+                    quality.measureStars = false;
+                    bool stored = false;
+                    measured.sample = analyzer.sample(referenceImage, quality, [&](const RegistrationPixelGrid& grid) {
+                        ImageBuffer sampled;
+                        stored = storeBands(i, nullptr, measured.registration, &grid, &sampled);
+                        return sampled;
+                    });
+                    if (stored) return measured;
+                }
+                // A streaming reducer will request this exact source again.
+                // Borrow it through the solve instead of consuming its lease.
+                const bool borrow = streamSelected && i != reference && !decodedCache[i].read.image.empty();
+                if (borrow) {
+                    if (io) ++io->decodedHits;
+                } else if (i != reference && !decoded.ok) {
+                    decoded = takeLight(i, streamSelected || shareReview, &native);
                     ensure(decoded.ok, decoded.errorCode, decoded.message);
                 }
-                const auto& source = i == reference ? referenceImage : decoded.image;
+                const auto& source = i == reference ? referenceImage : borrow ? decodedCache[i].read.image : decoded.image;
                 ImageBuffer registeredImage;
                 auto sampleOptions = o.quality;
                 sampleOptions.measureStars = false;
                 const bool needsAlignment = i != reference && alignFrames;
-                if (needsAlignment) {
+                if (needsAlignment && !solved) {
                     auto& distortion = measured.distortion;
                     if (o.stack.alignDistortion) measured.registration = prepared
                         ? registration.estimateDistortion(*prepared, source, distortion)
@@ -728,19 +1103,30 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                         measured.registration.ok = false;
                         measured.registration.message = "Star patches disagree across the registered field";
                     }
-                    if (!measured.registration.ok || measured.registration.usedFallback || measured.registration.matches < o.stack.registration.minimumMatches) {
-                        return measured;
-                    }
+                    if (rejected(measured.registration)) return measured;
+                }
+                if (needsAlignment) {
                     const auto render = [&](const RegistrationPixelGrid* grid) {
-                        if (o.stack.alignDistortion) return registration.applyDistortion(source, distortion, grid);
+                        if (o.stack.alignDistortion) return registration.applyDistortion(source, measured.distortion, grid);
                         if (o.stack.alignAffine) return registration.applyAffine(source, measured.registration.affine, grid);
                         if (o.stack.alignSimilarity) return registration.applySimilarity(source, measured.registration.transform, grid);
                         return registration.applyTranslation(source, measured.registration.translation, grid);
                     };
-                    if (o.analysisOnly || o.sensorPattern || (streamSelected && backend != ComputeBackend::Metal)) {
-                        measured.sample = analyzer.sample(source, sampleOptions,
-                            [&](const RegistrationPixelGrid& grid) { return render(&grid); });
+                    if (plan.analysisOnly() || o.sensorPattern || (streamSelected && !plan.metalRegistration()) ||
+                        deferRegistration(i, source, &measured.registration, &measured.sample, native.get())) {
+                        if (!registered[i].deferred || !registered[i].deferred->usesMetal())
+                            measured.sample = analyzer.sample(source, sampleOptions,
+                                [&](const RegistrationPixelGrid& grid) { return render(&grid); });
                     } else {
+                        if (bandWriter) {
+                            bool stored = false;
+                            measured.sample = analyzer.sample(source, sampleOptions, [&](const RegistrationPixelGrid& grid) {
+                                ImageBuffer sampled;
+                                stored = storeBands(i, &source, measured.registration, &grid, &sampled);
+                                return sampled;
+                            });
+                            if (stored) return measured;
+                        }
                         registeredImage = render(nullptr);
                         measured.sample = analyzer.sample(registeredImage, sampleOptions);
                     }
@@ -748,14 +1134,38 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                     measured.registration.ok = true;
                     measured.sample = analyzer.sample(source, sampleOptions);
                 }
-                if (measured.sample.ok && !o.analysisOnly && !o.sensorPattern) {
-                    if (needsAlignment) saveAligned(i, std::move(registeredImage));
-                    else saveAligned(i, source); // Reference is still shared with other workers.
+                if (needsAlignment && singlePass && shareReview && measured.sample.ok)
+                    packRaw(decoded, measured.measured->decoded);
+                if (needsAlignment && measured.sample.ok && !plan.analysisOnly() && !o.sensorPattern && !registered[i].deferred) {
+                    if (singlePass && streamSelected) {
+                        registeredImage = {};
+                        auto& retained = measured.measured->decoded;
+                        if (!packRaw(decoded, retained) && resources.canRetainDecoded(
+                                decoded.image.pixels.size() * sizeof(float), use))
+                            retained.read = std::move(decoded);
+                        return measured;
+                    }
+                    decoded.image = {}; // Release the source before reserving an encoded plane.
+                    saveAligned(i, std::move(registeredImage));
                 }
                 return measured;
             };
             const auto recordAlignment = [&](std::size_t i, AlignedMeasurement measured) {
                 auto& f = result.frames[i];
+                if (measured.measured) {
+                    recordMeasurement(i, std::move(*measured.measured));
+                    if (!f.native.ok) { samples[i].errorCode = f.errorCode; return; }
+                }
+                if (shareReview && decodedCache[i].raw) {
+                    const auto bytes = decodedCache[i].bytes();
+                    const auto fullBytes = std::uint64_t(f.native.width) * f.native.height * 4 * sizeof(float);
+                    const auto limit = runtime::StackMemoryPlan::rawReviewLimit(unreserved, fullBytes);
+                    if (measured.sample.ok && bytes <= runtime::remainingBytes(limit, reviewBytes)) reviewBytes += bytes;
+                    else {
+                        decodedCache[i] = {};
+                        resources.releaseDecoded(i);
+                    }
+                }
                 f.registration = std::move(measured.registration);
                 distortions[i] = std::move(measured.distortion);
                 if (!f.registration.ok || f.registration.usedFallback ||
@@ -778,13 +1188,32 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                 samples[i].medianEccentricity = f.native.medianEccentricity;
                 if (!samples[i].ok) { f.errorCode = samples[i].errorCode; f.message = samples[i].message; return; }
             };
-            detail::orderedAnalysisFrames(inputs.size(), prepareAlignment,
-                [&](std::size_t i) { return frameCapacity(i, referenceImage.pixelCount()); }, align, recordAlignment);
+            const auto warpLimit = std::min(partialLimit,
+                resources.registrationWorkers(detail::rangeWorkerLimit, referenceImage.pixelCount()));
+            detail::orderedAnalysisFrames(inputs.size(), prepareAlignment, [&](std::size_t i) {
+                const auto admitted = frameCapacity(i, referenceImage.pixelCount());
+                if (warpLimit < admitted && detail::currentStage.profile)
+                    detail::currentStage.profile->admissionReason = "decoded cache and registration scratch";
+                return std::min(warpLimit, admitted);
+            }, align, recordAlignment);
+            // All solves have joined. The reference now has a single owner
+            // and can use the same move/pack path as every other output.
+            if (alignFrames && !plan.analysisOnly() && !o.sensorPattern && samples[reference].ok) {
+                if (prepared) ref.image = std::move(*prepared).takeImage();
+                if (streamSelected) {
+                    if (resources.retainDecoded(reference, ref.image.pixels.size() * sizeof(float)))
+                        decodedCache[reference].read = std::move(ref);
+                } else saveAligned(reference, std::move(ref.image), rawPair);
+            }
             prepared.reset();
             ref.image = {};
         } // fresh measurement and registration
-        std::vector<detail::GuardReplay>().swap(guardReplay);
-        emit("assess", o.analysisOnly ? .99 : .56);
+        // Streaming combine reads selected lights once more. Keep their
+        // bounded, mosaic-verified repairs until that read, without capturing
+        // any new entries on a cache hit or changing the reservation.
+        const bool replayDuringCombine = streamSelected && !plan.analysisOnly() && !result.analysisReused;
+        if (!replayDuringCombine) std::vector<detail::GuardReplay>().swap(guardReplay);
+        emit("assess", plan.analysisOnly() ? .99 : .56);
         const auto assessment = analyzer.assess(samples, o.quality);
         for (const auto& frame : calibrationIdentities) checkIdentity(frame);
         for (const auto& [path, version] : calibrationVersions)
@@ -797,6 +1226,8 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                 for (const auto& [path, version] : calibrationVersions)
                     ensure(regularFileVersion(path) == version, "InputChanged", "Calibration source changed");
                 const auto path = directory / "analysis-cache.bin";
+                if (cacheFingerprint.empty())
+                    cacheFingerprint = detail::analysisFingerprint(o, plan, readOptions.raw, result.frames, calibrationIdentities);
                 detail::writeAnalysisCache(path, cacheFingerprint, result.frames, samples, reference);
                 result.analysisCache = fs::absolute(path).lexically_normal();
                 if (result.analysisCacheStatus != "miss") result.analysisCacheStatus = "written";
@@ -810,11 +1241,43 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         // full-resolution rejection maps and denoising buffers.
         std::vector<SequenceFrameSample>().swap(samples);
         ensure(assessment.ok, assessment.errorCode, assessment.message);
-        if (o.analysisOnly) {
+        // A transient pixel handoff never authorizes reuse on its own. Wait
+        // for the independent checkpoint, source checks and new selection.
+        if (o.reviewMemory && (shareReview || result.analysisReused)) {
+            try {
+                const std::shared_ptr<RawReviewMemory> mapping(o.reviewMemory, [](auto* memory) { memory->release(); });
+                const auto& geometry = result.frames[reference].native;
+                const auto frameBytes = std::uint64_t(geometry.width) * geometry.height * 4 * sizeof(float);
+                const auto live = std::min(unreserved, detail::optionalMemoryBudget());
+                const auto limit = reviewEligible ? runtime::StackMemoryPlan::rawReviewLimit(live, frameBytes) : 0;
+                std::size_t used = 0;
+                if (shareReview && !result.analysisCache.empty()) {
+                    used = detail::RawReviewCache::publish(*o.reviewMemory, limit, cacheFingerprint,
+                        result.frames, decodedCache, [&](std::size_t i) { resources.releaseDecoded(i); });
+                } else if (result.analysisReused && !plan.analysisOnly()) {
+                    used = detail::RawReviewCache::load(mapping, limit, cacheFingerprint, result.frames,
+                        [&](std::size_t i, std::unique_ptr<detail::RawReviewCache::View> view) {
+                            if (!resources.retainDecoded(i, view->encoded.size())) return;
+                            auto& slot = decodedCache[i];
+                            slot.review = std::move(view);
+                            slot.read.ok = true;
+                            slot.read.backend = ImageReadBackend::AppleRaw;
+                            slot.read.image.width = result.frames[i].native.width;
+                            slot.read.image.height = result.frames[i].native.height;
+                            slot.read.image.sourceBitsPerChannel = 16;
+                        });
+                }
+                if (io) io->reviewBytes = used;
+                reviewActive = used != 0;
+            } catch (const std::exception&) {} // The ordinary decoder remains available.
+        }
+        if (plan.analysisOnly()) {
             for (std::size_t i = 0; i < inputs.size(); ++i) checkLight(i);
+            if (io) io->peakRetainedBytes = resources.peakBytes();
             result.ok = true; emit("complete", 1); return result;
         }
         if (result.analysisReused && !streamSelected) {
+            beginRegistration();
             std::vector<std::size_t> retained;
             for (std::size_t i = 0; i < inputs.size(); ++i)
                 if (result.frames[i].assessment.selected) retained.push_back(i);
@@ -831,10 +1294,15 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                 [&](std::size_t slot) {
                     const detail::FrameActivity activity;
                     const auto i = retained[slot];
+                    if (regionLease &&
+                        storeBands(i, nullptr, result.frames[i].registration, nullptr, nullptr)) return true;
                     auto decoded = takeLight(i);
                     ensure(decoded.ok, decoded.errorCode, decoded.message);
+                    if (!alignFrames && deferRegistration(i, decoded.image, nullptr)) return true;
                     if (alignFrames && i != reference) {
                         const auto& fit = result.frames[i].registration;
+                        if (deferRegistration(i, decoded.image, &fit) ||
+                            storeBands(i, &decoded.image, fit, nullptr, nullptr)) return true;
                         if (o.stack.alignAffine) decoded.image = registration.applyAffine(decoded.image, fit.affine);
                         else if (o.stack.alignSimilarity) decoded.image = registration.applySimilarity(decoded.image, fit.transform);
                         else decoded.image = registration.applyTranslation(decoded.image, fit.translation);
@@ -943,14 +1411,9 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         std::vector<std::size_t> selectedIndices;
         auto stackOptions = o.stack;
         stackOptions.ensembleBackground = true;
-        // Combining operates on registered float samples, independent of the
-        // original codec/demosaic/calibration path. Keep warp promotion separate.
-        const bool automaticCombine = backend == ComputeBackend::Automatic && inputs.size() >= 16 &&
-            std::uint64_t(result.frames[reference].native.width) * result.frames[reference].native.height >= 16384 &&
-            (o.stack.method == StackMethod::WinsorizedSigmaClip ||
-             (o.stack.method == StackMethod::SigmaClip && o.stack.sigma.medianMad));
-        stackOptions.preferMetalCombine = o.gpuAcceleration &&
-            (backend == ComputeBackend::Metal || automaticCombine);
+        const auto& geometry = result.frames[reference].native;
+        stackOptions.preferMetalCombine = plan.combineBackend(std::uint64_t(geometry.width) * geometry.height)
+            == ComputeBackend::Metal;
         stackOptions.temporaryDirectory = work.path;
         stackOptions.alignTranslation = stackOptions.alignSimilarity = stackOptions.alignAffine = stackOptions.alignDistortion = false;
         stackOptions.registration.refineSimilarityCentroids = false;
@@ -958,9 +1421,7 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         if (io && directCache) {
             for (std::size_t i = 0; i < inputs.size(); ++i) {
                 const auto& frame = registered[i];
-                if (result.frames[i].assessment.selected || frame.resident || !frame.width) continue;
-                io->unselectedSpillBytes += frame.packed ? frame.packed->offsets.back() :
-                    std::uint64_t(frame.width) * frame.height * 4 * sizeof(float);
+                if (!result.frames[i].assessment.selected) io->unselectedSpillBytes += frame.spillBytes();
             }
         }
         const bool useDistortionWeights = o.stack.alignDistortion && o.stack.frameWeights.empty() &&
@@ -1005,11 +1466,10 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
             }
         }
         const auto releaseAligned = [&](std::size_t sourceIndex) {
-            if (registered.at(sourceIndex).resident) {
-                registered[sourceIndex].resident.reset();
-                resources.releaseRegistered(sourceIndex);
-                return;
-            }
+            const bool memoryOnly = registered.at(sourceIndex).residentBytes() && !registered[sourceIndex].spillBytes();
+            registered[sourceIndex] = {};
+            resources.releaseRegistered(sourceIndex);
+            if (memoryOnly) return;
             const auto& path = aligned.at(sourceIndex);
             ensure(path.parent_path() == work.path && path.filename() == std::to_string(sourceIndex) + suffix &&
                 !fs::is_symlink(path), "TemporaryStorageInvalid", "Aligned input is not an owned work file");
@@ -1033,14 +1493,32 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
                 emit("stack-combine", fraction, p.row, p.rowCount);
             else emit("stack", fraction, p.frame, p.frameCount);
         };
+        // Streamed lights are consumed in selection order. Overlap only
+        // the next FITS decode with this warp and reduction. No speculative
+        // alignment, callback or accumulator update happens on a worker.
+        detail::FrameReadAhead ahead(geometry.width, geometry.height,
+            streamSelected && cpuLimit > 1 && sourceAccess.sourceWorkers > 2 && !calibrated &&
+            !o.sensorPattern && pixelBytes == runtime::analysisScratchBytesPerPixel,
+            reserved + resources.retainedBytes());
         if (streamSelected) {
             std::map<fs::path, std::size_t> indices;
-            for (auto i : selectedIndices) indices.emplace(result.frames[i].input, i);
+            for (std::size_t pos = 0; pos < selected.size(); ++pos) indices.emplace(selected[pos], pos);
             stackOptions.inputConsumed = {};
             stackOptions.readFrame = [&, indices = std::move(indices)](const fs::path& path) {
-                const auto i = indices.at(path);
+                const auto pos = indices.at(path);
+                const auto i = selectedIndices[pos];
                 checkLight(i);
-                auto decoded = takeLight(i);
+                auto decoded = ahead.read(path, [&](const auto&) { return takeLight(i); });
+                if (decoded.ok && pos + 1 < selected.size()) {
+                    const auto next = selectedIndices[pos + 1];
+                    if (!decodedCache[next].read.ok) {
+                        const detail::ScopedRangeWorkerLimit limit(cpuLimit);
+                        ahead.schedule(selected[pos + 1], [&, next](const auto&) {
+                            checkLight(next);
+                            return readLight(next);
+                        });
+                    }
+                }
                 if (decoded.ok && alignFrames && i != reference) {
                     const auto& fit = result.frames[i].registration;
                     if (o.stack.alignDistortion) decoded.image = registration.applyDistortion(decoded.image, distortions[i]);
@@ -1057,6 +1535,15 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
             for (const auto i : selectedIndices) metadata.push_back(registered[i]);
             stackOptions.inputConsumed = {};
         }
+        // Only the streaming reader can still call takeLight during combine.
+        // Avoid overlapping full-size masters with rejection maps or finishing.
+        const auto releaseMasters = [&] {
+            calibration = {};
+            masterDark = {};
+            masterBias = {};
+            masterFlat = {};
+        };
+        if (!streamSelected) releaseMasters();
         StackResult stacked;
         if (o.cfaDrizzle) {
             stacked.image=detail::combineCfaDrizzle(selectedIndices,o,directory,result,progress);
@@ -1064,12 +1551,15 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
         } else {
             stacked=directCache ? detail::combineRegisteredFrames(selected, metadata, stackOptions)
                                : Stacker().stack(selected, stackOptions);
+            for (auto i : selectedIndices) if (registered[i].deferred) checkLight(i);
             if (directCache && stacked.ok) {
                 metadata.clear();
                 for (auto i:selectedIndices) releaseAligned(i);
             }
         }
         ensure(stacked.ok, stacked.errorCode, stacked.message);
+        if (streamSelected) releaseMasters();
+        std::vector<detail::GuardReplay>().swap(guardReplay);
         if (io) io->peakRetainedBytes = resources.peakBytes();
         decodedCache.clear();
         if (!o.cfaDrizzle) {
@@ -1135,46 +1625,18 @@ DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, 
     if (!result.ok) result.denoiseStretchLocked = false;
     return result;
 }
-DeepSkyWorkflowResult DeepSkyWorkflow::finishMaster(const fs::path& master, const fs::path& directory,
-                                                   const DeepSkyWorkflowOptions& options, const DeepSkyProgress& progress) const {
-    DeepSkyWorkflowResult result;
-    try {
-        ensure(options.noiseModel==DeepSkyNoiseModel::Scene || options.noiseModel==DeepSkyNoiseModel::IndependentLuminance,
-               "ArgumentInvalid","Invalid luminance noise model");
-        ensure(options.noiseModel!=DeepSkyNoiseModel::IndependentLuminance || options.denoiseH==0,
-               "NoiseReferenceUnsupported","Independent luminance estimation cannot follow NLM");
-        ensure(!options.sensorPattern, "SensorPatternConflict", "Sensor pattern correction requires original CFA lights; it cannot be applied to an existing master");
-        ensure(!options.stack.collectNoiseDiagnostic && options.stack.frameNoiseVariances.empty(), "ArgumentInvalid",
-               "An existing master has no associated noise diagnostic in this workflow");
-        ensure(fs::is_regular_file(master), "InputMissing", "Scientific stack master is missing");
-        ensure(!directory.empty() && (!fs::exists(directory) || (fs::is_directory(directory) && fs::is_empty(directory))),
-               "OutputExists", "Output directory must be new or empty");
-        ensure(std::isfinite(options.cropCoverage) && options.cropCoverage >= 0 && options.cropCoverage <= 1,
-               "ArgumentInvalid", "Invalid crop coverage");
-        ImageReadOptions readOptions; readOptions.fits.mode = FitsDecodeMode::Scientific;
-        readOptions.fits.maskNonFinitePixels = true;
-        auto read = ImageCodec().read(master, readOptions);
-        ensure(read.ok, read.errorCode, read.message);
-        ensure(read.image.colorEncoding == ColorEncoding::Linear && (read.image.channels == 3 || read.image.channels == 4),
-               "ScientificImageRequired", "Finishing requires a linear RGB stack, not a CFA raw or display image");
-        ImageBuffer noise;
-        if(options.noiseModel==DeepSkyNoiseModel::IndependentLuminance) {
-            try {
-                auto bundle=detail::loadNoiseReference(master,read.image);
-                result.noiseReference=bundle.imagePath;result.noiseReferenceManifest=bundle.manifestPath;result.noiseReferenceInputs=bundle.inputsPath;
-                noise=std::move(bundle.image);
-            } catch(const std::exception& e) { throw WorkflowFailure("NoiseReferenceInvalid",e.what()); }
-        }
-        fs::create_directories(directory);
-        result.master = fs::absolute(master); result.masterReused = true;
-        finishImage(std::move(read.image), directory, options, result, [&](const std::string& stage, double fraction) {
-            if (progress) progress(stage, std::clamp((fraction-.86)/.14, 0., 1.), 0, 0);
-        },std::move(noise));
-        if (progress) progress("complete", 1, 0, 0);
-        result.ok = true;
-    } catch (const WorkflowFailure& e) { result.errorCode = e.code; result.message = e.what(); }
-      catch (const std::exception& e) { result.errorCode = "WorkflowFailed"; result.message = e.what(); }
-    if (!result.ok) result.denoiseStretchLocked = false;
+
+DeepSkyWorkflowResult DeepSkyWorkflow::run(const std::vector<fs::path>& inputs, const fs::path& directory,
+                                         const DeepSkyWorkflowOptions& o, const DeepSkyProgress& progress) const {
+    std::vector<std::optional<FileVersion>> versions;
+    double fraction = 0;
+    auto result = runLights(inputs, directory, o, progress, fraction, versions);
+    // A device can become unavailable after selection. Never mix a CPU
+    // reconstruction with a Metal measurement. No product has been published
+    // at this point. Restart once with the original full-frame cache, checking
+    // the first attempt's input identities and keeping progress monotonic.
+    if (result.errorCode == "AcceleratorReplayUnavailable" && result.plan.metalRegistration())
+        return runLights(inputs, directory, o, progress, fraction, versions);
     return result;
 }
 } // namespace photonstack

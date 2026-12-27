@@ -8,13 +8,14 @@ public struct DeepSkyRunDirectory: Sendable {
     public let candidate: URL?
 
     public static func prepare(in root: URL, recipe: String, backend: DeepSkyComputeBackend,
-                               previous: String?) async throws -> Self {
+                               previous: String?, forceFresh: Bool = false) async throws -> Self {
         try Task.checkCancellation()
         let graph = DeepSkyGraph(recipe: recipe, policy: .receipt)
         let prefix = "deep-sky-v1-" + backend.rawValue + "-" + graph.fingerprint(.registration) + "-"
         let output = root.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
         let manager = FileManager.default
         try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        if forceFresh { return Self(output: output, candidate: nil) }
         var newest: (file: URL, date: Date)?
         // The name is a lookup hint only. Avoid parsing arbitrary manifests or
         // following a link out of the project's processing directory.

@@ -727,13 +727,9 @@ extension PhotonStackWorkspaceModel {
             advanceProgress(self.language == .simplifiedChinese ? "已修正星点轮廓" : "Polished star profiles")
 
             let framedPreview = runDirectory.appendingPathComponent("stack-final-framed.png")
-            let cropResult = try await self.processingService.runCLI(arguments: [
-                "crop",
-                "--input", finalPreview.path,
-                "--output", framedPreview.path,
-                "--aspect", "16:9",
-                "--margin", "0.20",
-            ])
+            let cropResult = try await self.processingService.execute(
+                .crop(input: finalPreview, output: framedPreview, aspect: "16:9", margin: "0.20")
+            )
             try Task.checkCancellation()
             log.append("Applied composition crop:")
             log.append(self.message(for: cropResult))

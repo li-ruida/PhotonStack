@@ -6,13 +6,14 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "photonstack/ImageBuffer.hpp"
 #include "photonstack/StarDetector.hpp"
 
 namespace photonstack {
-namespace detail { struct ReferenceCatalogCache; }
+namespace detail { struct ReferenceCatalogCache; class MovingStarCatalog; }
 
 struct Translation {
     float dx = 0.0F;
@@ -133,9 +134,12 @@ class PreparedRegistrationReference {
     PreparedRegistrationReference(PreparedRegistrationReference&&) = default;
     PreparedRegistrationReference& operator=(PreparedRegistrationReference&&) = default;
     const ImageBuffer& image() const { return image_; }
+    // Only after all readers of this prepared reference have joined.
+    ImageBuffer takeImage() && { return std::move(image_); }
 
   private:
     friend class Registration;
+    friend class detail::MovingStarCatalog;
     PreparedRegistrationReference() = default;
     ImageBuffer image_;
     RegistrationOptions options_;

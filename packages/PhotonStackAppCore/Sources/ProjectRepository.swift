@@ -1,8 +1,5 @@
 import PhotonStorage
 import Foundation
-#if canImport(Darwin)
-import Darwin
-#endif
 
 public enum ProjectRepositoryError: LocalizedError, Equatable {
     case duplicateIdentifier(collection: String)
@@ -29,12 +26,9 @@ public actor ProjectRepository {
     private let fileManager: FileManager
     let maximumDocumentBytes: UInt64
 
-    #if canImport(Darwin)
     private struct AssetIdentity {
         let parent: String
-        let inode: ino_t
-        let device: dev_t
-        let changed: timespec
+        let version: FileVersionStamp
         let path: String
     }
     private var lastAssets: [String: AssetIdentity] = [:]
@@ -44,28 +38,25 @@ public actor ProjectRepository {
         let paths = assets.map { asset -> String in
             let url = asset.originalURL.standardizedFileURL
             let path = url.path
-            var st = stat()
             // Resolve aliases and missing leaves every time. A symlink further
             // down a link chain may change without changing the first link.
-            guard lstat(path, &st) == 0, st.st_mode & S_IFMT == S_IFREG else {
+            guard let version = FileVersionStamp(path, followSymlinks: false) else {
                 return PhotonStackProject.assetIdentityPath(for: url)
             }
             let directory = url.deletingLastPathComponent()
             let parent = parents[directory.path] ?? PhotonStackProject.assetIdentityPath(for: directory)
             parents[directory.path] = parent
-            if let entry = lastAssets[path], entry.parent == parent, entry.inode == st.st_ino, entry.device == st.st_dev,
-               entry.changed.tv_sec == st.st_ctimespec.tv_sec, entry.changed.tv_nsec == st.st_ctimespec.tv_nsec {
+            if let entry = lastAssets[path], entry.parent == parent, entry.version == version {
                 next[path] = entry
                 return entry.path
             }
             let canonical = PhotonStackProject.assetIdentityPath(for: url)
-            next[path] = AssetIdentity(parent: parent, inode: st.st_ino, device: st.st_dev, changed: st.st_ctimespec, path: canonical)
+            next[path] = AssetIdentity(parent: parent, version: version, path: canonical)
             return canonical
         }
         lastAssets = next
         return paths
     }
-    #endif
 
     public init(
         fileManager: FileManager = .default,
@@ -90,11 +81,7 @@ public actor ProjectRepository {
     }
 
     public func autosave(_ project: PhotonStackProject, to directory: URL) throws {
-        #if canImport(Darwin)
         try write(project, to: directory, using: compactEncoder, paths: autosaveIdentities(project.assets))
-        #else
-        try write(project, to: directory, using: compactEncoder)
-        #endif
     }
 
     private func write(_ project: PhotonStackProject, to directory: URL, using encoder: JSONEncoder, paths: [String]? = nil) throws {

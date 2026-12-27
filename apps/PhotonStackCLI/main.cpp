@@ -44,6 +44,7 @@
 #include "BackgroundReviewCommand.hpp"
 #include "MosaicDiagnosticsJSON.hpp"
 #include "DeepSkyCommand.hpp"
+#include "Capabilities.hpp"
 
 #include "photonstack/ArtifactTrailRemover.hpp"
 #include "photonstack/AstroDevelop.hpp"
@@ -242,6 +243,7 @@ void printUsage() {
     std::cout << "PhotonStack CLI\n\n"
               << "Usage:\n"
               << "  photonstack --version\n"
+              << "  photonstack capabilities --json\n"
               << "  photonstack deep-sky --help\n"
               << "  photonstack develop --help\n"
               << "  photonstack review-preview --input <image> --output <new.tiff> [--fits-preview auto|neutral|linear|structure|spectral|spectral-structure] [--preview-depth 8|16] [--render-version 2|3|4] [--trim-coverage full] [--fits-debayer on|off] [--fits-demosaic malvar|bilinear|menon|ratio|malvar-guarded] [--fits-cfa-gains r,g,b] [RAW decode options as for convert]\n"
@@ -7231,6 +7233,14 @@ int runWorkflow(const std::filesystem::path& path) {
 }
 
 int runCommandImpl(const std::vector<std::string>& args) {
+    if (!args.empty() && args.front() == "capabilities") {
+        if (args.size() != 2 || args[1] != "--json") {
+            printError("ArgumentInvalid", "Usage: photonstack capabilities --json");
+            return 1;
+        }
+        photonstack::cli::writeCapabilities(std::cout);
+        return 0;
+    }
 
     if (!args.empty() && args[0] == "review-preview") {
         return reviewPreviewImage(std::vector<std::string>(args.begin() + 1, args.end()));

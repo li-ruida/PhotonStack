@@ -865,7 +865,7 @@ std::vector<MosaicPlacement> automaticPlacements(
     };
     std::set<std::pair<std::size_t, std::size_t>> tried;
     std::deque<std::shared_ptr<const PreparedMosaicStrip>> referenceStrips;
-    const auto stripBudget = std::min<std::uint64_t>(24U << 20, detail::workingMemoryBudget() / 64);
+    const auto stripBudget = std::min<std::uint64_t>(24U << 20, detail::optionalMemoryBudget() / 64);
     const auto prepareStrip = [&](std::size_t panel, bool horizontal, bool forward)
         -> std::shared_ptr<const PreparedMosaicStrip> {
         for (const auto& strip : referenceStrips) {

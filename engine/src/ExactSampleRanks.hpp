@@ -36,8 +36,15 @@ class ExactSampleRanks {
             for (auto i = first; i < last; ++i) {
                 auto begin = values.begin() + i * block;
                 auto end = values.begin() + std::min(values.size(), (i + 1) * block);
-                const auto [minimum, maximum] = std::minmax_element(begin, end);
-                ranges[i] = {*minimum, *maximum};
+                // Only values are needed. Independent reductions avoid the
+                // data-dependent pair ordering of minmax_element. Preserve
+                // its first minimum and last maximum, including signed zero.
+                T minimum = *begin, maximum = *begin;
+                for (auto it = begin + 1; it != end; ++it) {
+                    minimum = std::min(minimum, *it);
+                    maximum = std::max(*it, maximum);
+                }
+                ranges[i] = {minimum, maximum};
             }
         });
         for (const auto& [minimum, maximum] : ranges) {

@@ -84,13 +84,13 @@ struct SkyAnnotationReport: Decodable {
     }
     func open(_ folder: URL) async throws {
         guard !busy else { throw ProcessingServiceError.invalidArguments("Annotation is busy.") }; busy = true; defer { busy = false }
-        let result = try await service.runCLI(arguments: ["sky-annotation-inspect", "--recipe", folder.appendingPathComponent("recipe.txt").path])
+        let result = try await service.execute(.inspect(.annotation, directory: folder))
         try Task.checkCancellation(); let r = try decode(result.standardOutput), rendered = try load(folder)
         source = URL(fileURLWithPath: r.source).resolvingSymlinksInPath(); settings = r.settings; accepted = settings; report = r; output = folder; image = rendered
     }
     func save(to folder: URL) async throws -> URL {
         guard !busy, isCurrent, let output, let report else { throw ProcessingServiceError.invalidArguments("Update and review annotations before exporting.") }; busy = true; defer { busy = false }
-        let result = try await service.runCLI(arguments: ["sky-annotation-export", "--recipe", output.appendingPathComponent("recipe.txt").path, "--output-dir", folder.path])
+        let result = try await service.execute(.export(.annotation, directory: output, output: folder))
         try Task.checkCancellation(); let r = try decode(result.standardOutput)
         guard r.source == report.source && r.sourceSHA == report.sourceSHA && r.settings == report.settings && r.catalogRevision == report.catalogRevision else { throw ProcessingServiceError.invalidReport(command: "sky-annotation-export") }
         return folder.appendingPathComponent("annotated.svg")

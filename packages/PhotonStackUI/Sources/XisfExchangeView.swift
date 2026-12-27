@@ -1,4 +1,5 @@
 import AppKit
+import PhotonStackProcessing
 import SwiftUI
 import UniformTypeIdentifiers
 

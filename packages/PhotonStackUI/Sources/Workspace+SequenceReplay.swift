@@ -327,12 +327,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     func calibrationOperation(before stackOperation: EditOperation) -> EditOperation? {
-        guard let stackIndex = project.editGraph.operations.firstIndex(where: { $0.id == stackOperation.id }) else {
-            return nil
-        }
-        return project.editGraph.operations[..<stackIndex]
-            .reversed()
-            .first { $0.kind == .calibrate }
+        replayPlanner.calibrationOperation(before: stackOperation)
     }
 
     func replayAssetsParameter(

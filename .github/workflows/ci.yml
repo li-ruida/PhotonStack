@@ -47,3 +47,59 @@ jobs:
             echo '### Swift test coverage' >> "$GITHUB_STEP_SUMMARY"
             grep -E '(Test run with | skipped[. ]|Issue recorded)' "$log" >> "$GITHUB_STEP_SUMMARY" || true
           fi
+
+  portable:
+    name: Portable engine subset (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Linux digest provider
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
+      - name: Configure without Apple frameworks or codec SDKs
+        run: cmake -S . -B build/portable -DPHOTONSTACK_PORTABLE_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+      - name: Build portable production sources
+        run: cmake --build build/portable --config Release --parallel 4
+      - name: Run native FITS pixel parity, storage and runtime tests
+        run: ctest --test-dir build/portable -C Release --output-on-failure --no-tests=error
+
+  cpu-worker:
+    name: Full CPU worker (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Linux image libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libssl-dev libxml2-dev zlib1g-dev libpng-dev libjpeg-dev libtiff-dev liblcms2-dev libraw-dev
+      - name: Install Windows UCRT compiler and image libraries
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-libxml2
+            mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-libjpeg-turbo mingw-w64-ucrt-x86_64-libtiff
+            mingw-w64-ucrt-x86_64-lcms2 mingw-w64-ucrt-x86_64-libraw
+      - name: Build and exercise the native worker
+        shell: ${{ runner.os == 'Windows' && 'msys2 {0}' || 'bash' }}
+        run: |
+          set -eu
+          cmake -S . -B build/worker -G Ninja -DCMAKE_BUILD_TYPE=Release -DPHOTONSTACK_ENABLE_IPO=OFF
+          cmake --build build/worker --parallel 4 --target photonstack photonstack_imaging_tests photonstack_raster_tests photonstack_execution_plan_tests
+          ctest --test-dir build/worker --output-on-failure --no-tests=error -L cpu-worker

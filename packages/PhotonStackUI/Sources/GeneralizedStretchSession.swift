@@ -136,7 +136,7 @@ struct GeneralizedStretchReport: Decodable {
     func open(_ folder: URL) async throws {
         guard !busy else { throw ProcessingServiceError.invalidArguments("GHS is busy.") }
         busy = true; defer { busy = false }
-        let response = try await service.runCLI(arguments: ["ghs-inspect", "--recipe", folder.appendingPathComponent("recipe.txt").path])
+        let response = try await service.execute(.inspect(.stretch, directory: folder))
         try Task.checkCancellation()
         let value = try decode(response.standardOutput)
         source = URL(fileURLWithPath: value.source).resolvingSymlinksInPath()

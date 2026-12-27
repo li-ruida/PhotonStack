@@ -2,11 +2,44 @@
 
 #include "../StraightAlphaSampling.hpp"
 #include "photonstack/Registration.hpp"
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace photonstack::registration {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+// Accumulate independent colors together in the original row-major order.
+// Called only after validation proves that every alpha in the image is one.
+inline void reconstructOpaque(const float* origin, std::size_t row, const std::array<double, 4>& wx,
+                              const std::array<double, 4>& wy, float* out) {
+    float64x2_t rg = vdupq_n_f64(0), ba = rg;
+    for (unsigned j = 0; j < 4; ++j) {
+        const auto* line = origin + j * row;
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto pixel = vld1q_f32(line + 4 * i);
+            const double weight = wx[i] * wy[j];
+            rg += weight * vcvt_f64_f32(vget_low_f32(pixel));
+            ba += weight * vcvt_high_f64_f32(pixel);
+        }
+    }
+    const auto* cell = origin + row + 4;
+    auto lo = vld1q_f32(cell), hi = lo;
+    for (const auto* p : {cell + 4, cell + row, cell + row + 4}) {
+        const auto value = vld1q_f32(p);
+        // Select the first equal value, including the sign of zero.
+        lo = vbslq_f32(vcltq_f32(value, lo), value, lo);
+        hi = vbslq_f32(vcgtq_f32(value, hi), value, hi);
+    }
+    auto result = vcombine_f32(vcvt_f32_f64(rg), vcvt_f32_f64(ba));
+    result = vbslq_f32(vcltq_f32(result, lo), lo, result);
+    vst1q_f32(out, vbslq_f32(vcgtq_f32(result, hi), hi, result));
+}
+#endif
+
 // Catmull-Rom reconstruction with a central-cell range clamp. Use the
 // existing straight-alpha bilinear sampler near boundaries or incomplete
 // coverage; negative kernel weights must never extrapolate through masks.
+template<bool opaqueRGBA = false>
 inline void sampleRegisteredPixel(const ImageBuffer& image, float x, float y, RegistrationInterpolation interpolation,
                                   float* out) {
     if (interpolation == RegistrationInterpolation::Bilinear || !std::isfinite(x) || !std::isfinite(y) || x < 1 ||
@@ -27,6 +60,11 @@ inline void sampleRegisteredPixel(const ImageBuffer& image, float x, float y, Re
         const auto step = stride ? stride : image.channels;
         const auto row = std::size_t(image.width) * step;
         const auto* origin = image.pixels.data() + (iy - 1) * row + std::size_t(ix - 1) * step;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if constexpr (stride == 4 && opaqueRGBA) {
+            reconstructOpaque(origin, row, wx, wy, out);
+        } else
+#endif
         for (unsigned base = 0; base < (stride ? colors : image.channels); base += colors) {
             std::array<double, colors> sums{};
             for (int j = 0; j < 4; ++j) {
@@ -59,11 +97,11 @@ inline void sampleRegisteredPixel(const ImageBuffer& image, float x, float y, Re
         }
     };
     if (image.channels == 4)
-        stencil.operator()<4, 3>();
+        stencil.template operator()<4, 3>();
     else if (image.channels == 3)
-        stencil.operator()<3, 3>();
+        stencil.template operator()<3, 3>();
     else
-        stencil.operator()<0, 1>();
+        stencil.template operator()<0, 1>();
 }
 
 } // namespace photonstack::registration

@@ -74,3 +74,44 @@ import Testing
     let stale = try ProjectRecovery.propose(manual, folder: files[1].deletingLastPathComponent())
     #expect(stale.changes.isEmpty)
 }
+
+@Test func recoveryMapsNestedNightsByDigestAndRejectsDirectoryLinks() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: root) }
+    let moved = root.appendingPathComponent("moved")
+    let names = ["第一晚", "第二晚", "third", "fourth"]
+    let originals = names.map { root.appendingPathComponent("old/\($0)/Light.fit") }
+    let candidates = names.map { moved.appendingPathComponent("\($0)/Light.fit") }
+    var project = PhotonStackProject(name: "Relocation")
+    project.addAssets(from: originals)
+    for (index, candidate) in candidates.enumerated() {
+        try fm.createDirectory(at: candidate.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([UInt8(index)]).write(to: candidate)
+    }
+    // Simulate a previously persisted digest without a recent stack report.
+    let data = try JSONEncoder().encode(project)
+    var record = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    var assets = try #require(record["assets"] as? [[String: Any]])
+    for index in 0..<3 { assets[index]["recoverySHA256"] = try CalibrationLibrary.fileDigest(candidates[index]) }
+    record["assets"] = assets
+    project = try JSONDecoder().decode(PhotonStackProject.self, from: JSONSerialization.data(withJSONObject: record))
+    try Data([99]).write(to: candidates[2])
+    let second = candidates[1].deletingLastPathComponent()
+    let outside = root.appendingPathComponent("outside")
+    try fm.moveItem(at: second, to: outside)
+    try fm.createSymbolicLink(at: second, withDestinationURL: outside)
+    let partial = try ProjectRecovery.propose(project, folder: moved)
+    #expect(partial.changes == [originals[0]: candidates[0]])
+    try fm.removeItem(at: second)
+    try fm.moveItem(at: outside, to: second)
+    let proposal = try ProjectRecovery.propose(project, folder: moved)
+    #expect(proposal.changes == [originals[0]: candidates[0], originals[1]: candidates[1]])
+    #expect(project.assets.map(\.originalURL) == originals)
+    let folder = root.appendingPathComponent("moved.photonstack")
+    let repo = ProjectRepository()
+    try await repo.save(proposal.updated, to: folder)
+    let saved = try await repo.load(from: folder)
+    #expect(saved.assets.map(\.id) == project.assets.map(\.id))
+    #expect(saved.assets.map(\.originalURL) == [candidates[0], candidates[1], originals[2], originals[3]])
+}

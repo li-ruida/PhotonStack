@@ -1,2 +1,12 @@
 #pragma once
-#define PHOTONSTACK_ANALYSIS_ID "@PHOTONSTACK_ANALYSIS_ID@"
+
+namespace photonstack::detail::analysis {
+inline constexpr char abi[] = "@id_abi@";
+inline constexpr char common[] = "@id_common@";
+inline constexpr char fits[] = "@id_fits@";
+inline constexpr char raster[] = "@id_raster@";
+inline constexpr char raw[] = "@id_raw@";
+inline constexpr char calibration[] = "@id_calibration@";
+inline constexpr char measurement[] = "@id_measurement@";
+inline constexpr char registration[] = "@id_registration@";
+} // namespace photonstack::detail::analysis

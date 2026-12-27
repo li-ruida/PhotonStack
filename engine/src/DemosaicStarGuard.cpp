@@ -5,13 +5,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#ifdef __APPLE__
-#include <CommonCrypto/CommonDigest.h>
-#include "MetalCompute.hpp"
+#include "Platform/SHA256.hpp"
+#include "Platform/Accelerator.hpp"
 #include "photonstack/StageProfile.hpp"
-#else
-#include <openssl/evp.h>
-#endif
 #include <limits>
 #include <new>
 #include <vector>
@@ -30,23 +26,13 @@ using Digest = std::array<unsigned char, 32>;
 // Hash the actual scientific mosaic consumed by Malvar, including the
 // finite-pixel mask. No second file read or pathname-only identity check.
 std::optional<Digest> digestMosaic(std::span<const float> mosaic) {
-    Digest digest{};
-    const auto bytes = std::as_bytes(mosaic);
-#ifdef __APPLE__
-    CC_SHA256_CTX context;
-    if (!CC_SHA256_Init(&context)) return {};
-    for (std::size_t offset = 0; offset < bytes.size();) {
-        const auto n = std::min<std::size_t>(bytes.size() - offset, std::numeric_limits<CC_LONG>::max());
-        if (!CC_SHA256_Update(&context, bytes.data() + offset, static_cast<CC_LONG>(n))) return {};
-        offset += n;
+    try {
+        platform::SHA256 hash;
+        hash.update({reinterpret_cast<const unsigned char*>(mosaic.data()), mosaic.size_bytes()});
+        return hash.finish();
+    } catch (const std::runtime_error&) {
+        return {}; // A failed fingerprint always disables correction reuse.
     }
-    if (!CC_SHA256_Final(digest.data(), &context)) return {};
-#else
-    unsigned int length = 0;
-    if (EVP_Digest(bytes.data(), bytes.size(), digest.data(), &length, EVP_sha256(), nullptr) != 1 ||
-        length != digest.size()) return {};
-#endif
-    return digest;
 }
 
 bool repairAperture(ImageBuffer& image, std::span<const float> mosaic,
@@ -115,13 +101,15 @@ bool GuardReplay::append(const GuardAperture& aperture) {
 
 bool guardDemosaicStars(ImageBuffer& image, std::span<const float> mosaic,
                         const std::array<int, 4>& colors, const std::array<float, 3>& gains,
-                        GuardReplay* replay, bool maskNonFinite) {
+                        GuardReplay* replay, bool maskNonFinite, bool dense16, const std::string& sourceSHA256) {
     const int w = image.width, h = image.height;
     if (w < 48 || h < 48) return true;
     std::optional<GuardReplay::Identity> identity;
     if (replay && replay->limit_) {
-        if (const auto digest = digestMosaic(mosaic))
-            identity = GuardReplay::Identity{*digest, image.width, image.height, colors, gains, maskNonFinite};
+        if (dense16 && !sourceSHA256.empty())
+            identity = GuardReplay::Identity{{}, image.width, image.height, colors, gains, maskNonFinite, sourceSHA256};
+        else if (const auto digest = digestMosaic(mosaic))
+            identity = GuardReplay::Identity{*digest, image.width, image.height, colors, gains, maskNonFinite, {}};
         if (identity && replay->identity_ == identity) {
             replay->use_ = GuardReplay::Use::replayed;
             for (const auto& aperture : replay->apertures_)
@@ -135,10 +123,10 @@ bool guardDemosaicStars(ImageBuffer& image, std::span<const float> mosaic,
     mono.width = w; mono.height = h; mono.channels = 1;
     mono.format = PixelFormat::Float32Gray; mono.pixels.resize(image.pixelCount());
     bool gpuLuminance = false;
-#ifdef __APPLE__
-    if (currentStage.preferMetal && image.pixelCount() >= 65536 && image.pixelCount() <= UINT32_MAX)
-        gpuLuminance = metalGuardLuminance(image, gains, mono.pixels);
-#endif
+    if constexpr (detail::accelerator.guardLuminance.invoke != nullptr) {
+        if (currentStage.preferMetal && runtime::ComputePolicy::image(image.pixelCount()))
+            gpuLuminance = accelerator.guardLuminance(image, gains, mono.pixels);
+    }
     parallelRanges(image.pixelCount(), 262144, [&](std::size_t first, std::size_t last) noexcept {
         for (auto p = first; p < last; ++p) {
             if (gpuLuminance && std::isfinite(mono.pixels[p])) {
@@ -156,8 +144,10 @@ bool guardDemosaicStars(ImageBuffer& image, std::span<const float> mosaic,
     options.maxStars = 5000; options.robustStatistics = true; options.countAllDetections = true;
     const auto detected = StarDetector().detectLuminance(w, h, mono.pixels, options);
     if (!detected.ok) return true;
-    for (std::size_t p = 0; p < image.pixelCount(); ++p)
-        if (!std::isfinite(mosaic[p])) mono.pixels[p] = std::numeric_limits<float>::quiet_NaN();
+    if (!dense16) {
+        for (std::size_t p = 0; p < image.pixelCount(); ++p)
+            if (!std::isfinite(mosaic[p])) mono.pixels[p] = std::numeric_limits<float>::quiet_NaN();
+    }
     const auto& stars = detected.stars;
     constexpr int cell = 32;
     const int columns = (w + cell - 1) / cell, rows = (h + cell - 1) / cell;
@@ -197,20 +187,21 @@ bool guardDemosaicStars(ImageBuffer& image, std::span<const float> mosaic,
         candidates.push_back({i, radius, outer});
     }
     std::vector<float> gpuSky;
-#ifdef __APPLE__
-    // Native integer samples have exactly representable absolute deviations.
-    // For fractional calibrated values retain the original double MAD.
-    if (gpuLuminance && candidates.size() >= 32 &&
-        std::all_of(mosaic.begin(), mosaic.end(), [](float v) { return v >= -65535 && v <= 65535 && v == std::trunc(v); })) {
-        std::vector<float> apertures;
-        apertures.reserve(4*candidates.size());
-        for (const auto& c : candidates) {
-            const auto& fit = fits[c.index];
-            apertures.insert(apertures.end(), {fit.x,fit.y,float(c.radius),float(c.outer)});
+    if constexpr (detail::accelerator.guardSky.invoke != nullptr) {
+        // Native integer samples have exactly representable absolute deviations.
+        // For fractional calibrated values retain the original double MAD.
+        if (gpuLuminance && candidates.size() >= 32 &&
+            (dense16 || std::all_of(mosaic.begin(), mosaic.end(),
+                                     [](float v) { return v >= -65535 && v <= 65535 && v == std::trunc(v); }))) {
+            std::vector<float> apertures;
+            apertures.reserve(4*candidates.size());
+            for (const auto& c : candidates) {
+                const auto& fit = fits[c.index];
+                apertures.insert(apertures.end(), {fit.x,fit.y,float(c.radius),float(c.outer)});
+            }
+            accelerator.guardSky(mosaic, image.width, colors, apertures, gpuSky);
         }
-        metalGuardSky(mosaic, image.width, colors, apertures, gpuSky);
     }
-#endif
     // Sky and noise depend only on the immutable mosaic. Measure them in
     // parallel, but resolve overlaps and record repairs in detection order.
     const auto measure = [&](std::size_t j) -> std::optional<GuardAperture> {

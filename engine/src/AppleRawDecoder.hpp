@@ -6,6 +6,8 @@
 
 namespace photonstack {
 
-ImageReadResult decodeAppleRawFloat(const std::filesystem::path& path, const RawDecodeOptions& options);
+namespace raster { struct RawBands; }
+ImageReadResult decodeAppleRawFloat(const std::filesystem::path& path, const RawDecodeOptions& options,
+                                    const raster::RawBands* bands);
 
 } // namespace photonstack

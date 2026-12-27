@@ -12,6 +12,7 @@ struct DeepSkyPreflightIssue {
 // Read-only planning information. Header inspection does not prove that every
 // pixel can be decoded or that calibration/acquisition metadata are compatible.
 struct DeepSkyPreflight {
+    photonstack::DeepSkyExecutionPlan execution;
     std::size_t lightCount = 0, calibrationCount = 0, inspectedCount = 0;
     std::uint32_t width = 0, height = 0;
     std::uint64_t sourceBytes = 0;

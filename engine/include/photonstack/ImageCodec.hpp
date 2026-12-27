@@ -16,6 +16,8 @@ enum class ImageReadBackend {
     ImageIO,
     AppleRaw,
     Fits,
+    SystemRaster,
+    LibRaw,
 };
 
 struct ImageReadResult {
@@ -133,9 +135,7 @@ using ImageRowProducer = std::function<bool(const ImageRowConsumer& consumer)>;
 
 void applyRawDecodeOptions(ImageBuffer& image, const RawDecodeOptions& options);
 
-#ifdef __APPLE__
 std::vector<std::uint8_t> displayRGBA8(const ImageBuffer& image);
-#endif
 
 class ImageCodec {
   public:

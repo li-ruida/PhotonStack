@@ -20,9 +20,11 @@ struct DeepSkyPreflightView: View {
         let assets: [PhotonStackAsset]
         let settings: DeepSkySettings
         let destination: URL
+        let backend: DeepSkyComputeBackend
         let refresh: Int
 
-        init(project: PhotonStackProject, schema: DeepSkySchema?, destination: URL, refresh: Int) {
+        init(project: PhotonStackProject, schema: DeepSkySchema?, destination: URL, refresh: Int,
+             backend: DeepSkyComputeBackend = .automatic) {
             projectID = project.id
             self.schema = schema
             assets = project.assets
@@ -30,6 +32,7 @@ struct DeepSkyPreflightView: View {
             parameters.lastReport = nil
             settings = parameters
             self.destination = destination
+            self.backend = backend
             self.refresh = refresh
         }
 
@@ -65,7 +68,8 @@ struct DeepSkyPreflightView: View {
         // The full-workflow estimate opens every input header. The closed
         // popover must not construct a recipe or start any of that I/O.
         let destination = model.deepSkyWorkingDirectory
-        let configuration = Request(project: model.project, schema: model.deepSkySchema, destination: destination, refresh: refresh)
+        let configuration = Request(project: model.project, schema: model.deepSkySchema, destination: destination,
+                                    refresh: refresh, backend: model.computeBackend)
         let request = expanded && !model.isProcessing ? configuration : nil
         let currentPlan = completedRequest == configuration ? inspection : nil
         let issues = currentPlan.map { $0.issues.count + ($0.diskSpaceNeedsAttention ? 1 : 0) }
@@ -106,6 +110,11 @@ struct DeepSkyPreflightView: View {
                                     metric(chinese ? "磁盘可用" : "Disk available", value: bytes(plan.availableBytes), identifier: "available")
                                 }
                             }.frame(maxWidth: .infinity, alignment: .leading)
+                            if let execution = plan.executionPlan {
+                                Text(execution.summary(chinese: chinese))
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .accessibilityIdentifier("deep-sky.preflight-execution")
+                            }
                             if plan.streaming == true {
                                 Text(chinese ? "逐帧合并，临时估算已排除整组配准副本。" :
                                      "Streaming integration. No full registered sequence is included in temporary storage.")
@@ -181,7 +190,9 @@ struct DeepSkyPreflightView: View {
             guard completedRequest != request else { checking = false; return }
             checking = true; completedRequest = nil; inspection = nil; error = nil
             do {
-                let value = try await request.inspect(after: previous, using: model.inspectDeepSkyResources)
+                let value = try await request.inspect(after: previous) { recipe, destination in
+                    try await model.inspectDeepSkyResources(recipe: recipe, destination: destination, backend: request.backend)
+                }
                 try Task.checkCancellation()
                 inspection = value; completedRequest = request; checking = false
             } catch is CancellationError {
@@ -238,5 +249,28 @@ struct DeepSkyPreflightView: View {
         default: issue.message
         }
         return name + text
+    }
+}
+
+extension DeepSkyResourcePlan.Execution {
+    func summary(chinese: Bool) -> String {
+        func name(_ backend: Backend) -> String { backend == .metal ? "Metal" : "CPU" }
+        var stages: [String] = []
+        if deviceUnavailable { stages.append(chinese ? "Metal 不可用" : "Metal unavailable") }
+        if let registrationBackend {
+            stages.append(chinese ? "预计用 \(name(registrationBackend)) 配准" : "Planned \(name(registrationBackend)) registration")
+        }
+        if let combinePreference {
+            stages.append(chinese ? "优先用 \(name(combinePreference)) 合成" : "Prefer \(name(combinePreference)) for integration")
+        }
+        switch analysisCache {
+        case .eligible:
+            stages.append(chinese ? "分析缓存通过校验后可复用" : "Analysis reuse requires validation")
+        case .metalRegistration:
+            stages.append(chinese ? "Metal 路径需要重新分析" : "Metal requires fresh analysis")
+        case .incompatibleRecipe:
+            stages.append(chinese ? "当前配方需要重新分析" : "This recipe requires fresh analysis")
+        }
+        return stages.joined(separator: " · ")
     }
 }

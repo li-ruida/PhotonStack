@@ -87,7 +87,7 @@ struct PlateSolveReport: Decodable {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let file = root.appendingPathComponent(UUID().uuidString+".tiff")
         defer { try? FileManager.default.removeItem(at: file) }
-        _ = try await service.runCLI(arguments: ["review-preview", "--input", folder.appendingPathComponent("solved.fits").path, "--output", file.path])
+        _ = try await service.execute(.preview(input: folder.appendingPathComponent("solved.fits"), output: file, disableDebayer: false))
         try Task.checkCancellation()
         guard let image = NSImage(contentsOf: file) else { throw ProcessingServiceError.invalidReport(command: "review-preview") }; return image
     }
@@ -113,14 +113,14 @@ struct PlateSolveReport: Decodable {
     func open(_ folder: URL) async throws {
         guard !busy else { throw ProcessingServiceError.invalidArguments("Plate solving is busy.") }
         busy = true; defer { busy = false }
-        let result = try await service.runCLI(arguments: ["plate-solve-inspect", "--recipe", folder.appendingPathComponent("recipe.txt").path])
+        let result = try await service.execute(.inspect(.solve, directory: folder))
         try Task.checkCancellation(); let r = try decode(result.standardOutput), rendered = try await preview(folder)
         source = URL(fileURLWithPath: r.source).resolvingSymlinksInPath(); settings = r.settings; acceptedSettings = settings; report = r; output = folder; image = rendered
     }
     func save(to folder: URL) async throws -> URL {
         guard !busy, isCurrent, let output, let report else { throw ProcessingServiceError.invalidArguments("Solve and review the current settings before saving.") }
         busy = true; defer { busy = false }
-        let response = try await service.runCLI(arguments: ["plate-solve-export", "--recipe", output.appendingPathComponent("recipe.txt").path, "--output-dir", folder.path])
+        let response = try await service.execute(.export(.solve, directory: output, output: folder))
         try Task.checkCancellation(); let saved = try decode(response.standardOutput)
         guard saved.sourceSHA == report.sourceSHA && saved.source == report.source else { throw ProcessingServiceError.invalidReport(command: "plate-solve-export") }
         return folder.appendingPathComponent("solved.fits")

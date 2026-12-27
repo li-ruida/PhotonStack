@@ -13,10 +13,30 @@ tool.
 - share the same core processing behavior as the macOS app
 - expose machine-readable output for integration and tooling
 
+## Worker capability discovery
+
+Run `photonstack capabilities --json` without input images or a project.
+The version 1 completion record reports `engineVersion`, `taskVersion`,
+`deepSkyRecipeVersion`, `compiledBackends`, `imageRead`, `imageWrite`,
+`xisfDecompression` and `workerControl`. The format lists describe the image
+codec. SER and XISF have separate commands. A compiled backend may fall back
+to the CPU at runtime. Inspect the per-stage backend in `performance.json` to
+identify actual device use. Clients that enable progress events should select
+the record with `type` equal to `complete`. Older workers may reject discovery.
+
+The shared C entry point `photonstack_describe_task_v1` in
+`photonstack/ProcessingTask.h` classifies a command and its relevant options
+before scheduling. It owns work class, checkpoint pause eligibility and output
+policy. A staged output still requires destination checks. Create-only outputs
+must preserve existing files. The deep-sky and calibration-run workflows own
+their journals and result directories even on cancellation. External tools
+always use create-only publication. The macOS app calls this entry point in
+process, without launching a discovery worker for each job.
+
 ## Deep-sky resource planning
 
 ```sh
-photonstack deep-sky --recipe recipe.txt --output-dir /path/to/project/processing --preflight
+photonstack deep-sky --recipe recipe.txt --output-dir /path/to/project/processing --preflight --compute-backend auto
 ```
 
 This read-only command inspects source headers and the destination filesystem. It
@@ -24,6 +44,15 @@ prints JSON without creating the destination or processing any pixels. An existi
 nonempty work root is accepted, because a future run will use its own new directory.
 The estimate covers the full light workflow (analysis, stack and finishing), all
 lights and uncropped dimensions. It is not an analysis-only or reused-master plan.
+
+Use `--compute-backend auto|cpu|metal` to preview the same policy as the run.
+The optional `executionPlan` in preflight and `performance.json` gives the
+task, requested backend, device fallback, planned registration backend,
+combination preference and analysis cache eligibility. A disabled stage or
+undetermined combination preference is `null`. Preflight reads no checkpoint.
+During execution `validateCandidate` means the engine plans to check an offered
+checkpoint. Consult `report.json` for the actual cache outcome and the stages
+in `performance.json` for actual devices and kernel fallback reasons.
 
 `temporaryBytes` estimates transient working files; `productBytes` includes retained
 masters, requested diagnostics and a 16-bit display TIFF. `plannedDiskBytes` adds
@@ -77,7 +106,7 @@ The CLI currently includes commands for:
 - color adjustments
 - star detection, mask generation, and reduction
 - FITS-oriented commands
-- RAW-oriented commands on Apple-supported workflows
+- RAW conversion with the host camera decoder
 - line-based workflow execution with `photonstack run`
 
 ## Design Principles
@@ -115,8 +144,11 @@ That shared-core approach helps:
 ## Scope Notes
 
 - The current public repository is macOS-first.
-- Some RAW behavior depends on Apple imaging support available on the local
-  system.
+- The [Linux and Windows CPU worker](build.md#linux-and-windows-cpu-worker)
+  reads FITS, TIFF, PNG, JPEG and camera RAW, and writes FITS, TIFF, PNG and
+  JPEG. Decode reports use `libraw` or `system-raster` for the new adapters.
+  Check `capabilities --json` before requesting HEIF, GPU processing or
+  worker control. Camera support and color rendering depend on the decoder.
 - The CLI surface is still evolving, but it already covers real end-to-end
   processing paths rather than only placeholder commands.
 

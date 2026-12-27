@@ -1,4 +1,5 @@
 #include "DeepSkyPreflight.hpp"
+#include "DeepSkyPlanJSON.hpp"
 #include "photonstack/ImageInspector.hpp"
 #include "photonstack/MonoStack.hpp"
 #include "photonstack/WorkerPool.hpp"
@@ -48,7 +49,8 @@ DeepSkyPreflight inspectDeepSkyPlan(const photonstack::DeepSkyRecipe& recipe, co
     result.calibrationCount = o.darks.size() + o.biases.size() + o.flats.size();
     result.destination = fs::absolute(destination).lexically_normal().string();
     result.additionalSensorStorage = o.sensorPattern;
-    result.streaming = o.streamsSelectedFrames();
+    result.execution = DeepSkyExecutionPlan::forLights(recipe.inputs, o);
+    result.streaming = result.execution.streamSelected;
     auto existing = fs::path(result.destination);
     std::error_code error;
     // Resolve the filesystem without creating a run directory. Existing,
@@ -149,7 +151,7 @@ DeepSkyPreflight inspectDeepSkyPlan(const photonstack::DeepSkyRecipe& recipe, co
         const auto fitsFrame = add(multiply((add(frame, 2879) / 2880), 2880), 5760);
         const auto calibrationGroups = std::uint64_t(!o.darks.empty()) + !o.biases.empty() + !o.flats.empty();
         const auto calibrationFrames = std::max({o.darks.size(), o.biases.size(), o.flats.size()});
-        const bool robust = o.usesRegisteredCache();
+        const bool robust = result.execution.registeredCache;
         const auto calibrationCache = o.masterMethod == MasterFrameMethod::Median ? multiply(calibrationFrames, frame) : 0;
         // A streaming reducer accumulates one decoded frame at a time.
         // Its selected-frame pass never writes a sequence of aligned FITS.
@@ -217,6 +219,8 @@ std::string DeepSkyPreflight::json() const {
         << ",\"additionalSensorStorage\":" << (additionalSensorStorage ? "true" : "false");
     out << ",\"streaming\":" << (streaming ? "true" : "false")
         << ",\"monoProducts\":" << (monoProducts ? "true" : "false");
+    out << ",\"executionPlan\":";
+    photonstack::cli::writeExecutionPlan(out, execution, std::uint64_t(width) * height);
     for (const auto& [name, value] : std::vector<std::pair<std::string, std::optional<std::uint64_t>>>{
         {"temporaryBytes", temporaryBytes}, {"productBytes", productBytes}, {"plannedDiskBytes", plannedDiskBytes},
         {"stackBufferBytes", stackBufferBytes}, {"assessmentSampleBytes", assessmentSampleBytes}, {"availableBytes", availableBytes}}) {

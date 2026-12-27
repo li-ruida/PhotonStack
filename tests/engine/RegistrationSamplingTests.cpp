@@ -1,13 +1,199 @@
 #include <cmath>
 #include <array>
+#include <cstring>
 #include <limits>
+#include <random>
+#include "../../engine/src/Registration/PixelSampler.hpp"
+#include "../../engine/src/Registration/BandRenderer.hpp"
+#include "../../engine/src/Registration/MovingStarCatalog.hpp"
 #include "../../engine/src/StraightAlphaSampling.hpp"
 #include <stdexcept>
 #include "photonstack/Registration.hpp"
 
 void require(bool b) { if (!b) throw std::runtime_error("Registration sampling regression"); }
+
+void checkMovingCatalog() {
+    using namespace photonstack;
+    using Catalog = detail::MovingStarCatalog;
+    ImageBuffer field;
+    field.width = 246;
+    field.height = 192;
+    field.pixels.resize(field.sampleCount());
+    for (std::size_t p = 0; p < field.pixelCount(); ++p) field.pixels[4*p+3] = 1;
+    for (int i = 0; i < 36; ++i) {
+        const int cx = 14 + (i%6)*37 + i*13%11, cy = 11 + (i/6)*30 + i*7%9;
+        for (int dy = -5; dy <= 5; ++dy) for (int dx = -5; dx <= 5; ++dx) {
+            const auto p = (cy + dy) * field.width + cx + dx;
+            const auto v = (1.F + i*.03F) * std::exp(-(dx*dx+dy*dy)/5.F);
+            std::fill_n(field.pixels.data() + 4*p, 3, v);
+        }
+    }
+    Registration reg;
+    RegistrationOptions options;
+    options.collectAlignmentStars = true;
+    auto reference = reg.prepareReference(ImageBuffer(field), options);
+    auto moving = reg.applyTranslation(field, {2, -1});
+    auto blank = moving;
+    for (std::size_t i = 0; i < blank.pixelCount(); ++i)
+        std::fill_n(blank.pixels.data() + 4*i, 3, 0.F);
+    for (const auto* image : {&moving, &blank}) {
+        const auto cached = Catalog::capture(*image, options);
+        require(cached.has_value());
+        for (auto model : {Catalog::Model::Translation, Catalog::Model::Similarity, Catalog::Model::Affine}) {
+            const auto expected = model == Catalog::Model::Affine ? reg.estimateAffine(reference, *image) :
+                model == Catalog::Model::Similarity ? reg.estimateSimilarity(reference, *image) :
+                reg.estimateTranslation(reference, *image);
+            const auto fit = cached->match(reference, model);
+            require(fit && fit->ok == expected.ok && fit->ok == (image == &moving));
+            require(fit->errorCode == expected.errorCode && fit->message == expected.message &&
+                    fit->matches == expected.matches && fit->alignedMovingStars == expected.alignedMovingStars &&
+                    fit->usedFallback == expected.usedFallback && fit->inlierRatio == expected.inlierRatio);
+            require(fit->translation.dx == expected.translation.dx && fit->translation.dy == expected.translation.dy &&
+                    fit->transform.scale == expected.transform.scale &&
+                    fit->transform.rotationRadians == expected.transform.rotationRadians &&
+                    fit->affine.a == expected.affine.a && fit->affine.b == expected.affine.b &&
+                    fit->affine.c == expected.affine.c && fit->affine.d == expected.affine.d);
+        }
+    }
+    auto cached = Catalog::capture(moving, options);
+    options.starDetection.border++;
+    auto different = reg.prepareReference(ImageBuffer(field), options);
+    require(!cached->match(different, Catalog::Model::Similarity));
+    options.starDetection.border--;
+    options.refineSimilarityCentroids = true;
+    auto refined = reg.prepareReference(std::move(field), options);
+    require(!cached->match(refined, Catalog::Model::Affine) && !Catalog::capture(moving, options));
+    moving.pixels.back() = std::numeric_limits<float>::infinity();
+    require(!Catalog::capture(moving, {}));
+}
+
+void checkBicubicPaths() {
+    using namespace photonstack;
+    std::mt19937 rng(721);
+    ImageBuffer image;
+    image.width = 251;
+    image.height = 173;
+    image.pixels.resize(image.sampleCount());
+    for (std::size_t i = 0; i < image.pixels.size(); ++i) {
+        const auto value = int(rng() % 1500000) - 750000;
+        image.pixels[i] = i % 4 == 3 ? 1.F : (i % 13 ? value / 11.F : std::copysign(0.F, float(value)));
+    }
+    const Registration sharp(RegistrationInterpolation::Bicubic, ComputeBackend::CPU);
+    const SimilarityTransform transform{1, 0, -.0137F, .6695F};
+    for (float alpha : {1.F, .4F, 0.F}) {
+        image.pixels[4 * (image.pixelCount() / 2) + 3] = alpha;
+        const auto full = sharp.applySimilarity(image, transform);
+        require(full.pixels.size() == image.sampleCount());
+        unsigned row = 0;
+        require(sharp.renderSimilarityRows(image, transform, [&](unsigned y, const float* samples, std::size_t n) {
+            require(y == row++ && n == 4 * image.width);
+            require(!std::memcmp(samples, full.pixels.data() + y * n, n * sizeof(float)));
+            for (unsigned x = 0; x < image.width; ++x) {
+                float expected[4];
+                registration::sampleRegisteredPixel(image, x - transform.dx, y - transform.dy,
+                                                    RegistrationInterpolation::Bicubic, expected);
+                require(!std::memcmp(samples + 4 * x, expected, sizeof(expected)));
+            }
+            return true;
+        }));
+        require(row == image.height);
+    }
+    image.pixels.back() = std::numeric_limits<float>::infinity();
+    require(sharp.applySimilarity(image, transform).empty());
+}
+
+void checkRegistrationBands() {
+    using namespace photonstack;
+    ImageBuffer image;
+    image.width = 133;
+    image.height = 1031; // short final CPU and Metal dispatches
+    image.pixels.resize(image.sampleCount());
+    for (std::size_t i = 0; i < image.pixelCount(); ++i) {
+        for (unsigned c = 0; c < 3; ++c)
+            image.pixels[4*i+c] = float(int((i * 31 + c) % 193) - 96) / 113.F;
+        image.pixels[4*i+3] = i % 67 ? 1.F : i % 2 ? 0.F : .375F;
+    }
+    const Translation shift{1.75F, -3.25F};
+    const SimilarityTransform similarity{.996F, .023F, .13F, -2.91F};
+    const AffineTransform affine{1.01F, -.017F, .014F, .98F, .25F, 2.32F};
+    const auto band = [&](unsigned first, unsigned count, unsigned overlap) {
+        ImageBuffer rows;
+        rows.width = image.width;
+        rows.height = count + std::min(first, overlap);
+        const auto end = image.pixels.begin() + (first + count) * image.width * 4;
+        rows.pixels.assign(end - rows.sampleCount(), end);
+        return rows;
+    };
+    for (auto backend : {ComputeBackend::CPU, ComputeBackend::Metal})
+        for (auto interpolation : {RegistrationInterpolation::Bilinear, RegistrationInterpolation::Bicubic}) {
+            const Registration registration(interpolation, backend);
+            const auto check = [&](detail::BandTransform transform, const ImageBuffer& full) {
+                std::size_t offset = 0, calls = 0;
+                const bool ok = detail::renderRegistrationBands(image, transform, interpolation, backend,
+                    [&](std::span<const float> part) {
+                        require(part.size() && part.size() % (4 * image.width) == 0);
+                        require(offset + part.size() <= full.pixels.size());
+                        require(!std::memcmp(part.data(), full.pixels.data() + offset, part.size_bytes()));
+                        offset += part.size();
+                        ++calls;
+                        return true;
+                    });
+                if (!ok && backend == ComputeBackend::Metal) return; // unavailable or declined
+                require(ok && calls >= 2 && offset == image.sampleCount());
+                // Vary source boundaries independently of the destination
+                // and force the bicubic stencil to cross them.
+                for (const auto lines : {127U, 512U}) {
+                    offset = calls = 0;
+                    const bool streamed = detail::renderRegistrationRegions(image.width, image.height, transform,
+                        interpolation, backend, [&](unsigned overlap, const auto& feed) {
+                            ++calls;
+                            for (unsigned y = 0; y < image.height; y += lines) {
+                                const auto n = std::min(lines, image.height - y);
+                                if (!feed(band(y, n, overlap))) return false;
+                            }
+                            return true;
+                        }, [&](std::span<const float> part) {
+                            require(!part.empty() && offset + part.size() <= full.pixels.size());
+                            require(!std::memcmp(part.data(), full.pixels.data() + offset, part.size_bytes()));
+                            offset += part.size();
+                            return true;
+                        });
+                    require(streamed && calls == 1 && offset == full.sampleCount());
+                }
+            };
+            check(shift, registration.applyTranslation(image, shift));
+            check(similarity, registration.applySimilarity(image, similarity));
+            check(affine, registration.applyAffine(image, affine));
+        }
+    unsigned calls = 0;
+    const auto regions = [&](detail::BandTransform t, const detail::RegistrationBandSource& decode) {
+        return detail::renderRegistrationRegions(image.width, image.height, t, RegistrationInterpolation::Bicubic,
+            ComputeBackend::CPU, decode, [&](auto) { ++calls; return true; });
+    };
+    require(!regions(SimilarityTransform{1.F, 3.14F, 0, 0}, [](unsigned, const auto&) { require(false); return true; }));
+    require(!regions(affine, [&](unsigned n, const auto& feed) {
+        return feed(band(0, 127, n));
+    }) && calls > 0); // interrupted decode after a complete output prefix
+    calls = 0;
+    require(!regions(shift, [&](unsigned, const auto& feed) { return feed(ImageBuffer{}); }) && !calls);
+    require(!regions(similarity, [&](unsigned n, const auto& feed) {
+        auto first = band(0, 512, n);
+        for (std::size_t i = 3; i < first.pixels.size(); i += 4) first.pixels[i] = 1.F;
+        return feed(first) && feed(band(512, 512, n));
+    }) && calls > 0); // a late mask invalidates the provisional opaque result
+    calls = 0;
+    require(!detail::renderRegistrationBands(image, similarity, RegistrationInterpolation::Bicubic,
+        ComputeBackend::CPU, [&](auto) { ++calls; return false; }) && calls == 1);
+    image.pixels.back() = std::numeric_limits<float>::infinity();
+    require(!detail::renderRegistrationBands(image, similarity, RegistrationInterpolation::Bicubic,
+        ComputeBackend::CPU, [&](auto) { ++calls; return true; }) && calls == 1);
+}
+
 int main() {
     using namespace photonstack;
+    checkBicubicPaths();
+    checkRegistrationBands();
+    checkMovingCatalog();
     // Combined-channel interpolation must preserve the scalar contract at
     // borders, incomplete coverage, non-finite colors, and extra channels.
     for (const unsigned channels : {1U, 3U, 4U, 5U}) {

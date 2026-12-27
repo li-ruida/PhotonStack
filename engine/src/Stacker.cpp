@@ -1,8 +1,14 @@
+#include "Platform/Accelerator.hpp"
+#include "Platform/Paths.hpp"
+#include "Platform/RasterBackend.hpp"
+#include "Platform/StorageProfile.hpp"
 #include "photonstack/ParallelRanges.hpp"
+#include "photonstack/RawCodec.hpp"
 #include "FrameReadAhead.hpp"
 #include "Integration/RobustTile.hpp"
 #include "RegisteredStackCache.hpp"
 #include "photonstack/WorkingMemory.hpp"
+#include "photonstack/Runtime/ResourcePlan.hpp"
 #include "photonstack/Runtime/TilePipeline.hpp"
 #include "photonstack/Storage/FrameTileReader.hpp"
 #include "photonstack/WorkerPool.hpp"
@@ -80,23 +86,30 @@ float pixelCoverage(const ImageBuffer& image, std::size_t pixel) {
     return rowPixelCoverage(image.pixels.data(), image.channels, pixel * image.channels);
 }
 
-std::array<float, 3> sampledBackground(const ImageBuffer& image) {
+unsigned backgroundStride(const ImageBuffer& image) {
+    // Alternate CFA phases even if the dimensions give an even stride.
+    return std::max(1U, static_cast<unsigned>(std::sqrt(image.pixelCount() / 65536.0))) | 1U;
+}
+
+std::array<float, 3> sampledBackground(const ImageBuffer& image, const detail::RegisteredFits* frame = nullptr,
+                                       bool sampledGrid = false) {
     const detail::StageScope timer(detail::Stage::Normalize);
     std::array<std::vector<float>, 3> values;
-    // Alternate CFA phases instead of locking every sample to one
-    // parity when the image dimensions happen to give an even stride.
-    const auto stride = std::max(1U, static_cast<unsigned>(std::sqrt(image.pixelCount() / 65536.0))) | 1U;
+    const auto stride = sampledGrid ? 1U : backgroundStride(image);
     const auto channels = std::min<std::uint16_t>(3, image.channels);
     auto sample = [&](unsigned step, float minimum) {
         float maximum = 0;
         for (std::uint32_t y = 0; y < image.height; y += step)
             for (std::uint32_t x = 0; x < image.width; x += step) {
                 const auto pixel = static_cast<std::size_t>(y) * image.width + x;
-                const float coverage = pixelCoverage(image, pixel);
+                float registered[4];
+                if (frame) frame->sample(image, x, y, registered);
+                const float* samples = frame ? registered : image.pixels.data() + pixel * image.channels;
+                const float coverage = rowPixelCoverage(samples, image.channels, 0);
                 maximum = std::max(maximum, coverage);
                 if (coverage <= 0 || coverage < minimum) continue;
                 for (std::uint16_t c = 0; c < channels; ++c)
-                    values[c].push_back(image.pixels[pixel * image.channels + c]);
+                    values[c].push_back(samples[c]);
             }
         return maximum;
     };
@@ -457,7 +470,7 @@ StackResult streamAverageFiles(const std::vector<std::filesystem::path>& inputs,
     StreamingStackAccumulator accumulator(reference, options.method);
     TemporaryFrameCache weightedAlignmentCache;
     PixelStorage weightedResident;
-    if (requiresAlignment && weighted && reference.sampleCount() <= detail::workingMemoryBudget() / (4 * sizeof(float))) {
+    if (requiresAlignment && weighted && reference.sampleCount() <= detail::optionalMemoryBudget() / (4 * sizeof(float))) {
         try { weightedResident.resize(reference.sampleCount()); } catch (const std::bad_alloc&) {}
     }
     if (weighted && requiresAlignment && weightedResident.empty()) {
@@ -504,7 +517,8 @@ StackResult streamAverageFiles(const std::vector<std::filesystem::path>& inputs,
     metrics.ok = true;
     std::size_t processedFrames = externalReference ? 0 : 1;
 
-    detail::FrameReadAhead ahead(referenceWidth, referenceHeight, !options.readFrame && !options.inputConsumed);
+    detail::FrameReadAhead ahead(referenceWidth, referenceHeight, !options.readFrame && !options.inputConsumed,
+                                 weightedResident.size() * sizeof(float));
     for (std::size_t index = 0; index < inputs.size(); ++index) {
         if (!externalReference && index == referenceIndex) {
             continue;
@@ -639,32 +653,11 @@ StackResult createTemporaryFrameCache(TemporaryFrameCache& cache, const std::fil
         return stackError("TemporaryStorageUnavailable", "Unable to find the temporary directory: " + error.message());
     }
 
-    static std::atomic<std::uint64_t> sequence = 0;
-    const auto timestamp = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-    for (std::size_t attempt = 0; attempt < 64; ++attempt) {
-        const auto id = sequence.fetch_add(1, std::memory_order_relaxed);
-        const auto candidate = root / ("photonstack-stack-cache-" + std::to_string(timestamp) + "-" +
-                                       std::to_string(id));
-        error.clear();
-        if (std::filesystem::create_directory(candidate, error)) {
-            std::filesystem::permissions(candidate, std::filesystem::perms::owner_all,
-                                         std::filesystem::perm_options::replace, error);
-            if (error) {
-                std::error_code cleanupError;
-                std::filesystem::remove_all(candidate, cleanupError);
-                return stackError("TemporaryStorageUnavailable",
-                                  "Unable to secure the stack cache: " + error.message());
-            }
-            cache.directory = candidate;
-            StackResult result;
-            result.ok = true;
-            return result;
-        }
-        if (error) {
-            return stackError("TemporaryStorageUnavailable", "Unable to create the stack cache: " + error.message());
-        }
-    }
-    return stackError("TemporaryStorageUnavailable", "Unable to allocate a unique stack cache directory");
+    cache.directory = platform::createCacheDirectory(root, platform::CacheKind::Stack, error);
+    if (error) return stackError("TemporaryStorageUnavailable", "Unable to create the stack cache: " + error.message());
+    StackResult result;
+    result.ok = true;
+    return result;
 }
 
 StackResult validateTemporaryStorage(const std::filesystem::path& directory, std::size_t frameBytes,
@@ -845,24 +838,85 @@ StackResult stackCachedRobustFrames(const std::vector<std::filesystem::path>& pa
     const detail::StageScope timer(detail::Stage::Combine);
     const auto frameCount = paths.size();
     bool deviceReduction = false;
-#ifdef __APPLE__
-    deviceReduction = options.preferMetalCombine && options.method == StackMethod::WinsorizedSigmaClip &&
-        output.channels == 4 && frameCount >= 8 && !options.collectNoiseDiagnostic &&
-        options.acceptedGroups.empty() && !options.collectAcceptedWeights;
-#endif
-    const auto plan = runtime::TilePlan::make(output.width, output.height, output.channels, frameCount,
-                                              options.combineTileBytes, options.combineWorkers, deviceReduction);
+    if constexpr (detail::accelerator.winsorReduce.invoke != nullptr) {
+        deviceReduction = options.preferMetalCombine && options.method == StackMethod::WinsorizedSigmaClip &&
+            runtime::ComputePolicy::reduction(frameCount, output.channels, options.collectNoiseDiagnostic ||
+                !options.acceptedGroups.empty() || options.collectAcceptedWeights);
+    }
+    auto plan = runtime::TilePlan::make(output.width, output.height, output.channels, frameCount,
+                                        options.combineTileBytes, options.combineWorkers, deviceReduction);
     if (!plan.strips.pixels)
         return stackError("StackTileBudgetInsufficient", "Robust tile budget must hold at least one pixel from every frame");
     std::vector<storage::FrameSource> sources;
     sources.reserve(frameCount);
-    for (std::size_t i = 0; i < frameCount; ++i)
+    std::vector<std::size_t> sourceIndex(frameCount);
+    std::size_t deferred = 0;
+    bool deviceWarp = false;
+    std::uint64_t resident = 0;
+    bool packed = false;
+    bool onDisk = false;
+    for (std::size_t i = 0; i < frameCount; ++i) {
+        if (!registered.empty() && registered[i].deferred) {
+            resident += registered[i].residentBytes();
+            deviceWarp |= registered[i].deferred->usesMetal();
+            ++deferred;
+            continue;
+        }
+        sourceIndex[i] = sources.size();
         sources.push_back({paths[i], registered.empty() ? nullptr : registered[i].resident,
                            registered.empty() ? nullptr : registered[i].packed});
+        if (!registered.empty()) resident += registered[i].residentBytes();
+        if (registered.empty() || registered[i].spillBytes()) onDisk = true;
+        if (sources.back().packed) packed = true;
+    }
+    // Count only the selected frames still held here, after rejected frames
+    // and analysis scratch have been released. Sample pressure once per pass.
+    const auto budget = detail::optionalMemoryBudget();
+    const auto planes = 1 + 2 * options.collectRejectionMaps + options.collectAcceptedWeights;
+    const auto rgbaPlanes = 4 * !options.acceptedGroups.empty() + options.collectNoiseDiagnostic;
+    const auto coverage = !options.fieldWeights.empty() && output.channels == 4 ? plan.strips.pixels : 0;
+    const auto outputs = (output.sampleCount() * planes + output.pixelCount() * 4 * rgbaPlanes + coverage) * sizeof(float);
+    const auto tile = plan.strips.pixels * output.channels * frameCount * sizeof(float);
+    constexpr auto decoder = 2 * storage::PackedFrame::samplesPerBlock * sizeof(float);
+    const auto access = onDisk ? platform::storageProfile(paths.front().parent_path(), "PHOTONSTACK_WORK_STORAGE")
+                               : storage::AccessPlan::forMedium(storage::Medium::Local);
+    const auto workers = std::min(detail::rangeWorkerLimit,
+        options.combineWorkers ? options.combineWorkers : detail::hardwareWorkerLimit());
+    const auto rowBytes = std::size_t(output.width) * 4 * sizeof(float);
+    using Window = detail::RegisteredFits::Window;
+    const auto band = deferred ? std::min<std::size_t>(budget / 3 / deferred / rowBytes,
+        deviceWarp ? Window::maximumDeviceRows : Window::maximumRows) : 0;
+    const auto scratchBytes = deferred ? Window::scratchBytes(output.width, band) : 0;
+    // A source window also performs registration. Use frame parallelism
+    // unless the same pass needs a slow work volume for other frames.
+    const auto readers = deferred && !access.readAhead ? std::max<std::size_t>(1, workers - plan.prefetch) :
+        std::min(plan.readers, access.tileReaders);
+    const auto memory = runtime::StackMemoryPlan::make(budget, resident, outputs, tile, plan.prefetch, readers,
+        (packed ? decoder : 0) + scratchBytes);
+    plan.prefetch = memory.prefetch;
+    plan.readers = memory.readers;
+    const auto rows = deferred ? std::min<std::size_t>(memory.readAhead / deferred / rowBytes, band) : 0;
+    // Admission may change after measurement. A row-by-row device dispatch
+    // under pressure can cost more than restarting with the full-frame cache.
+    if (deviceWarp && rows < 8)
+        return stackError("AcceleratorReplayUnavailable", "Insufficient memory for Metal registration windows");
+    const auto windows = rows * deferred * rowBytes;
     storage::FrameTileReader reader(std::move(sources), output.sampleCount(), plan.strips.pixels * output.channels,
-                                    detail::workingMemoryBudget() / 2);
+                                    runtime::remainingBytes(memory.readAhead, windows), access);
+    if (auto* profile = detail::currentStage.profile) {
+        profile->io.workStorage = onDisk ? access.name : deferred ? "source" : "memory";
+        auto& r = profile->resources;
+        r.stackBudget = budget;
+        r.residentAtCombine = resident;
+        r.readAheadLimit = memory.readAhead;
+        r.initialWindowBytes = reader.initialWindowBytes() + windows;
+        r.bufferedBytes = reader.bufferedBytes() + windows;
+        r.readers = plan.readers;
+    }
     const auto readerCount = plan.readers;
     std::vector<storage::FrameTileReader::Scratch> scratch(readerCount);
+    std::vector<Window> bands(deferred ? frameCount : 0);
+    std::vector<detail::RegisteredFits::Scratch> rowScratch(deferred ? readerCount : 0);
     if (options.collectAcceptedWeights) metrics.acceptedWeights = output;
     if (!options.acceptedGroups.empty()) {
         if (output.colorEncoding != ColorEncoding::Linear || (output.channels != 3 && output.channels != 4))
@@ -884,9 +938,17 @@ StackResult stackCachedRobustFrames(const std::vector<std::filesystem::path>& pa
         metrics.noiseDiagnostic.format = PixelFormat::Float32RGBA;
         metrics.noiseDiagnostic.pixels.assign(metrics.noiseDiagnostic.sampleCount(), 0);
     }
+    // For forward-only RAW regions, reserve the final addresses now but
+    // touch result pages only after the inputs for those rows were consumed.
+    const bool growing = output.pixels.empty();
+    if (growing) output.pixels.reserve(output.sampleCount());
     if (options.collectRejectionMaps) {
         metrics.rejectionLow = output;
         metrics.rejectionHigh = output;
+        if (growing) {
+            metrics.rejectionLow.pixels.reserve(output.sampleCount());
+            metrics.rejectionHigh.pixels.reserve(output.sampleCount());
+        }
         metrics.rejectedLowSamples.assign(frameCount, 0);
         metrics.rejectedHighSamples.assign(frameCount, 0);
         metrics.comparedSamples.assign(frameCount, 0);
@@ -908,13 +970,20 @@ StackResult stackCachedRobustFrames(const std::vector<std::filesystem::path>& pa
     const auto load = [&](image::Strip strip, PixelStorage& tileData) {
         const auto tileSamples = strip.pixels * output.channels;
         tileData.resize(tileSamples * frameCount);
-        std::array<std::size_t, 8> errors;
+        std::array<std::size_t, 32> errors;
         errors.fill(frameCount);
+        std::atomic<std::size_t> next{};
         detail::runWorkers(readerCount, [&](std::size_t worker) {
-            for (std::size_t frame = frameCount * worker / readerCount;
-                 frame < frameCount * (worker + 1) / readerCount; ++frame) {
+            const auto take = [&] { return next.fetch_add(1, std::memory_order_relaxed); };
+            const auto stop = deferred ? frameCount : frameCount * (worker + 1) / readerCount;
+            for (auto frame = deferred ? take() : frameCount * worker / readerCount;
+                 frame < stop; frame = deferred ? take() : frame + 1) {
                 auto* samples = tileData.data() + frame * tileSamples;
-                if (!reader.read(frame, strip.first * output.channels, {samples, tileSamples}, scratch[worker])) {
+                const bool ok = deferred && registered[frame].deferred
+                    ? bands[frame].read(*registered[frame].deferred, strip.first, {samples, tileSamples},
+                                        unsigned(rows), rowScratch[worker])
+                    : reader.read(sourceIndex[frame], strip.first * output.channels, {samples, tileSamples}, scratch[worker]);
+                if (!ok) {
                     errors[worker] = frame;
                     break;
                 }
@@ -933,6 +1002,14 @@ StackResult stackCachedRobustFrames(const std::vector<std::filesystem::path>& pa
         return failed == frameCount;
     };
     const auto reduce = [&](image::Strip strip, PixelStorage& tileData) {
+        if (growing) {
+            const auto endSample = (strip.first + strip.pixels) * output.channels;
+            output.pixels.resize(endSample);
+            if (options.collectRejectionMaps) {
+                metrics.rejectionLow.pixels.resize(endSample);
+                metrics.rejectionHigh.pixels.resize(endSample);
+            }
+        }
         // Pack local weights into the disposable tile for both CPU and Metal.
         // Preserve physical coverage separately so downweighting never crops the field.
         std::vector<float> coverage;
@@ -983,14 +1060,186 @@ StackResult stackCachedRobustFrames(const std::vector<std::filesystem::path>& pa
                             0, completedRows, output.height);
         }
     };
-    if (!runtime::runTiles(plan, load, reduce, publish))
+    const bool combined = runtime::runTiles(plan, load, reduce, publish);
+    if (auto* profile = detail::currentStage.profile) {
+        auto& r = profile->resources;
+        r.bufferedBytes = reader.bufferedBytes() + windows;
+        r.recycledWindowBytes = runtime::remainingBytes(r.bufferedBytes, r.initialWindowBytes);
+    }
+    if (!combined) {
+        if (std::any_of(rowScratch.begin(), rowScratch.end(), [](const auto& s) { return s.acceleratorDeclined; }))
+            return stackError("AcceleratorReplayUnavailable", "Unable to reproduce the Metal registration window");
+        if (deferred && registered.at(failed).deferred)
+            return stackError("InputReadFailed", "Unable to read the original FITS samples for registration");
         return stackError("TemporaryStorageReadFailed", "Unable to read stack cache file: " + paths.at(failed).string());
+    }
 
     progress.report(StackProgressStage::Finalizing, end);
     metrics.image = std::move(output);
     metrics.ok = true;
     return metrics;
 }
+
+// A caller may delete an input as soon as inputConsumed fires. Preserve
+// the closed, full-plane cache contract for those callers. Other file stacks
+// can share the robust reducer's in-memory and packed storage formats.
+class RobustFileCache {
+    TemporaryFrameCache& files_;
+    const std::size_t frameBytes_;
+    const std::uint64_t budget_, limit_;
+    std::uint64_t retained_ = 0;
+    const bool compact_, windowed_;
+    bool checkSpill_ = false;
+    storage::SpillWriter writer_;
+    struct Source {
+        std::filesystem::path path;
+        detail::DenseCFA layout;
+        std::optional<FileVersion> version;
+    };
+    std::vector<Source> sources_;
+
+public:
+    std::vector<detail::RegisteredFrame> frames;
+    RobustFileCache(TemporaryFrameCache& files, const ImageBuffer& reference, const StackOptions& options,
+                    std::size_t count, bool shiftBeforeAlignment, bool raw)
+        : files_(files), frameBytes_(reference.pixels.size() * sizeof(float)),
+          budget_(options.inputConsumed ? 0 : detail::optionalMemoryBudget()),
+          limit_([&] {
+              const auto limit = runtime::StackMemoryPlan::fileCacheLimit(budget_, reference.pixelCount());
+              return raw ? runtime::StackMemoryPlan::rawCacheLimit(limit, frameBytes_, count) : limit;
+          }()),
+          compact_(reference.channels == 4 && frameBytes_ >= (1U << 20) &&
+                   (runtime::StackMemoryPlan::compactFrames(limit_, frameBytes_, count) ||
+                    (raw && !limit_ && count >= 4 && !options.alignDistortion && !options.alignAffine &&
+                     !options.alignTranslation && !options.alignSimilarity))),
+          windowed_(!options.readFrame && !shiftBeforeAlignment && !options.alignDistortion &&
+                    options.fitsDecodeMode == FitsDecodeMode::Scientific && detail::rangeWorkerLimit >= 4 &&
+                    runtime::StackMemoryPlan::windowedFileStack(budget_, limit_, frameBytes_, reference.width, count)),
+          writer_([&] {
+              const auto block = storage::PackedFrame::blockSamplesFor(options.combineTileBytes, count, budget_);
+              // With no retention workspace, use at most 64 KiB of
+              // encoder scratch per worker and compact the input in place.
+              return raw && !limit_ ? std::min<std::size_t>(block, 16384) : block;
+          }(), raw),
+          sources_(windowed_ ? count : 0), frames(count) {}
+
+    std::uint64_t limit() const { return limit_; }
+
+    StackResult checkSpace(bool consumesInputs) {
+        auto status = validateTemporaryStorage(files_.directory, frameBytes_, consumesInputs ? 1 : frames.size());
+        // An expanded copy of every frame is only an upper bound. If it
+        // would not fit, check headroom before each potential file instead.
+        if (status.errorCode == "TemporaryStorageInsufficient" && (limit_ || compact_)) {
+            checkSpill_ = true;
+            status = {};
+            status.ok = true;
+        }
+        return status;
+    }
+
+    // The prefetch worker owns this one slot until its future is consumed.
+    template<class Reader>
+    auto reader(std::size_t position, const FitsDecodeOptions& options, Reader fallback) {
+        return [this, position, options, fallback](const std::filesystem::path& path) {
+            if (!windowed_ || !isFitsPath(path)) return fallback(path);
+            auto& source = sources_[position];
+            std::error_code error;
+            source.path = std::filesystem::canonical(path, error);
+            if (error || !platform::supportsWindowedReads(source.path.parent_path())) return fallback(path);
+            source.version = regularFileVersion(source.path);
+            if (!source.version) return fallback(path);
+            auto image = detail::readRegistrationFits(source.path, options, source.layout);
+            if (source.layout.offset && source.version != regularFileVersion(source.path)) source.layout = {};
+            return image;
+        };
+    }
+
+    std::optional<StackResult> storeRawBands(std::size_t index, const std::filesystem::path& input,
+                                            const ImageReadOptions& options, const ImageBuffer& reference) {
+        // The reference decode may still occupy the allocator's free list.
+        // Do not add a band pair when the working budget has no headroom.
+        if (!limit_ || !compact_ || frameBytes_ < (16U << 20) || reference.channels != 4 ||
+            reference.colorEncoding != (options.raw.linearOutput ? ColorEncoding::Linear : ColorEncoding::SRGB))
+            return {};
+        const auto free = runtime::remainingBytes(limit_, retained_);
+        if (checkSpill_ && free < frameBytes_) {
+            const auto space = validateTemporaryStorage(files_.directory, frameBytes_, 1);
+            if (!space.ok) return space;
+        }
+        const auto file = files_.framePath(index);
+        auto& frame = frames[index];
+        using Writer = storage::SpillWriter;
+        const auto result = writer_.writeBands(file, frameBytes_ / sizeof(float), free, frame.packed,
+            [&](const Writer::BandSink& append) {
+                return raster::tryReadRawBands(input, options, {reference.width, reference.height,
+                    [&](const ImageBuffer& band) { return append(band.pixels); }});
+            });
+        if (result == Writer::BandResult::Declined) return {};
+        if (result == Writer::BandResult::WriteFailed)
+            return stackError("TemporaryStorageWriteFailed", "Unable to write stack cache file: " + file.string());
+        retained_ += frame.residentBytes();
+        StackResult status;
+        status.ok = true;
+        return status;
+    }
+
+    StackResult store(std::size_t index, ImageBuffer& image,
+                      const AlignmentPlan& alignment, bool keepReference, StackProgressReporter& progress,
+                      double start, double end) {
+        const auto file = files_.framePath(index);
+        const auto number = index + 1;
+        const auto free = runtime::remainingBytes(limit_, retained_);
+        const bool warp = alignment.kind != AlignmentKind::None;
+        auto& frame = frames[index];
+        if (windowed_ && sources_[index].layout.offset) {
+            const auto& source = sources_[index];
+            detail::RegisteredFits::Transform transform;
+            if (alignment.kind == AlignmentKind::Translation) transform = alignment.translation;
+            if (alignment.kind == AlignmentKind::Similarity) transform = alignment.similarity;
+            if (alignment.kind == AlignmentKind::Affine) transform = alignment.affine;
+            frame.deferred = detail::RegisteredFits::make(source.path, *source.version, source.layout, image, transform,
+                alignment.interpolation, std::min<std::uint64_t>(free, 16U << 20));
+        }
+        if (frame.deferred) {
+            progress.report(StackProgressStage::Caching, start, number, 0, image.height);
+        } else {
+            // A warp normally streams rows. Allocate its destination only
+            // when there is a workspace for it, otherwise keep streaming.
+            std::shared_ptr<PixelStorage> destination;
+            if (frameBytes_ <= free || compact_) {
+                try {
+                    destination = std::make_shared<PixelStorage>();
+                    if (warp) destination->resize(image.sampleCount());
+                    else if (keepReference || (!compact_ && image.pixels.capacity() > free / sizeof(float)))
+                        *destination = image.pixels;
+                    else *destination = std::move(image.pixels);
+                } catch (const std::bad_alloc&) { destination.reset(); }
+            }
+            if (checkSpill_ && (!destination || (compact_ && free < frameBytes_))) {
+                const auto space = validateTemporaryStorage(files_.directory, frameBytes_, 1);
+                if (!space.ok) return space;
+            }
+            if (!destination) {
+                if (warp) return writeCachedAlignedFrame(file, image, alignment, nullptr, &progress, number, start, end);
+                return writeCachedFrame(file, image, &progress, number, start, end);
+            }
+            if (warp) {
+                const auto result = writeCachedAlignedFrame(file, image, alignment, nullptr, &progress, number,
+                                                            start, end, destination.get());
+                if (!result.ok) return result;
+            } else progress.report(StackProgressStage::Caching, start, number, 0, image.height);
+            if (compact_) {
+                if (!writer_.write(file, std::move(*destination), frame.packed, [free](std::size_t n) { return n <= free; }))
+                    return stackError("TemporaryStorageWriteFailed", "Unable to write stack cache file: " + file.string());
+            } else frame.resident = std::move(destination);
+        }
+        retained_ += frame.residentBytes();
+        if (!warp || frame.deferred) progress.report(StackProgressStage::Caching, end, number, image.height, image.height);
+        StackResult result;
+        result.ok = true;
+        return result;
+    }
+};
 
 StackResult streamRobustFiles(const std::vector<std::filesystem::path>& inputs, const StackOptions& options) {
     if (inputs.empty()) {
@@ -1063,20 +1312,21 @@ StackResult streamRobustFiles(const std::vector<std::filesystem::path>& inputs, 
     const auto referenceHeight = reference.height;
     const auto referenceChannels = reference.channels;
     const auto referenceColorEncoding = reference.colorEncoding;
-    std::vector<detail::RegisteredFrame> skies;
-    if (options.normalizeBackground && options.ensembleBackground && !externalReference) {
-        skies.resize(inputs.size());
-        skies.front().background = referenceBackground;
-    }
+    const bool ensemble = options.normalizeBackground && options.ensembleBackground && !externalReference;
+    const bool rawStack = !options.readFrame && !options.inputConsumed &&
+                          std::all_of(inputs.begin(), inputs.end(), isRawPath);
+    const bool directRaw = rawStack && referenceResult.backend == ImageReadBackend::AppleRaw &&
+                           !requiresAlignment && !options.normalizeBackground;
+    RobustFileCache storage(cache, reference, options, inputs.size(), options.normalizeBackground && !ensemble, rawStack);
+    if (ensemble) storage.frames.front().background = referenceBackground;
     const auto frameBytes = reference.pixels.size() * sizeof(float);
-    const auto storageResult = validateTemporaryStorage(cache.directory, frameBytes,
-                                                        options.inputConsumed ? 1 : inputs.size());
+    const auto storageResult = storage.checkSpace(bool(options.inputConsumed));
     if (!storageResult.ok) {
         return storageResult;
     }
     if (!externalReference) {
         const auto referenceWrite =
-            writeCachedFrame(cache.framePath(0), reference, &progress, 1, referenceReadEnd, frameSpan);
+            storage.store(0, reference, {}, requiresAlignment, progress, referenceReadEnd, frameSpan);
         if (!referenceWrite.ok) {
             return referenceWrite;
         }
@@ -1092,7 +1342,8 @@ StackResult streamRobustFiles(const std::vector<std::filesystem::path>& inputs, 
     else
         PixelStorage().swap(reference.pixels);
 
-    detail::FrameReadAhead ahead(referenceWidth, referenceHeight, !options.readFrame && !options.inputConsumed);
+    detail::FrameReadAhead ahead(referenceWidth, referenceHeight, !options.readFrame && !options.inputConsumed,
+                                 storage.limit());
     for (std::size_t position = externalReference ? 0 : 1; position < inputOrder.size(); ++position) {
         const auto inputIndex = inputOrder[position];
         const auto frameNumber = position + 1;
@@ -1101,9 +1352,18 @@ StackResult streamRobustFiles(const std::vector<std::filesystem::path>& inputs, 
         const double readEnd = frameStart + frameSpan * 0.08;
         const double alignmentEnd = frameStart + frameSpan * 0.45;
         progress.report(StackProgressStage::Reading, frameStart, frameNumber);
-        auto readResult = ahead.read(inputs[inputIndex], readFrame);
+        if (directRaw) {
+            if (const auto stored = storage.storeRawBands(position, inputs[inputIndex], readOptions, reference)) {
+                if (!stored->ok) return *stored;
+                progress.report(StackProgressStage::Reading, readEnd, frameNumber);
+                progress.report(StackProgressStage::Caching, readEnd, frameNumber, 0, referenceHeight);
+                progress.report(StackProgressStage::Caching, frameEnd, frameNumber, referenceHeight, referenceHeight);
+                continue;
+            }
+        }
+        auto readResult = ahead.read(inputs[inputIndex], storage.reader(position, readOptions.fits, readFrame));
         if (readResult.ok && position + 1 < inputOrder.size())
-            ahead.schedule(inputs[inputOrder[position + 1]], readFrame);
+            ahead.schedule(inputs[inputOrder[position + 1]], storage.reader(position + 1, readOptions.fits, readFrame));
         if (!readResult.ok) {
             return stackError(readResult.errorCode,
                               "Failed to read " + inputs[inputIndex].string() + ": " + readResult.message);
@@ -1114,8 +1374,8 @@ StackResult streamRobustFiles(const std::vector<std::filesystem::path>& inputs, 
             return validation;
         }
         progress.report(StackProgressStage::Reading, readEnd, frameNumber);
-        if (!skies.empty())
-            skies[position].background = sampledBackground(readResult.image);
+        if (ensemble)
+            storage.frames[position].background = sampledBackground(readResult.image);
         else if (options.normalizeBackground)
             shiftBackground(readResult.image, sampledBackground(readResult.image), referenceBackground);
 
@@ -1135,12 +1395,8 @@ StackResult streamRobustFiles(const std::vector<std::filesystem::path>& inputs, 
             const auto storage = validateTemporaryStorage(cache.directory, frameBytes, 1);
             if (!storage.ok) return storage;
         }
-        const auto writeResult = requiresAlignment
-                                     ? writeCachedAlignedFrame(cache.framePath(position), readResult.image,
-                                                               alignmentPlan, nullptr, &progress, frameNumber,
-                                                               cacheStart, frameEnd)
-                                     : writeCachedFrame(cache.framePath(position), readResult.image, &progress,
-                                                        frameNumber, cacheStart, frameEnd);
+        const auto writeResult = storage.store(position, readResult.image, alignmentPlan,
+                                               false, progress, cacheStart, frameEnd);
         if (!writeResult.ok) {
             return writeResult;
         }
@@ -1172,6 +1428,7 @@ StackResult streamRobustFiles(const std::vector<std::filesystem::path>& inputs, 
     output.sourceBitsPerChannel = reference.sourceBitsPerChannel;
     output.pixels.assign(output.sampleCount(), 0.0F);
     StackOptions combineOptions = options;
+    combineOptions.normalizeBackground = ensemble; // Other sky shifts already ran before the warp.
     if (!options.frameWeights.empty())
         for (std::size_t position=0;position<inputOrder.size();++position)
             combineOptions.frameWeights[position] = options.frameWeights[inputOrder[position]];
@@ -1180,8 +1437,8 @@ StackResult streamRobustFiles(const std::vector<std::filesystem::path>& inputs, 
             combineOptions.frameNoiseVariances[position] = options.frameNoiseVariances[inputOrder[position]];
     std::vector<std::filesystem::path> paths;
     for (std::size_t i = 0; i < inputs.size(); ++i) paths.push_back(cache.framePath(i));
-    auto result = stackCachedRobustFrames(paths, skies, combineOptions, inputOrder, std::move(output), std::move(metrics), progress,
-                                         framePhaseEnd, 1.0);
+    auto result = stackCachedRobustFrames(paths, storage.frames, combineOptions, inputOrder, std::move(output),
+                                          std::move(metrics), progress, framePhaseEnd, 1.0);
     if (result.ok && options.collectRejectionMaps) {
         const auto low = result.rejectedLowSamples, high = result.rejectedHighSamples, count = result.comparedSamples;
         for (std::size_t position = 0; position < inputOrder.size(); ++position) {
@@ -1301,8 +1558,21 @@ static StackResult stackInputs(const std::vector<std::filesystem::path>& inputs,
         for (const auto& frame : registered)
             if (frame.width != shape.width || frame.height != shape.height)
                 return stackError("ImageSizeMismatch", "Registered frames have different geometry");
-        output.pixels.resize(output.sampleCount());
+        const bool forward = inputs.size() > 1 && !options.collectAcceptedWeights &&
+            options.acceptedGroups.empty() && !options.collectNoiseDiagnostic &&
+            std::any_of(registered.begin(), registered.end(), [](const auto& frame) {
+                return frame.packed && frame.packed->regions && frame.packed->residentBytes();
+            });
+        if (!forward) output.pixels.resize(output.sampleCount());
         if (inputs.size() == 1) {
+            if (shape.deferred) {
+                detail::RegisteredFits::Scratch scratch;
+                detail::RegisteredFits::Window window;
+                if (!window.read(*shape.deferred, 0, output.pixels, 0, scratch))
+                    return stackError("InputReadFailed", "Unable to read the original FITS samples for registration");
+                StackProgressReporter progress(options, inputs.size());
+                return normalizeSingleFrameCoverage(std::move(output), progress, 0, 1);
+            }
             if (shape.resident) {
                 if (shape.resident->size() != output.sampleCount())
                     return stackError("TemporaryStorageInvalid", "Resident frame has invalid size");
@@ -1342,10 +1612,93 @@ StackResult Stacker::stack(const std::vector<std::filesystem::path>& inputs, con
     return stackInputs(inputs, options, {});
 }
 
+std::array<float, 3> detail::registeredBackground(const ImageBuffer& image, const RegisteredFits& frame) {
+    if (frame.usesMetal()) {
+        const auto stride = backgroundStride(image);
+        RegistrationPixelGrid grid;
+        for (unsigned x = 0; x < image.width; x += stride) grid.columns.push_back(x);
+        for (unsigned y = 0; y < image.height; y += stride) grid.rows.push_back(y);
+        const auto samples = frame.measure(image, grid);
+        // No coverage at this stride requires the original dense scan.
+        if (samples.empty()) return {std::numeric_limits<float>::quiet_NaN(), 0, 0};
+        return sampledBackground(samples, nullptr, true);
+    }
+    return sampledBackground(image, &frame);
+}
+
+storage::SpillWriter::BandResult detail::writeRegisteredBands(const std::filesystem::path& path,
+        unsigned width, unsigned height, bool normalize, RegisteredFrame& metadata, storage::SpillWriter& writer,
+        std::size_t free, const storage::SpillWriter::Reserve& reserve, const storage::SpillWriter::BandProducer& render,
+        const RegistrationPixelGrid* grid, ImageBuffer* samples, const storage::SpillWriter::RegionLease& lease) {
+    using Writer = storage::SpillWriter;
+    ImageBuffer source;
+    source.width = width;
+    source.height = height;
+    if (!render || !width || !height || bool(grid) != bool(samples))
+        return Writer::BandResult::Declined;
+    RegisteredFrame frame;
+    frame.width = source.width;
+    frame.height = source.height;
+    ImageBuffer sampled;
+    const auto result = writer.writeBands(path, source.sampleCount(), free, frame.packed,
+        [&](const Writer::BandSink& append) {
+            const auto prepare = [](ImageBuffer& target, unsigned width, unsigned height) {
+                target.width = width;
+                target.height = height;
+                target.channels = 4;
+                target.colorEncoding = ColorEncoding::Linear;
+                target.pixels.resize(target.sampleCount());
+            };
+            if (grid) {
+                const auto valid = [](const auto& axis, unsigned length) {
+                    return !axis.empty() && axis.size() <= length && axis.back() < length &&
+                        std::is_sorted(axis.begin(), axis.end()) &&
+                        std::adjacent_find(axis.begin(), axis.end()) == axis.end();
+                };
+                if (!valid(grid->columns, source.width) || !valid(grid->rows, source.height)) return false;
+                prepare(sampled, unsigned(grid->columns.size()), unsigned(grid->rows.size()));
+            }
+            ImageBuffer sky;
+            const auto step = backgroundStride(source);
+            if (normalize) prepare(sky, 1 + (source.width - 1) / step, 1 + (source.height - 1) / step);
+            const auto stride = std::size_t(source.width) * 4;
+            std::size_t y = 0, next = 0;
+            // Both grids use global coordinates, including Haar neighbours
+            // on opposite sides of a band. Never restart the sky stride.
+            const bool complete = render([&](std::span<const float> band) {
+                if (band.empty() || band.size() % stride || band.size() / stride > source.height - y) return false;
+                for (std::size_t offset = 0; offset < band.size(); offset += stride, ++y) {
+                    const float* row = band.data() + offset;
+                    if (grid && next < grid->rows.size() && y == grid->rows[next]) {
+                        float* out = sampled.pixels.data() + next++ * sampled.width * 4;
+                        for (const auto x : grid->columns) out = std::copy_n(row + 4ULL * x, 4, out);
+                    }
+                    if (normalize && y % step == 0) {
+                        float* out = sky.pixels.data() + y / step * sky.width * 4;
+                        for (std::size_t x = 0; x < source.width; x += step) out = std::copy_n(row + 4 * x, 4, out);
+                    }
+                }
+                return append(band);
+            });
+            if (!complete || y != source.height) return false;
+            if (normalize) {
+                frame.background = sampledBackground(sky, nullptr, true);
+                // A grid with no coverage needs the dense fallback scan.
+                if (!std::isfinite(frame.background[0])) return false;
+            }
+            return true;
+        }, reserve, lease);
+    if (result == Writer::BandResult::Stored) {
+        metadata = std::move(frame);
+        if (samples) *samples = std::move(sampled);
+    }
+    return result;
+}
+
 template<class Image>
 static StackResult storeRegisteredFrame(const std::filesystem::path& path, Image&& image,
                                         bool normalize, detail::RegisteredFrame& metadata, bool retainInMemory,
-                                         storage::SpillWriter* writer) {
+                                         storage::SpillWriter* writer, const storage::SpillWriter::Reserve& reserve) {
     if (image.channels != 4 || image.colorEncoding != ColorEncoding::Linear || image.pixels.size() != image.sampleCount())
         return stackError("TemporaryStorageInvalid", "Expected registered linear RGBA samples");
     metadata = {image.width, image.height, normalize ? sampledBackground(image) : std::array<float,3>{}, {}};
@@ -1364,7 +1717,7 @@ static StackResult storeRegisteredFrame(const std::filesystem::path& path, Image
         if constexpr (std::is_lvalue_reference_v<Image>)
             saved = writer->writeRaw(path, image.pixels);
         else
-            saved = writer->write(path, std::move(image.pixels), metadata.packed);
+            saved = writer->write(path, std::move(image.pixels), metadata.packed, reserve);
         if (!saved)
             return stackError("TemporaryStorageWriteFailed", "Unable to write registered frame: " + path.string());
         StackResult result;
@@ -1376,14 +1729,14 @@ static StackResult storeRegisteredFrame(const std::filesystem::path& path, Image
 
 StackResult detail::writeRegisteredFrame(const std::filesystem::path& path, const ImageBuffer& image,
                                          bool normalize, RegisteredFrame& metadata, bool retainInMemory,
-                                         storage::SpillWriter* writer) {
-    return storeRegisteredFrame(path, image, normalize, metadata, retainInMemory, writer);
+                                         storage::SpillWriter* writer, const storage::SpillWriter::Reserve& reserve) {
+    return storeRegisteredFrame(path, image, normalize, metadata, retainInMemory, writer, reserve);
 }
 
 StackResult detail::writeRegisteredFrame(const std::filesystem::path& path, ImageBuffer&& image,
                                          bool normalize, RegisteredFrame& metadata, bool retainInMemory,
-                                         storage::SpillWriter* writer) {
-    return storeRegisteredFrame(path, std::move(image), normalize, metadata, retainInMemory, writer);
+                                         storage::SpillWriter* writer, const storage::SpillWriter::Reserve& reserve) {
+    return storeRegisteredFrame(path, std::move(image), normalize, metadata, retainInMemory, writer, reserve);
 }
 
 StackResult detail::combineRegisteredFrames(const std::vector<std::filesystem::path>& inputs,

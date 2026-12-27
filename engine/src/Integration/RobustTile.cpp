@@ -1,8 +1,6 @@
 #include "RobustTile.hpp"
 #include "../WeightedQuantile.hpp"
-#ifdef __APPLE__
-#include "../MetalCompute.hpp"
-#endif
+#include "../Platform/Accelerator.hpp"
 #include "photonstack/ParallelRanges.hpp"
 #include "photonstack/WorkerPool.hpp"
 #include "photonstack/StageProfile.hpp"
@@ -387,51 +385,50 @@ void processRobustTile(const PixelStorage& tileData, std::size_t frameCount, std
         ? std::min(hardware, detail::hardwareWorkerLimit())
         : options.combineWorkers;
     std::vector<std::size_t> fallbackPixels;
-    std::vector<float> centers;
+    PixelStorage centers;
     if (options.preferMetalCombine) {
-#ifdef __APPLE__
-        if (options.method == StackMethod::WinsorizedSigmaClip && channels == 4 && frameCount >= 8 &&
-            tilePixels >= 256 && !noise && !groups && !acceptedWeights) {
-            std::vector<float> reduced;
-            if (detail::metalWinsorReduce(tileData, tilePixels, frameCount, options.frameWeights,
-                    options.winsorizedSigma.sigmaLow, options.winsorizedSigma.sigmaHigh, report != nullptr, reduced)) {
-                const auto blocks = (tilePixels + 255) / 256;
-                if (report) for (std::size_t frame = 0; frame < frameCount; ++frame)
-                    for (std::size_t b = 0; b < blocks; ++b) {
-                        const auto counters = reduced.data() + 4 * (3 * tilePixels + frame * blocks + b);
-                        report->comparedSamples[frame] += std::uint64_t(counters[0]);
-                        report->rejectedLowSamples[frame] += std::uint64_t(counters[1]);
-                        report->rejectedHighSamples[frame] += std::uint64_t(counters[2]);
+        if constexpr (detail::accelerator.winsorReduce.invoke != nullptr || detail::accelerator.winsorCenters.invoke != nullptr) {
+            if (options.method == StackMethod::WinsorizedSigmaClip && runtime::ComputePolicy::robustTile(tilePixels, frameCount, channels) && !noise && !groups && !acceptedWeights) {
+                PixelStorage reduced;
+                if (detail::accelerator.winsorReduce(tileData, tilePixels, frameCount, options.frameWeights,
+                        options.winsorizedSigma.sigmaLow, options.winsorizedSigma.sigmaHigh, report != nullptr, reduced)) {
+                    const auto blocks = (tilePixels + 255) / 256;
+                    if (report) for (std::size_t frame = 0; frame < frameCount; ++frame)
+                        for (std::size_t b = 0; b < blocks; ++b) {
+                            const auto counters = reduced.data() + 4 * (3 * tilePixels + frame * blocks + b);
+                            report->comparedSamples[frame] += std::uint64_t(counters[0]);
+                            report->rejectedLowSamples[frame] += std::uint64_t(counters[1]);
+                            report->rejectedHighSamples[frame] += std::uint64_t(counters[2]);
+                        }
+                    for (std::size_t pixel = 0; pixel < tilePixels; ++pixel) {
+                        const auto* samples = reduced.data() + 12 * pixel;
+                        if (samples[3] < 0) {
+                            // Batch ambiguous weighted ties and masked pixels. Their
+                            // counts were excluded by Metal. Reuse CPU scratch and
+                            // split the actual fallback work, even at one edge.
+                            fallbackPixels.push_back(pixel);
+                            continue;
+                        }
+                        const auto offset = (outputPixelOffset + pixel) * 4;
+                        std::copy_n(samples, 4, output.pixels.data() + offset);
+                        if (report) {
+                            std::copy_n(samples + 4, 4, report->rejectionLow.pixels.data() + offset);
+                            std::copy_n(samples + 8, 4, report->rejectionHigh.pixels.data() + offset);
+                        }
                     }
-                for (std::size_t pixel = 0; pixel < tilePixels; ++pixel) {
-                    const auto* samples = reduced.data() + 12 * pixel;
-                    if (samples[3] < 0) {
-                        // Batch ambiguous weighted ties and masked pixels. Their
-                        // counts were excluded by Metal. Reuse CPU scratch and
-                        // split the actual fallback work, even at one edge.
-                        fallbackPixels.push_back(pixel);
-                        continue;
-                    }
-                    const auto offset = (outputPixelOffset + pixel) * 4;
-                    std::copy_n(samples, 4, output.pixels.data() + offset);
-                    if (report) {
-                        std::copy_n(samples + 4, 4, report->rejectionLow.pixels.data() + offset);
-                        std::copy_n(samples + 8, 4, report->rejectionHigh.pixels.data() + offset);
-                    }
+                    if (fallbackPixels.empty()) return;
                 }
-                if (fallbackPixels.empty()) return;
             }
+            else if (options.method == StackMethod::SigmaClip && options.sigma.medianMad &&
+                     runtime::ComputePolicy::robustTile(tilePixels, frameCount, channels)) {
+                // Diagnostics use the same full-stack robust center; accumulate the
+                // independent groups in double precision in their original order.
+                detail::accelerator.winsorCenters(tileData, tilePixels, frameCount, options.frameWeights, centers);
+                detail::recordBackend("cpu", "independent group and variance accumulation");
+            } else detail::recordBackend("cpu", "Metal requires an RGBA Winsor or median/MAD Sigma tile with at least 8 frames");
+        } else {
+            detail::recordBackend("cpu", "Metal unavailable on this platform");
         }
-        else if (options.method == StackMethod::SigmaClip && options.sigma.medianMad &&
-                 channels == 4 && frameCount >= 8 && tilePixels >= 256) {
-            // Diagnostics use the same full-stack robust center; accumulate the
-            // independent groups in double precision in their original order.
-            detail::metalWinsorCenters(tileData, tilePixels, frameCount, options.frameWeights, centers);
-            detail::recordBackend("cpu", "independent group and variance accumulation");
-        } else detail::recordBackend("cpu", "Metal requires an RGBA Winsor or median/MAD Sigma tile with at least 8 frames");
-#else
-        detail::recordBackend("cpu", "Metal unavailable on this platform");
-#endif
     }
     const auto count = fallbackPixels.empty() ? tilePixels : fallbackPixels.size();
     const auto workers = std::max<std::size_t>(1, std::min({requested, hardware, count / 256}));

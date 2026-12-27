@@ -1,6 +1,7 @@
 import Foundation
 #if os(macOS)
 import Darwin
+import PhotonStackEngineBridge
 #endif
 
 /// One owner per foreground workflow. Only coordinator checkpoints can wait,
@@ -42,6 +43,10 @@ public final class WorkerPauseControl: @unchecked Sendable {
 
     #if os(macOS)
     func connect() throws -> FileHandle {
+        try connect(review: nil).input
+    }
+
+    func connect(review: FileHandle?) throws -> (input: FileHandle, attached: Bool) {
         try lock.withLock {
             var descriptors = [Int32](repeating: -1, count: 2)
             guard socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0 else {
@@ -56,9 +61,10 @@ public final class WorkerPauseControl: @unchecked Sendable {
                              socklen_t(MemoryLayout.size(ofValue: enabled))) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
+            let attached = review.map { photonstack_send_review_memory_v1(descriptors[1], $0.fileDescriptor) == 1 } ?? false
             if paused { try output.write(contentsOf: Data([80])) }
             sender = output
-            return input
+            return (input, attached)
         }
     }
 

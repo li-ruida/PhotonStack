@@ -1,5 +1,6 @@
 import Foundation
 import PhotonGraph
+import PhotonWorkflow
 
 /// Recipe dependencies only. A recipe match never authenticates a file or an engine build.
 public struct DeepSkyGraph: Sendable {
@@ -18,24 +19,8 @@ public struct DeepSkyGraph: Sendable {
         var stackOrder = ""
         for row in recipe.split(separator: "\n") {
             let key = row.prefix { $0 != " " }
-            let stage: Stage
-            switch key {
-            case "selection.overrides": stage = .selection
-            case "selection.measure-stars", "selection.sample-side": stage = .registration
-            case "develop.enabled", "develop.align-channels": stage = .channels
-            case "output.save-denoise-stages": stage = .output
-            case "stack.method", "stack.normalize-background", "stack.median-mad",
-                 "stack.sigma-low", "stack.sigma-high", "stack.iterations", "stack.percentile-low",
-                 "stack.percentile-high", "stack.weights", "stack.rejection-maps": stage = .stack
-            default:
-                if key.hasPrefix("registration.") { stage = .registration }
-                else if key.hasPrefix("calibration.") { stage = .calibration }
-                else if key.hasPrefix("selection.") { stage = .analysis }
-                else if key.hasPrefix("crop.") { stage = .crop }
-                else if key.hasPrefix("background.") { stage = .background }
-                else if key.hasPrefix("denoise.") { stage = .denoise }
-                else if key.hasPrefix("develop.") { stage = .develop }
-                else { stage = .sources }
+            let stage = key.withCString { bytes in
+                Stage(rawValue: String(cString: ps_workflow_field_stage(bytes, key.utf8.count)))!
             }
             if policy == .display && Self.isLegacyDefault(row) { continue }
             arguments[stage, default: []].append(String(row))
@@ -50,17 +35,18 @@ public struct DeepSkyGraph: Sendable {
         }
         arguments[.stack, default: []].append(stackOrder)
         // The schema is a fixed acyclic graph. Recipe contents can only populate fields.
-        func node(_ id: Stage, _ inputs: Stage...) -> ProcessingGraph<Stage>.Node {
-            .init(id, operation: "deepSky." + id.rawValue, inputs: inputs, fields: arguments[id] ?? [])
+        graph = try! ProcessingGraph(Self.schema.map { stage, inputs in
+            .init(stage, operation: "deepSky." + stage.rawValue, inputs: inputs, fields: arguments[stage] ?? [])
+        })
+    }
+
+    private static let schema: [(Stage, [Stage])] = (0..<ps_workflow_stage_count()).map { index in
+        let stage = Stage(rawValue: String(cString: ps_workflow_stage(index)))!
+        var inputs: [Stage] = []
+        while let input = ps_workflow_dependency(index, inputs.count) {
+            inputs.append(Stage(rawValue: String(cString: input))!)
         }
-        graph = try! ProcessingGraph([
-            node(.sources), node(.calibration, .sources), node(.registration, .calibration),
-            node(.analysis, .registration), node(.selection, .analysis),
-            node(.stack, .registration, .selection), node(.crop, .stack),
-            node(.channels, .crop), node(.background, .channels),
-            node(.denoise, .background), node(.develop, .denoise, .background),
-            node(.output, .develop, .denoise)
-        ])
+        return (stage, inputs)
     }
 
     public func fingerprint(_ stage: Stage) -> String {

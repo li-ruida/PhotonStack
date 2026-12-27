@@ -39,9 +39,12 @@ struct ProjectRecovery: Sendable {
         var items = [String: File]()
         var bundles = [UUID: [URL]]()
         func add(_ url: URL?, _ purpose: Purpose) {
-            guard let path = url?.standardizedFileURL, path.isFileURL else { return }
-            if let prior = items[path.path], prior.purpose.rawValue <= purpose.rawValue { return }
-            items[path.path] = File(url: path, purpose: purpose, size: FileVersionStamp(path.path)?.size)
+            guard let url, url.isFileURL else { return }
+            let foreign = ProjectResourcePath.isForeign(url)
+            let path = foreign ? url : url.standardizedFileURL
+            let key = ProjectResourcePath.storedPath(path)
+            if let prior = items[key], prior.purpose.rawValue <= purpose.rawValue { return }
+            items[key] = File(url: path, purpose: purpose, size: foreign ? nil : FileVersionStamp(path.path)?.size)
         }
         add(preview ?? project.workspaceState?.previewURL, .display)
         add(project.workspaceState?.lastResult?.previewURL, .display)
@@ -52,13 +55,13 @@ struct ProjectRecovery: Sendable {
         if let settings = project.deepSkySettings {
             for key in ["calibration.darks", "calibration.flats", "calibration.biases"] {
                 for path in DeepSkySettings.calibrationPaths(settings.values[key] ?? "") ?? [] {
-                    add(URL(fileURLWithPath: path), .rebuild)
+                    add(ProjectResourcePath.referenceURL(path), .rebuild)
                 }
             }
             if let report = settings.lastReport {
                 for path in [report.master, report.backgroundMaster, report.developed] + report.monoPaths
-                    where path.hasPrefix("/") { add(URL(fileURLWithPath: path), .edit) }
-                for frame in report.frames { add(URL(fileURLWithPath: frame.input), .rebuild) }
+                    where path.hasPrefix("/") { add(ProjectResourcePath.referenceURL(path), .edit) }
+                for frame in report.frames { add(ProjectResourcePath.referenceURL(frame.input), .rebuild) }
             }
         }
         for frame in try Self.panelFrames(project) { add(frame, .rebuild) }
@@ -66,7 +69,7 @@ struct ProjectRecovery: Sendable {
             try Task.checkCancellation()
             let url = asset.originalURL
             add(url, .rebuild)
-            guard url.lastPathComponent == "calibrated.fits" else { continue }
+            guard !ProjectResourcePath.isForeign(url), url.lastPathComponent == "calibrated.fits" else { continue }
             add(url, .edit)
             guard let recipe = SpectralCalibrationDisplayPreview.recipe(for: url) else {
                 add(url.deletingLastPathComponent().appendingPathComponent("recipe.txt"), .edit)
@@ -148,7 +151,7 @@ struct ProjectRecovery: Sendable {
             for (index, file) in parts.enumerated() {
                 let name = science != nil && index == parts.count - 1 ? "source-master.fits" : file.lastPathComponent
                 let output = destination.appendingPathComponent(name)
-                guard let stamp = FileVersionStamp(file.path, followSymlinks: false) else {
+                guard !ProjectResourcePath.isForeign(file), let stamp = FileVersionStamp(file.path, followSymlinks: false) else {
                     throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: file.path])
                 }
                 let hash = try CalibrationLibrary.fileDigest(file)
@@ -219,22 +222,44 @@ struct ProjectRecovery: Sendable {
             }
             sources.append((id, frame))
         }
-        var seen = Set(sources.compactMap { FileVersionStamp($0.url.path) })
-        for source in sources {
+        var seen = Set<FileVersionStamp>()
+        let offline = try sources.filter { source in
+            try Task.checkCancellation()
+            guard !ProjectResourcePath.isForeign(source.url), let stamp = FileVersionStamp(source.url.path) else { return true }
+            seen.insert(stamp)
+            return false
+        }
+        // A manifest owns its UUID layout, including panel and SPCC dependencies.
+        // For loose originals retain the existing flat-folder fallback.
+        let mapping = versions[manifest] == nil
+            ? AssetRootMapping(originals: offline.map(\.url), destination: directory) : nil
+        for source in offline {
             try Task.checkCancellation()
             let old = source.url
-            guard FileVersionStamp(old.path) == nil else { continue }
+            guard ProjectResourcePath.isForeign(old) || FileVersionStamp(old.path) == nil else { continue }
             missing += 1
-            guard let expected = hashes[old.path] ?? archived[source.id] else { continue }
+            guard let expected = hashes[ProjectResourcePath.storedPath(old)] ?? archived[source.id] else { continue }
             if framePaths.contains(old.standardizedFileURL.path) {
                 guard panelID(old) == source.id, archived[source.id] == expected else { continue }
             }
-            let parent = archived[source.id] == nil ? directory : directory.appendingPathComponent(source.id.uuidString)
-            let file = parent.appendingPathComponent(old.lastPathComponent).standardizedFileURL
-            guard file.resolvingSymlinksInPath().path == file.path,
-                  let version = FileVersionStamp(file.path, followSymlinks: false),
-                  !seen.contains(version), try CalibrationLibrary.fileDigest(file) == expected,
-                  FileVersionStamp(file.path) == version else { continue }
+            let candidates: [URL]
+            if let mapping {
+                candidates = mapping.candidates(for: old)
+            } else {
+                let parent = archived[source.id] == nil ? directory : directory.appendingPathComponent(source.id.uuidString)
+                guard let name = ProjectResourcePath(old)?.name else { continue }
+                candidates = [parent.appendingPathComponent(name).standardizedFileURL]
+            }
+            var match: (URL, FileVersionStamp)?
+            for file in candidates {
+                guard file.resolvingSymlinksInPath().path == file.path,
+                      let version = FileVersionStamp(file.path, followSymlinks: false),
+                      !seen.contains(version), try CalibrationLibrary.fileDigest(file) == expected,
+                      FileVersionStamp(file.path, followSymlinks: false) == version else { continue }
+                match = (file, version)
+                break
+            }
+            guard let (file, version) = match else { continue }
             if old.lastPathComponent == "calibrated.fits" || bundles[source.id] != nil {
                 guard let bundle = bundles[source.id], bundle[file.lastPathComponent] == expected,
                       let recipe = SpectralCalibrationDisplayPreview.recipe(for: file) else { continue }
@@ -262,7 +287,7 @@ struct ProjectRecovery: Sendable {
             var complete = true
             for old in frames where changes[old] == nil {
                 try Task.checkCancellation()
-                guard let id = panelID(old), let hash = archived[id],
+                guard !ProjectResourcePath.isForeign(old), let id = panelID(old), let hash = archived[id],
                       let version = FileVersionStamp(old.path, followSymlinks: false),
                       try CalibrationLibrary.fileDigest(old) == hash,
                       FileVersionStamp(old.path, followSymlinks: false) == version else {

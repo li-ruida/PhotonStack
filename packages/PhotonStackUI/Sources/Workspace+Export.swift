@@ -77,70 +77,16 @@ extension PhotonStackWorkspaceModel {
     func exportBaseName(for format: WorkspaceExportFormat) -> String {
         let layer = canvasMode == .layerComposite ? visiblePreviewLayers.last : nil
         let input = layer?.inputURL ?? currentInputURL
-        func single(_ url: URL) -> String {
-            let stem = url.deletingPathExtension().lastPathComponent
-            return AssetKind.detect(from: url).rawValue == format.rawValue ? stem + "-export" : stem
+        return replayPlanner.exportBaseName(
+            format: format.rawValue, input: input, batchQueue: batchQueue,
+            layerAssetID: layer?.parameters["assetID"].flatMap(UUID.init(uuidString:)),
+            isShowingMosaicPreview: isShowingMosaicPreview,
+            firstPanel: mosaicAssets.first, firstLight: lightAssets.first, lookup: asset(withID:)
+        ) {
+            canvasMode == .layerComposite
+                ? editGraphReplayPlan(targetURL: input, finalOperationIsEligible: isFullResolutionExportOperation)
+                : fullResolutionExportReplayPlan()
         }
-        if let input {
-            if selectedAsset?.originalURL == input || selectedAsset?.mosaicFolder?.frames.contains(input) == true {
-                return single(input)
-            }
-            if let item = batchQueue.last(where: { $0.outputURL == input }) {
-                return single(item.inputURL)
-            }
-        }
-
-        let plan = canvasMode == .layerComposite
-            ? editGraphReplayPlan(targetURL: input, finalOperationIsEligible: isFullResolutionExportOperation)
-            : fullResolutionExportReplayPlan()
-        let source = plan?.input ?? input
-        let product = plan?.operations.last { $0.isEnabled && ($0.kind == .stack || $0.kind == .mosaic) }
-            ?? project.editGraph.operations.last {
-                guard let source, $0.isEnabled, $0.kind == .stack || $0.kind == .mosaic else { return false }
-                return $0.parameters["output"] == source.path || $0.parameters["previewOutput"] == source.path
-            }
-        if product?.kind == .mosaic || isShowingMosaicPreview {
-            let first = product?.parameters["panelIDs"]?.split(separator: ",").first
-            let panel = first.flatMap { UUID(uuidString: String($0)) }.flatMap { asset(withID: $0) } ?? mosaicAssets.first
-            if let panel {
-                let stem = panel.mosaicFolder?.directory.lastPathComponent ?? panel.originalURL.deletingPathExtension().lastPathComponent
-                return stem + "-mosaic"
-            }
-        }
-        if let reference = stackExportReference(product: product, source: source, input: input) {
-            return reference.deletingPathExtension().lastPathComponent + "-stack"
-        }
-        if let source, project.assets.contains(where: { $0.originalURL == source }) { return single(source) }
-        if let id = layer?.parameters["assetID"].flatMap(UUID.init(uuidString:)), let asset = asset(withID: id) {
-            return single(asset.originalURL)
-        }
-        return selectedAsset.map { single($0.originalURL) } ?? "photonstack-export"
-    }
-
-    private func stackExportReference(product: EditOperation?, source: URL?, input: URL?) -> URL? {
-        // A later analysis can replace the report while an earlier result is still on screen.
-        if let report = project.deepSkySettings?.lastReport, report.success, !report.analysisOnly {
-            let paths = [report.developed, report.backgroundMaster, report.master]
-            let matches = paths.contains { path in
-                !path.isEmpty && (path == source?.path || path == input?.path || path == product?.parameters["output"])
-            }
-            if matches, let frame = report.frames.first(where: \.reference)
-                ?? report.frames.first(where: { $0.index == report.referenceIndex }), !frame.input.isEmpty {
-                return URL(fileURLWithPath: frame.input)
-            }
-        }
-        guard let product, product.kind == .stack else { return nil }
-        if let artifact = product.parameters["sourceArtifactID"].flatMap(UUID.init(uuidString:)),
-           let sequence = project.artifacts.first(where: { $0.id == artifact }),
-           let id = sequence.parameters["referenceID"].flatMap(UUID.init(uuidString:)) {
-            return asset(withID: id)?.originalURL
-        }
-        // The standard alignment workflow registers against the middle light.
-        if let ids = product.parameters["calibrationLightIDs"]?.split(separator: ","), !ids.isEmpty {
-            let index = product.parameters["alignment"] == "none" ? 0 : ids.count / 2
-            if let id = UUID(uuidString: String(ids[index])), let light = asset(withID: id) { return light.originalURL }
-        }
-        return lightAssets.first?.originalURL
     }
 
     public func exportCurrentImage(to output: URL) async {
@@ -223,8 +169,9 @@ extension PhotonStackWorkspaceModel {
                 }
             }
         }
-        let taskExportOptions = Self.effectiveExportOptions(taskRequestedExportOptions, for: output,
-                                                           values: choice?.copyOriginal == true ? .scientific : plan?.effectiveValues)
+        let taskExportOptions = taskRequestedExportOptions.resolved(
+            for: output, values: choice?.copyOriginal == true ? .scientific : plan?.effectiveValues
+        )
         return PreparedImageExport(target: target, plan: plan, spectralRecipe: spectralRecipe, options: taskExportOptions)
     }
 
@@ -314,9 +261,9 @@ extension PhotonStackWorkspaceModel {
                     let destination = replacingImage
                         ? output.deletingLastPathComponent().appendingPathComponent(".\(UUID()).fits") : output
                     if let spectralRecipe {
-                        renderReport = try await self.processingService.runCLI(arguments: [
-                            "spcc-export", "--recipe", spectralRecipe.path, "--output", destination.path
-                        ])
+                        renderReport = try await self.processingService.exportSpectralMaster(
+                            recipe: spectralRecipe, output: destination
+                        )
                     } else {
                         copyReport = try await self.processingService.copyOriginalFITS(input: plan.source, output: destination)
                     }
@@ -353,8 +300,8 @@ extension PhotonStackWorkspaceModel {
         } else if let reconstructed = inputs.reconstructed {
             input = reconstructed
         } else {
-            if canReplayFullResolutionForExport {
-                input = try await replayEditGraphForExport()
+            if let plan = exportReplayPlan() {
+                input = try await replayEditGraphForExport(plan)
             } else {
                 input = try await exportInputURL()
             }
@@ -447,27 +394,6 @@ extension PhotonStackWorkspaceModel {
         }
     }
 
-    private static func effectiveExportOptions(_ options: ExportOptions, for output: URL, values: FITSValueMode?) -> ExportOptions {
-        let imageExtension = output.pathExtension.lowercased()
-        let bitDepth: ExportBitDepth
-        switch imageExtension {
-        case "jpg", "jpeg", "heic", "heif", "hif":
-            bitDepth = .eight
-        case "tif", "tiff":
-            bitDepth = options.bitDepth == .automatic ? .sixteen : options.bitDepth
-        case "png":
-            bitDepth = options.bitDepth == .automatic ? .eight : options.bitDepth
-        default:
-            bitDepth = options.bitDepth
-        }
-        return ExportOptions(
-            bitDepth: bitDepth,
-            colorSpace: options.colorSpace,
-            fitsValueMode: values ?? options.fitsValueMode,
-            jpegQuality: options.jpegQuality
-        )
-    }
-
     func defaultProductManifestURL() -> URL {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd-HH-mm-ss"
@@ -503,15 +429,9 @@ extension PhotonStackWorkspaceModel {
     /// as a PNG may replay into a linear FITS, while a composite is a PNG.
     var exportMayReadFITS: Bool {
         func preservesFITS(_ inputIsFITS: Bool, operation: EditOperation) -> Bool {
-            switch operation.kind {
-            case .rawDecode: return rawOptionsParameter(in: operation).linearOutput
-            case .stack: return operation.parameters["mode"] != "deepSkyRecipe"
-            case .drizzle, .register, .mosaic: return true
-            case .background, .normalize, .crop, .artifactRemove, .meteorRestore, .preview: return inputIsFITS
-            default: return false
-            }
+            operation.preservesFITS(inputIsFITS, rawLinear: rawOptionsParameter(in: operation).linearOutput)
         }
-        if canReplayFullResolutionForExport, let replay = fullResolutionExportReplayPlan() {
+        if let replay = exportReplayPlan() {
             return replay.operations.reduce(AssetKind.detect(from: replay.input) == .fits, preservesFITS)
         }
         if canvasMode != .sourcePreview, !visiblePreviewLayers.isEmpty {
@@ -529,56 +449,18 @@ extension PhotonStackWorkspaceModel {
         return currentInputURL.map { AssetKind.detect(from: $0) == .fits } ?? false
     }
 
-    var canReplayFullResolutionForExport: Bool {
-        guard fullResolutionExportReplayPlan() != nil
-        else {
-            return false
-        }
+    var canReplayFullResolutionForExport: Bool { exportReplayPlan() != nil }
 
-        if canvasMode == .sourcePreview {
-            return true
-        }
-
-        return project.layers.allSatisfy { layer in
-            guard layer.kind != .mask else {
-                return true
-            }
-            guard layer.isVisible,
-                  layer.maskArtifactID == nil,
-                  layer.blendMode == .normal,
-                  layer.opacity >= 0.999
-            else {
-                return false
-            }
-
-            if layer.kind == .stars || layer.kind == .meteors {
-                return layer.parameters["source"] == "operation"
-            }
-            return true
-        }
+    func exportReplayPlan() -> EditGraphReplayPlan? {
+        guard canvasMode == .sourcePreview || replayPlanner.layersAllowReplay else { return nil }
+        return fullResolutionExportReplayPlan()
     }
 
     func isFullResolutionExportOperation(_ operation: EditOperation) -> Bool {
-        switch operation.kind {
-        case .rawDecode, .background, .normalize, .stack, .drizzle, .mosaic, .crop, .register,
-             .stretch, .curves, .photoAdjust, .localContrast, .denoise, .sharpen, .deconvolve,
-             .colorNeutralize, .colorSaturate, .starReduce, .comaReduce, .cloudRemove:
-            return true
-        case .artifactRemove:
-            return operation.parameters["mode"] != "cleanSequence"
-        case .meteorRestore:
-            return operation.parameters["mode"] != "extract"
-        case .inspect, .preview, .calibrate, .histogram, .starDetect, .starMask,
-             .artifactDetect, .cloudDetect, .export:
-            return false
-        }
+        operation.isFullResolutionExportOperation
     }
 
-    private func replayEditGraphForExport() async throws -> URL? {
-        guard let replayPlan = fullResolutionExportReplayPlan() else {
-            return nil
-        }
-
+    private func replayEditGraphForExport(_ replayPlan: EditGraphReplayPlan) async throws -> URL {
         try FileManager.default.createDirectory(at: previewDirectory, withIntermediateDirectories: true)
         clearReplayTemporaryDirectories()
         replayStackSourceInputs = nil
@@ -603,20 +485,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     func fullResolutionExportReplayPlan() -> EditGraphReplayPlan? {
-        if let previewOperationID,
-           let plan = editGraphReplayPlan(
-               finalOperationID: previewOperationID,
-               finalOperationIsEligible: isFullResolutionExportOperation
-           ) {
-            return plan
-        }
-        guard let previewURL else {
-            return nil
-        }
-        return editGraphReplayPlan(
-            targetURL: previewURL,
-            finalOperationIsEligible: isFullResolutionExportOperation
-        )
+        replayPlanner.plan(for: .export, operationID: previewOperationID, previewURL: previewURL)
     }
 
     private func exportInputURL() async throws -> URL? {
@@ -733,19 +602,7 @@ extension PhotonStackWorkspaceModel {
     }
 
     func editOperation(for layer: ProcessingLayer) -> EditOperation? {
-        if let rawOperationID = layer.parameters["operationID"] {
-            guard let operationID = UUID(uuidString: rawOperationID) else {
-                return nil
-            }
-            return project.editGraph.operations.first(where: { $0.id == operationID })
-        }
-        guard let inputURL = layer.inputURL else {
-            return nil
-        }
-        let matchingOperations = project.editGraph.operations.filter {
-            Self.storedPath($0.parameters["output"], references: inputURL)
-        }
-        return matchingOperations.count == 1 ? matchingOperations[0] : nil
+        replayPlanner.editOperation(for: layer)
     }
 
     private func fullResolutionOutput(

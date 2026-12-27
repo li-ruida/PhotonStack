@@ -600,6 +600,8 @@ func deepSkyResultAssessmentReadsArchivedC28SourceEvidence() throws {
     project.deepSkySettings = settings
     typealias Request = DeepSkyPreflightView.Request
     let initial = Request(project: project, schema: schema, destination: directory, refresh: 0)
+    let cpu = Request(project: project, schema: schema, destination: directory, refresh: 0, backend: .cpu)
+    #expect(cpu != initial && cpu.debouncesChanges(after: initial))
     #expect(!initial.debouncesChanges(after: nil))
     var expected = settings
     expected.values["calibration.darks"] = "\"" + PhotonStackProject.assetIdentityPath(for: dark)

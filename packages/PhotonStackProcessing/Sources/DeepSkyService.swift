@@ -74,8 +74,8 @@ public extension ProcessingService {
             try text.write(to: url, atomically: true, encoding: .utf8)
             effectiveRecipe = url
         }
-        let command = try await runCLI(arguments: ["deep-sky", "--recipe", effectiveRecipe.path, "--from-master", master.path,
-                                                    "--output-dir", outputDirectory.path])
+        let arguments = try DeepSkyWorkerCommand.finish(master: master).arguments(recipe: effectiveRecipe, output: outputDirectory)
+        let command = try await runCLI(arguments: arguments)
         var report: DeepSkyReport = try decodeDeepSkyOutput(command)
         guard report.success, !report.analysisOnly, report.frames.isEmpty,
               URL(fileURLWithPath: report.master).standardizedFileURL == master.standardizedFileURL else {
@@ -135,27 +135,16 @@ public extension ProcessingService {
         guard !FileManager.default.fileExists(atPath: outputDirectory.path) else {
             throw ProcessingServiceError.outputCommitFailed(path: outputDirectory.path, reason: "Deep-sky runs require a new output directory.")
         }
-        guard (0...8).contains(analysisWorkers), (0...16).contains(stackWorkers) else {
-            throw ProcessingServiceError.invalidArguments(
-                "Deep-sky workers require analysis in 0...8 and stack combine in 0...16; zero selects automatic scheduling."
-            )
-        }
+        let backend = computeBackend ?? DeepSkyComputeBackend(gpuAcceleration: gpuAcceleration)
+        let workers = DeepSkyWorkers(backend: backend, analysis: analysisWorkers, stack: stackWorkers)
+        let args = try DeepSkyWorkerCommand.lights(analyzeOnly ? .assessment : .stack, workers, candidate: analysisCache)
+            .arguments(recipe: recipe, output: outputDirectory)
         defer {
             // SIGTERM does not unwind C++ destructors. Only remove this run's
             // explicitly owned intermediates; retain reports and final masters.
             try? FileManager.default.removeItem(at: outputDirectory.appendingPathComponent(".aligned-work"))
         }
-        let lightLimit = DeepSkyLightLimit.current
         let pendingReuse = try await prepareDeepSkyRunReuse(recipe: recipe, buildIdentity: analyzeOnly ? nil : buildIdentity)
-        var args = ["deep-sky", "--recipe", recipe.path, "--output-dir", outputDirectory.path,
-                    "--light-limit", String(lightLimit)]
-        if let analysisCache { args += ["--analysis-cache", analysisCache.path] }
-        if analyzeOnly { args.append("--analyze-only") }
-        if analysisWorkers > 0 { args += ["--analysis-workers", String(analysisWorkers)] }
-        if stackWorkers > 0 { args += ["--stack-workers", String(stackWorkers)] }
-        let backend = computeBackend ?? DeepSkyComputeBackend(gpuAcceleration: gpuAcceleration)
-        args += ["--gpu-acceleration", backend == .cpu ? "off" : "on"]
-        args += ["--compute-backend", backend.rawValue]
         var report: DeepSkyReport = try decodeDeepSkyOutput(await runCLI(arguments: args))
         try report.validate()
         if let data = try? Data(contentsOf: outputDirectory.appendingPathComponent("performance.json")) {

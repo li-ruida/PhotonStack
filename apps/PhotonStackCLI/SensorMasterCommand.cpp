@@ -8,12 +8,8 @@
 #include <cstdio>
 #include <iostream>
 #include <system_error>
-#include <unistd.h>
-#ifdef __linux__
-#include <fcntl.h>
-#include <linux/fs.h>
-#include <sys/syscall.h>
-#endif
+#include "JobPlatform.hpp"
+#include "photonstack/Platform/ExclusiveRename.hpp"
 
 namespace {
 using namespace photonstack;
@@ -23,21 +19,6 @@ volatile std::sig_atomic_t interrupted = 0;
 void interrupt(int) {
     interrupted = 1;
 }
-struct Signals {
-    struct sigaction oldInt{}, oldTerm{};
-    Signals() {
-        interrupted = 0;
-        struct sigaction a{};
-        a.sa_handler = interrupt;
-        sigemptyset(&a.sa_mask);
-        sigaction(SIGINT, &a, &oldInt);
-        sigaction(SIGTERM, &a, &oldTerm);
-    }
-    ~Signals() {
-        sigaction(SIGINT, &oldInt, nullptr);
-        sigaction(SIGTERM, &oldTerm, nullptr);
-    }
-};
 struct Recipe {
     SensorMasterOptions options;
     std::vector<SensorMasterSource> frames;
@@ -233,21 +214,11 @@ std::string report(const SensorMasterResult& r, const Recipe& recipe) {
     return out.str();
 }
 void publish(const fs::path& stage, const fs::path& output) {
-#ifdef __APPLE__
-    const int status = renamex_np(stage.c_str(), output.c_str(), RENAME_EXCL);
-#elif defined(__linux__)
-    const int status = syscall(SYS_renameat2, AT_FDCWD, stage.c_str(), AT_FDCWD, output.c_str(), RENAME_NOREPLACE);
-#else
-    throw std::runtime_error("Atomic sensor master publication is unavailable on this platform");
-#endif
-#if defined(__APPLE__) || defined(__linux__)
-    if (status)
-        throw std::system_error(errno, std::generic_category(), "Cannot publish to new sensor output directory");
-#endif
+    photonstack::platform::renameExclusive(stage, output, "Cannot publish to new sensor output directory");
 }
 } // namespace
 int runSensorMaster(const std::vector<std::string>& args) {
-    Signals signals;
+    JobSignals signals(interrupted, interrupt);
     const bool fresh = args[0] == "sensor-master-build", inspect = args[0] == "sensor-master-inspect";
     std::map<std::string, std::string> options;
     for (std::size_t i = 1; i < args.size(); i += 2) {
@@ -325,13 +296,7 @@ int runSensorMaster(const std::vector<std::string>& args) {
     r.frames = built.sources;
     r.options.bias = built.bias;
     r.options.darkFlat = built.darkFlat;
-    std::string pattern = (output.parent_path() / ".sensor-master-XXXXXX").string();
-    std::vector<char> buffer(pattern.begin(), pattern.end());
-    buffer.push_back(0);
-    const char* path = mkdtemp(buffer.data());
-    if (!path)
-        throw std::runtime_error("Cannot create master staging directory");
-    const fs::path stage = path;
+    const auto stage = stagingDirectory(output.parent_path(), ".sensor-master-XXXXXX");
     try {
         check();
         writeSensorMaster(built, stage / "master.fits");

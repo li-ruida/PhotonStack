@@ -10,7 +10,7 @@
 #include <limits>
 
 namespace photonstack::detail {
-std::vector<float> demosaicMenon(const std::vector<float>& mosaic, int width, int height,
+std::vector<float> demosaicMenon(std::span<const float> mosaic, int width, int height,
                                  const std::array<int, 4>& colors, const std::array<float, 3>& gains) {
     const auto count = mosaic.size();
     const auto color = [&](int x, int y) { return colors[(y % 2) * 2 + x % 2]; };

@@ -45,7 +45,7 @@ extension PhotonStackWorkspaceModel {
         }
         launch {
             await self.runJob(title:self.language == .simplifiedChinese ? "XISF 文件交换":"XISF exchange",kind:.export) {
-                _ = try await self.processingService.runCLI(arguments:options.arguments+["--output-dir",output.path])
+                _ = try await self.processingService.execute(.exchange(options, output: output))
                 let product=try await XisfExchangeProducts.verify(at:output,options:options)
                 try Task.checkCancellation()
                 if options.importing { _ = self.importAssets(from:[product]) }

@@ -69,7 +69,7 @@ struct NarrowbandReport: Decodable, Equatable {
         return directory.appendingPathComponent(report.outputs.contains("HOO.fits") ? "HOO.fits" : "Ha.fits")
     }
     func open(_ directory: URL, using service: any ProcessingService) async throws -> URL {
-        let result = try await service.runCLI(arguments: ["narrowband-inspect", "--recipe", directory.appendingPathComponent("recipe.txt").path])
+        let result = try await service.execute(.inspect(.narrowband, directory: directory))
         try Task.checkCancellation()
         let decoded = try JSONDecoder().decode(NarrowbandReport.self, from: Data(result.standardOutput.utf8))
         guard decoded.isValid, URL(fileURLWithPath: decoded.directory).standardizedFileURL == directory.standardizedFileURL else {

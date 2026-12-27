@@ -1,9 +1,7 @@
 #include "photonstack/Calibrator.hpp"
 
 #include "photonstack/StageProfile.hpp"
-#ifdef __APPLE__
-#include "MetalCompute.hpp"
-#endif
+#include "Platform/Accelerator.hpp"
 #include "photonstack/ParallelRanges.hpp"
 #include <algorithm>
 #include <atomic>
@@ -214,12 +212,11 @@ CalibrationResult Calibrator::calibrate(const ImageBuffer& light, const Calibrat
             return calibrationError("CalibrationFlatInvalid", "Flat frame has no valid positive samples");
     }
 
-#ifdef __APPLE__
-    if (detail::currentStage.preferMetal && light.channels == 4 && light.pixelCount() >= 65536 &&
-        light.pixelCount() <= UINT32_MAX &&
-        detail::metalCalibrate(light, options, subtractBiasFromLight, subtractBiasFromFlat, flatMeans, output))
-        return {true, std::move(output), subtractBiasFromLight, subtractBiasFromFlat, {}, {}};
-#endif
+    if constexpr (detail::accelerator.calibrate.invoke != nullptr) {
+        if (detail::currentStage.preferMetal && runtime::ComputePolicy::rgba(light.pixelCount(), light.channels) &&
+            detail::accelerator.calibrate(light, options, subtractBiasFromLight, subtractBiasFromFlat, flatMeans, output))
+            return {true, std::move(output), subtractBiasFromLight, subtractBiasFromFlat, {}, {}};
+    }
     // Metal lends its destination pages directly to the result. Allocate CPU
     // storage only on fallback, avoiding two live full-size output planes.
     output.pixels.resize(light.sampleCount());

@@ -1,5 +1,6 @@
 #include "Registration/TransformFit.hpp"
 #include "Registration/ReferenceCatalogCache.hpp"
+#include "Registration/MovingStarCatalog.hpp"
 #include "Registration/WideFieldFit.hpp"
 #include "photonstack/StageProfile.hpp"
 #include "photonstack/ParallelRanges.hpp"
@@ -56,7 +57,8 @@ struct StarDescriptor {
 // A coarse fit can borrow a brightness-ranked prefix of the dense distortion catalogs.
 struct RegistrationCatalogs {
     const ImageBuffer& reference;
-    const ImageBuffer& moving;
+    const ImageBuffer* movingPixels;
+    std::uint32_t movingWidth, movingHeight;
     std::vector<Star> ownedReferenceStars;
     std::span<const Star> referenceStars;
     std::vector<Star> ownedMovingStars;
@@ -70,14 +72,20 @@ struct RegistrationCatalogs {
     }
 
     RegistrationCatalogs(const RegistrationCatalogs& dense, std::size_t limit)
-        : reference(dense.reference), moving(dense.moving),
+        : reference(dense.reference), movingPixels(dense.movingPixels),
+          movingWidth(dense.movingWidth), movingHeight(dense.movingHeight),
           referenceStars(dense.referenceStars.first(std::min(limit, dense.referenceStars.size()))),
           movingStars(dense.movingStars.first(std::min(limit, dense.movingStars.size()))), status(dense.status),
           cacheState(dense.cacheState) {}
 
-    RegistrationCatalogs(const ImageBuffer& ref, const ImageBuffer& target, const RegistrationOptions& options,
+    RegistrationCatalogs(const ImageBuffer& ref, std::span<const Star> first, std::span<const Star> second,
+                         std::uint32_t width, std::uint32_t height, detail::ReferenceCatalogCache* cache)
+        : reference(ref), movingPixels(nullptr), movingWidth(width), movingHeight(height),
+          referenceStars(first), movingStars(second), cacheState(cache) { status.ok = true; }
+
+    RegistrationCatalogs(const ImageBuffer& ref, const ImageBuffer& moving, const RegistrationOptions& options,
                          const StarDetectionResult* prepared = nullptr, detail::ReferenceCatalogCache* cache = nullptr)
-        : reference(ref), moving(target), cacheState(cache) {
+        : reference(ref), movingPixels(&moving), movingWidth(moving.width), movingHeight(moving.height), cacheState(cache) {
         const bool referenceValid = prepared && prepared->ok ? validImageStructure(reference) : validImageBuffer(reference);
         if (!referenceValid || !validImageBuffer(moving) || reference.channels != moving.channels) {
             status = registrationError("ImageBufferInvalid", "Reference and moving images must be finite matching buffers");
@@ -303,7 +311,7 @@ bool refineSimilarityCentroids(const RegistrationCatalogs& catalogs,
                                const RegistrationOptions& options, SimilarityFit& fit,
                                std::size_t& matchCount, std::vector<std::array<float, 4>>& acceptedPairs) {
     const auto& reference = catalogs.reference;
-    const auto& moving = catalogs.moving;
+    const auto& moving = *catalogs.movingPixels;
     RegistrationOptions local = options;
     local.matchTolerance = std::max(4.0F, options.matchTolerance * 2);
     std::vector<MatchedStarPair> candidates;
@@ -623,7 +631,7 @@ std::vector<Translation> peakTranslationOffsets(const RegistrationCatalogs& cata
     // For sparse or very wide coordinate ranges, use packed integer bins.
     constexpr std::size_t maximumCells = 4 * 1024 * 1024;
     const auto extent = [&](std::uint32_t size) { return std::llround(float(size) / tolerance); };
-    const auto xOrigin = extent(catalogs.moving.width), yOrigin = extent(catalogs.moving.height);
+    const auto xOrigin = extent(catalogs.movingWidth), yOrigin = extent(catalogs.movingHeight);
     const auto width = std::uint64_t(xOrigin + extent(catalogs.reference.width)) + 1;
     const auto height = std::uint64_t(yOrigin + extent(catalogs.reference.height)) + 1;
     if (pairs < 1024 || pairs > std::numeric_limits<std::uint32_t>::max() ||
@@ -939,10 +947,9 @@ RegistrationResult matchSimilarity(const RegistrationCatalogs& catalogs, const R
 RegistrationResult matchAffine(const RegistrationCatalogs& catalogs, const RegistrationOptions& options) {
     const detail::StageScope timer(detail::Stage::Solve);
     const auto& reference = catalogs.reference;
-    const auto& moving = catalogs.moving;
     if (options.refineSimilarityCentroids) {
         auto result = matchSimilarity(catalogs, options);
-        if (result.ok) selectCentroidAffine(reference, moving, options, result);
+        if (result.ok) selectCentroidAffine(reference, *catalogs.movingPixels, options, result);
         return result;
     }
     const auto translationResult = matchTranslation(catalogs, options);
@@ -1357,6 +1364,37 @@ RegistrationResult Registration::refineOverlapAffine(const ImageBuffer& referenc
     result.matches = training.size();
     for (auto i : training) result.alignedMovingStars.push_back({pairs[i].moving.x, pairs[i].moving.y});
     return result;
+}
+
+std::optional<detail::MovingStarCatalog> detail::MovingStarCatalog::capture(
+        const ImageBuffer& image, const RegistrationOptions& options) {
+    if (options.refineSimilarityCentroids || !validRegistrationOptions(options) ||
+        !registration::validImageBuffer(image)) return std::nullopt;
+    auto detection = StarDetector().detect(image, options.starDetection);
+    if (!detection.ok) return std::nullopt;
+    MovingStarCatalog catalog;
+    catalog.options_ = options.starDetection;
+    catalog.width_ = image.width;
+    catalog.height_ = image.height;
+    catalog.channels_ = image.channels;
+    catalog.stars_ = std::move(detection.stars);
+    return catalog;
+}
+
+std::optional<RegistrationResult> detail::MovingStarCatalog::match(
+        const PreparedRegistrationReference& reference, Model model) const {
+    const auto& options = reference.options_;
+    const auto& d = options.starDetection;
+    if (!reference.detection_.ok || options.refineSimilarityCentroids || channels_ != reference.image_.channels ||
+        reference.detectionLimit_ != d.maxStars || d.minPeak != options_.minPeak || d.border != options_.border ||
+        d.sigmaThreshold != options_.sigmaThreshold || d.maxStars != options_.maxStars ||
+        d.robustStatistics != options_.robustStatistics || d.countAllDetections != options_.countAllDetections)
+        return std::nullopt;
+    const RegistrationCatalogs catalogs(reference.image_, reference.detection_.stars, stars_, width_, height_,
+                                         reference.catalogCache_.get());
+    if (model == Model::Affine) return matchAffine(catalogs, options);
+    if (model == Model::Similarity) return matchSimilarity(catalogs, options);
+    return matchTranslation(catalogs, options);
 }
 
 PreparedRegistrationReference Registration::prepareReference(ImageBuffer&& image, const RegistrationOptions& options,

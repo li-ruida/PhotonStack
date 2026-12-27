@@ -1,4 +1,5 @@
 #include "photonstack/DeepSkyRecipe.hpp"
+#include "PhotonWorkflow.h"
 
 #include <algorithm>
 #include <charconv>
@@ -332,6 +333,17 @@ DeepSkyRecipe DeepSkyRecipe::parse(const std::string& text, const std::filesyste
     if (!o.stack.frameWeights.empty() && o.stack.frameWeights.size() != recipe.inputs.size()) throw std::invalid_argument("One weight is required per input");
     if (!o.quality.overrides.empty() && o.quality.overrides.size() != recipe.inputs.size()) throw std::invalid_argument("One selection override is required per input");
     return recipe;
+}
+
+std::string DeepSkyRecipe::measurementParameters(DeepSkyWorkflowOptions options) {
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    for (const auto& binding : fields(options)) {
+        const auto& key = binding.field.key;
+        if (ps_workflow_field_in_checkpoint(key.data(), key.size()))
+            out << key << ' ' << std::quoted(binding.get()) << '\n';
+    }
+    return out.str();
 }
 
 std::string DeepSkyRecipe::serialize() const {

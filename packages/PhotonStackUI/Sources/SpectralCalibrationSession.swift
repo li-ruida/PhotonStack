@@ -166,7 +166,7 @@ private struct VerifiedGaiaCatalog: Sendable {
     }
     func open(_ folder: URL) async throws {
         guard !busy else { throw ProcessingServiceError.invalidArguments("Spectral calibration is busy.") }; busy = true; defer { busy = false }
-        let response = try await service.runCLI(arguments: ["spcc-inspect", "--recipe", folder.appendingPathComponent("recipe.txt").path])
+        let response = try await service.execute(.inspect(.spectral, directory: folder))
         let value = try await decode(response.standardOutput, directory: folder), rendered = try images(folder, report: value)
         source = URL(fileURLWithPath: value.source).resolvingSymlinksInPath(); settings = value.options; report = value; output = folder
         profile = folder.appendingPathComponent("profile.txt").resolvingSymlinksInPath(); catalog = folder.appendingPathComponent("catalog.txt").resolvingSymlinksInPath()
@@ -180,8 +180,9 @@ private struct VerifiedGaiaCatalog: Sendable {
     func save(to folder: URL) async throws -> URL? {
         guard !busy, isCurrent, let output, let report, !FileManager.default.fileExists(atPath: folder.path) else { throw ProcessingServiceError.invalidArguments("Update the spectral review and choose a new output directory.") }
         busy = true; defer { busy = false }
-        let response = try await service.runCLI(arguments: ["spcc-replay", "--recipe", output.appendingPathComponent("recipe.txt").path,
-                                                           "--expected-sha", report.sourceSHA, "--output-dir", folder.path])
+        let response = try await service.execute(
+            .replay(.spectral(expectedSHA: report.sourceSHA), directory: output, output: folder)
+        )
         let value = try await decode(response.standardOutput, directory: folder)
         guard value.source == report.source, value.sourceSHA == report.sourceSHA, value.options == report.options,
               value.profile.sha == report.profile.sha, value.catalog.sha == report.catalog.sha, value.fit.valid == report.fit.valid else {

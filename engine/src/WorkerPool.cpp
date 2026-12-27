@@ -8,36 +8,8 @@
 #include <mutex>
 #include <thread>
 #include <vector>
-#ifdef __APPLE__
-#include <sys/sysctl.h>
-#endif
 
 namespace photonstack::detail {
-const WorkerTopology& workerTopology() {
-    static const WorkerTopology topology = [] {
-        WorkerTopology result;
-        result.logical = std::max(1u, std::thread::hardware_concurrency());
-        result.physical = result.logical;
-#ifdef __APPLE__
-        const auto query = [](const char* name, unsigned fallback) {
-            unsigned value = 0;
-            auto size = sizeof(value);
-            return sysctlbyname(name, &value, &size, nullptr, 0) == 0 && value ? value : fallback;
-        };
-        result.logical = query("hw.logicalcpu", result.logical);
-        result.physical = query("hw.physicalcpu", result.physical);
-        const auto levels = query("hw.nperflevels", 1);
-        if (levels > 1) {
-            result.performanceLevel0Physical = query("hw.perflevel0.physicalcpu", 0);
-            if (result.performanceLevel0Physical && result.performanceLevel0Physical <= result.physical)
-                result.otherPerformancePhysical = result.physical - result.performanceLevel0Physical;
-        }
-#endif
-        return result;
-    }();
-    return topology;
-}
-
 namespace {
 // One stack-owned completion group replaces each worker's packaged_task,
 // shared_ptr and future. It outlives every callback, including on failure.

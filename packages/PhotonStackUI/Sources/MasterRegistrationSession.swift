@@ -42,7 +42,7 @@ struct MasterRegistrationReport: Decodable {
             masters.allSatisfy { !$0.name.isEmpty && $0.path.hasPrefix("/") }
     }
     private func inspect(_ directory: URL, using service: any ProcessingService) async throws -> MasterRegistrationReport {
-        let result = try await service.runCLI(arguments: ["channel-registration-inspect", "--recipe", directory.appendingPathComponent("recipe.txt").path])
+        let result = try await service.execute(.inspect(.registration, directory: directory))
         try Task.checkCancellation()
         let decoded = try JSONDecoder().decode(MasterRegistrationReport.self, from: Data(result.standardOutput.utf8))
         guard decoded.isValid, URL(fileURLWithPath: decoded.directory).standardizedFileURL == directory.standardizedFileURL else {
@@ -63,9 +63,10 @@ struct MasterRegistrationReport: Decodable {
         guard canRegister(masters) else { throw ProcessingServiceError.invalidArguments("Choose named mono masters before registration.") }
         try await ChannelCompositionSession.verifyBatchInputs(masters)
         guard composition.masters == masters else { throw CancellationError() }
-        var args = ["channel-register", "--mode", mode.rawValue, "--reference", referenceName(in: masters), "--output-dir", output.path]
-        for master in masters { args += ["--input", master.name + "=" + master.path] }
-        _ = try await service.runCLI(arguments: args)
+        _ = try await service.execute(
+            .register(mode: mode.rawValue, reference: referenceName(in: masters),
+                      masters: masters.map(\.binding), output: output)
+        )
         try await ChannelCompositionSession.verifyBatchInputs(masters)
         guard composition.masters == masters else { throw CancellationError() }
         try Task.checkCancellation()
@@ -73,7 +74,9 @@ struct MasterRegistrationReport: Decodable {
     }
     func replay(output: URL, into composition: ChannelCompositionSession, using service: any ProcessingService) async throws -> URL {
         guard let report else { throw ProcessingServiceError.invalidArguments("Open a registration recipe first.") }
-        _ = try await service.runCLI(arguments: ["channel-registration-replay", "--recipe", URL(fileURLWithPath: report.directory).appendingPathComponent("recipe.txt").path, "--output-dir", output.path])
+        _ = try await service.execute(
+            .replay(.registration, directory: URL(fileURLWithPath: report.directory), output: output)
+        )
         try Task.checkCancellation()
         return try await open(output, into: composition, using: service)
     }

@@ -3,6 +3,7 @@
 #include "photonstack/ChannelAlignment.hpp"
 
 #include <filesystem>
+#include <span>
 #include <functional>
 #include <string>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "photonstack/Stacker.hpp"
 #include "photonstack/MasterFrameBuilder.hpp"
 #include "photonstack/Calibrator.hpp"
+#include "photonstack/DeepSkyExecutionPlan.hpp"
 
 namespace photonstack {
 
@@ -22,6 +24,13 @@ enum class DeepSkyNoiseModel { Scene, IndependentLuminance };
 // Execution preference, independent of recipe identity and saved analyses.
 inline constexpr std::size_t defaultDeepSkyLights = 5000;
 inline constexpr std::size_t maximumDeepSkyLights = 10000;
+
+// Optional one-shot host memory. No handles or pixels enter a saved recipe.
+struct RawReviewMemory {
+    virtual ~RawReviewMemory() = default;
+    virtual std::span<unsigned char> map(std::size_t limit, bool writing) = 0;
+    virtual void release() = 0;
+};
 
 struct DeepSkyWorkflowOptions {
     StackOptions stack;
@@ -36,6 +45,7 @@ struct DeepSkyWorkflowOptions {
     // Optional previous analysis cache; invalid/incompatible caches fall back.
     // Supported cold runs publish a new cache in their own output directory.
     std::filesystem::path analysisCache;
+    RawReviewMemory* reviewMemory = nullptr;
     // Execution limit for frame measurement and alignment. Zero selects a budget from
     // hardware and FITS geometry; one forces serial scheduling. Not a recipe field.
     std::size_t analysisWorkers = 0;
@@ -129,6 +139,7 @@ struct DeepSkyWorkflowResult {
     ChannelAlignmentResult channelAlignment;
     AstroDevelopResult development;
     std::string errorCode, message;
+    DeepSkyExecutionPlan plan;
 };
 
 // Fraction is an overall phase-weighted indicator, not a time estimate. Step

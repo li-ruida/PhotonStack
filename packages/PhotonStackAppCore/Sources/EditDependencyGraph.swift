@@ -46,7 +46,7 @@ public struct EditDependencyGraph: Sendable {
         var identities: [String: String] = [:]
         func identity(_ path: String) -> String {
             if let existing = identities[path] { return existing }
-            let resolved = PhotonStackProject.assetIdentityPath(for: URL(fileURLWithPath: path))
+            let resolved = ProjectResourcePath.identity(path) ?? path
             identities[path] = resolved
             return resolved
         }
@@ -60,11 +60,11 @@ public struct EditDependencyGraph: Sendable {
             var inputs: [Int] = []
             if operation.kind == .rawDecode, let id = parameters["assetID"].flatMap(UUID.init(uuidString:)),
                let url = assetURLs[id] {
-                if duplicateAssets.contains(id) { invalid.insert(index) }
+                if duplicateAssets.contains(id) || ProjectResourcePath.isForeign(url) { invalid.insert(index) }
                 roots[index] = url
             } else if operation.isFITSReviewCopy {
-                if let path = parameters["input"], path.hasPrefix("/") {
-                    roots[index] = URL(fileURLWithPath: path)
+                if let path = parameters["input"], path.hasPrefix("/"), let local = ProjectResourcePath.localInput(path) {
+                    roots[index] = local
                 } else {
                     invalid.insert(index)
                 }
@@ -72,25 +72,20 @@ public struct EditDependencyGraph: Sendable {
                 let key = identity(path)
                 if ambiguous.contains(key) { invalid.insert(index) }
                 if let producer = producers[key] { inputs.append(producer) }
-                else { roots[index] = URL(fileURLWithPath: path) }
+                else if let local = ProjectResourcePath.localInput(path) { roots[index] = local }
+                else { invalid.insert(index) }
             } else if index > 0 {
                 inputs.append(index - 1)
             } else {
-                roots[index] = fallback
+                roots[index] = fallback.flatMap { ProjectResourcePath.isForeign($0) ? nil : $0 }
             }
-            if let output = parameters["output"], output.hasPrefix("/") {
+            if let output = parameters["output"], output.hasPrefix("/") || ProjectResourcePath(output) != nil {
                 let key = identity(output)
                 if producers.updateValue(index, forKey: key) != nil { ambiguous.insert(key) }
             }
-            var fields = [roots[index]?.path ?? ""]
-            if operation.isEnabled {
-                for key in parameters.keys.sorted() where key != "input" && key != "output" && key != "previewOutput" {
-                    fields.append(key)
-                    fields.append(parameters[key]!)
-                }
-            }
-            nodes.append(.init(index, operation: operation.isEnabled ? operation.kind.rawValue : "bypass",
-                               inputs: inputs, fields: fields))
+            let definition = operation.definition
+            nodes.append(.init(index, operation: operation.isEnabled ? definition.identifier : "bypass",
+                               inputs: inputs, fields: definition.dependencyFields(root: roots[index]?.path ?? "")))
         }
         self.operations = operations
         self.roots = roots

@@ -383,6 +383,65 @@ extension PhotonStackWorkspaceModel {
         return paths.map { URL(fileURLWithPath: $0) }
     }
 
+    /// Transfer the same weight map used by native export. Layer invert,
+    /// density and feather remain separate settings in the project.
+    func exportLayerMask(_ layerID: ProcessingLayer.ID,
+                         choose: @escaping @MainActor (WorkspaceExportFormat) -> URL?) async {
+        let chinese = language == .simplifiedChinese
+        await runLocalJob(title: chinese ? "导出图层蒙版" : "Export Layer Mask", kind: .export) {
+            guard let layer = self.project.layers.first(where: { $0.id == layerID && $0.kind != .mask }),
+                  let maskID = layer.maskArtifactID,
+                  let url = self.layerMaskArtifact(layerID)?.previewURL,
+                  let session = MaskBrushSession(model: self, layerID: layerID, maskURL: url) else {
+                throw MaskEditingError.cannotReadMask
+            }
+            let generation = self.projectChangeGeneration
+            let context = FullResolutionLayerReplayContext()
+            let resolved = try await self.fullResolutionInput(for: layer, context: context)
+            let input = try await self.fullResolutionCompositingInput(resolved, context: context)
+            let mask = try await self.fullResolutionMaskInput(for: maskID, layer: layer, layerInput: input, context: context)
+            guard let version = FileVersionStamp(mask.path, followSymlinks: false),
+                  let image = CGImageSourceCreateWithURL(mask as CFURL, nil),
+                  let type = CGImageSourceGetType(image) as String? else { throw MaskEditingError.cannotReadMask }
+            let format: WorkspaceExportFormat
+            switch type {
+            case "public.png": format = .png
+            case "public.tiff": format = .tiff
+            case "public.jpeg": format = .jpeg
+            default: throw MaskEditingError.cannotReadMask
+            }
+            try Task.checkCancellation()
+            guard let output = choose(format) else { throw CancellationError() }
+            guard output.isFileURL, AssetKind.detect(from: output) == AssetKind.detect(from: mask) else {
+                throw MaskEditingError.cannotRenderMask
+            }
+            try await self.validateExportDestinationInBackground(output, additionalSource: mask)
+            let stage = output.deletingLastPathComponent().appendingPathComponent(".photonstack-mask-\(UUID())")
+            try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: stage) }
+            let copy = stage.appendingPathComponent("mask")
+            let stamp = try await Task.detached(priority: .userInitiated) {
+                let manager = FileManager.default
+                try manager.copyItem(at: mask, to: copy)
+                guard let stamp = FileVersionStamp(copy.path, followSymlinks: false),
+                      manager.contentsEqual(atPath: mask.path, andPath: copy.path) else {
+                    throw MaskEditingError.cannotRenderMask
+                }
+                return stamp
+            }.value
+            try Task.checkCancellation()
+            guard generation == self.projectChangeGeneration, session.matches(self),
+                  FileVersionStamp(mask.path, followSymlinks: false) == version,
+                  FileVersionStamp(copy.path, followSymlinks: false) == stamp else {
+                throw MaskEditingError.cannotRenderMask
+            }
+            guard renamex_np(copy.path, output.path, UInt32(RENAME_EXCL)) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            return (chinese ? "已导出图层蒙版  " : "Exported layer mask  ") + output.path
+        }
+    }
+
     public func exportProductManifest(to output: URL) async {
         await runLocalJob(title: "Export Product Manifest", kind: .export) {
             try self.validateExportDestination(output)

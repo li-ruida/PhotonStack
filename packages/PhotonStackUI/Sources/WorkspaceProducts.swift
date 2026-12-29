@@ -548,6 +548,21 @@ private struct ProcessingLayerRow: View {
                         Menu {
                             if model.layerMaskArtifact(layer.id) != nil {
                                 Button {
+                                    Task { @MainActor in
+                                        await model.exportLayerMask(layer.id) { format in
+                                            NativeFilePanels.exportImageURL(
+                                                message: model.language == .simplifiedChinese
+                                                    ? "另存合成使用的原始蒙版。反相、浓度和羽化另行应用。请选择新文件名。"
+                                                    : "Save the mask before inversion, density and feather. Choose a new file name.",
+                                                format: format, baseName: "PhotonStack-mask")
+                                        }
+                                    }
+                                } label: {
+                                    Label(model.language == .simplifiedChinese ? "导出图层蒙版…" : "Export Layer Mask…",
+                                          systemImage: "square.and.arrow.up")
+                                }
+                                .disabled(!isWorkspaceSourceAvailable || !model.canModifyWorkspaceProducts)
+                                Button {
                                     model.setLayerMask(layer.id, artifactID: nil)
                                 } label: {
                                     Label(model.localized(.detachLayerMask), systemImage: "xmark.circle")

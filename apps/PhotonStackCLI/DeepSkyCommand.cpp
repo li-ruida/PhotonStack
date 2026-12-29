@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <ctime>
 #include <thread>
 #include <filesystem>
@@ -17,6 +18,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -180,6 +182,19 @@ std::string report(const DeepSkyWorkflowResult& r, const DeepSkyRecipe& recipe, 
             << ",\"nearBlackPixels\":" << r.development.nearBlackPixels
             << ",\"nearWhitePixels\":" << r.development.nearWhitePixels << '}';
     } else out << "null";
+    if (r.coverageDiagnostics) {
+        const auto& c = *r.coverageDiagnostics;
+        const auto precision = out.precision(std::numeric_limits<double>::max_digits10);
+        out << ",\"coverageDiagnostics\":{\"width\":" << c.width << ",\"height\":" << c.height
+            << ",\"candidateWidth\":" << c.candidateWidth << ",\"candidateHeight\":" << c.candidateHeight
+            << ",\"incompletePixels\":" << c.incompletePixels << ",\"roundedToFullPixels\":" << c.roundedToFullPixels
+            << ",\"belowThresholdPixels\":" << c.belowThresholdPixels << ",\"threshold\":" << c.threshold
+            << ",\"minimumCoverage\":";
+        if (std::isfinite(c.minimumCoverage)) out << c.minimumCoverage;
+        else out << "null";
+        out << '}';
+        out.precision(precision);
+    }
     out << ",\"frames\":[";
     for (std::size_t i = 0; i < r.frames.size(); ++i) {
         const auto& f = r.frames[i]; const auto& a = f.assessment;

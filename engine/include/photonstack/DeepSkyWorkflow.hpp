@@ -2,7 +2,9 @@
 #include "photonstack/MultiscaleDenoiser.hpp"
 #include "photonstack/ChannelAlignment.hpp"
 
+#include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <functional>
 #include <string>
@@ -115,6 +117,14 @@ struct DeepSkyFrameReport {
     std::uint64_t rejectedLowSamples = 0, rejectedHighSamples = 0, comparedSamples = 0;
 };
 
+// Measurements on the linear stack before cropping. The candidate rectangle
+// precedes the user inset and is available even when the crop is too small.
+struct DeepSkyCoverageDiagnostics {
+    std::uint32_t width = 0, height = 0, candidateWidth = 0, candidateHeight = 0;
+    std::uint64_t incompletePixels = 0, roundedToFullPixels = 0, belowThresholdPixels = 0;
+    double minimumCoverage = 1, threshold = 1;
+};
+
 struct DeepSkyWorkflowResult {
     bool ok = false;
     bool masterReused = false;
@@ -140,6 +150,7 @@ struct DeepSkyWorkflowResult {
     AstroDevelopResult development;
     std::string errorCode, message;
     DeepSkyExecutionPlan plan;
+    std::optional<DeepSkyCoverageDiagnostics> coverageDiagnostics;
 };
 
 // Fraction is an overall phase-weighted indicator, not a time estimate. Step

@@ -3,12 +3,14 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from queue import SimpleQueue
-import tempfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from uuid import uuid4
 
-from worker import Worker, bundled_worker, quoted
+from worker import RunFailure, Worker, bundled_worker, coverage_note, quoted
+from project import Project, matches_inputs
+from project_files import native, reference
+from project_panel import ProjectPanel, validate_locations
 
 
 class Workspace:
@@ -28,9 +30,10 @@ class Workspace:
         root.minsize(930, 620)
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.report_callback_exception = self.error
+        self.buttons = []
+        self.documents = ProjectPanel(self)
         toolbar = ttk.Frame(root, padding=10)
         toolbar.pack(fill="x")
-        self.buttons = []
         for text, command in (("选择亮场", self.choose), ("打开配方", self.open_recipe),
                               ("另存配方", self.save_recipe), ("预检", lambda: self.run("preflight")),
                               ("分析", lambda: self.run("analyze")), ("堆栈", lambda: self.run("stack")),
@@ -66,11 +69,15 @@ class Workspace:
         show = ttk.Button(row, text="查看小图", command=self.thumbnail)
         show.pack(side="right")
         self.buttons.append(show)
+        for title, decision in (("自动", "auto"), ("保留", "keep"), ("排除", "reject"), ("参考帧", "reference")):
+            button = ttk.Button(row, text=title, width=5, command=lambda choice=decision: self.decide(choice))
+            button.pack(side="right")
+            self.buttons.append(button)
         table = ttk.Frame(left)
         table.pack(fill="x")
-        self.frames = ttk.Treeview(table, columns=("input", "decision", "stars", "fwhm"),
+        self.frames = ttk.Treeview(table, columns=("input", "manual", "decision", "stars", "fwhm"),
                                    show="headings", selectmode="browse", height=8)
-        for col, title, width in (("input", "亮场", 225), ("decision", "筛选", 64),
+        for col, title, width in (("input", "亮场", 195), ("manual", "标记", 68), ("decision", "上次结果", 78),
                                   ("stars", "星点", 64), ("fwhm", "FWHM", 70)):
             self.frames.heading(col, text=title)
             self.frames.column(col, width=width, minwidth=42, stretch=col == "input")
@@ -80,6 +87,9 @@ class Workspace:
         self.frames.pack(fill="x", expand=True)
         self.frames.bind("<<TreeviewSelect>>", self.frame_details)
         self.frames.bind("<Double-1>", lambda _: self.thumbnail())
+        self.marks = []
+        for key in ("registration.reference", "selection.overrides"):
+            self.values[key].trace_add("write", self.update_marks)
         ttk.Label(left, textvariable=self.details, wraplength=490).pack(anchor="w", pady=5)
         groups = list(dict.fromkeys(f["group"] for f in worker.schema["fields"]))
         names = dict(calibration="校准", decode="解码", registration="配准", selection="筛片",
@@ -100,6 +110,12 @@ class Workspace:
         self.edit_group(groups[0])
 
     def error(self, _, error, traceback):
+        if isinstance(error, RunFailure):
+            report = error.report
+            if matches_inputs(report, self.inputs):
+                self.report = report
+                self.refresh(keep=True)
+                self.status.set("处理未完成，请复核逐帧结果。")
         messagebox.showerror("PhotonStack", str(error)[:1500], parent=self.root)
 
     def edit_group(self, group):
@@ -140,9 +156,16 @@ class Workspace:
     def load(self, paths, settings):
         if set(settings) != self.values.keys():
             raise ValueError("配方字段与引擎不匹配")
+        project = Project(paths)
         for key, value in settings.items():
             self.values[key].set(value)
-        self.inputs, self.report, self.cache = list(paths), {}, None
+        self.documents.project = project
+        self.documents.saved = dict(settings)
+        self.documents.refresh([])
+        self.reset_frames(project.inputs)
+
+    def reset_frames(self, paths):
+        self.inputs, self.report, self.cache = list(map(str, paths)), {}, None
         self.preview = self.preview_source = None
         self.draw()
         self.refresh()
@@ -150,7 +173,7 @@ class Workspace:
 
     def choose(self):
         paths = filedialog.askopenfilenames(title="选择本批次的全部亮场", parent=self.root)
-        if paths:
+        if paths and self.documents.can_replace():
             settings = self.values_now()
             for key in ("registration.reference", "selection.overrides", "stack.weights"):
                 settings[key] = self.worker.defaults[key]
@@ -158,28 +181,67 @@ class Workspace:
 
     def open_recipe(self):
         path = filedialog.askopenfilename(title="打开深空配方", parent=self.root)
-        if path:
+        if path and self.documents.can_replace():
             data = self.worker.inspect(path)
             self.load(data["inputs"], data["values"])
 
     def save_recipe(self):
         path = filedialog.asksaveasfilename(title="另存为新配方", defaultextension=".txt", parent=self.root)
         if path:
+            validate_locations(self.values_now(), self.inputs)
             self.worker.export(path, self.values_now(), self.inputs)
             self.status.set(f"已保存配方   {path}")
 
-    def refresh(self):
+    def decide(self, choice):
+        selected = self.frames.selection()
+        if not selected or self.busy:
+            return
+        index = int(selected[0])
+        if choice == "reference":
+            option = self.values["registration.reference"]
+            option.set("-1" if option.get() == selected[0] else selected[0])
+        else:
+            option = self.values["selection.overrides"]
+            decisions = option.get().split(",") if option.get() else ["auto"] * len(self.inputs)
+            if len(decisions) != len(self.inputs):
+                raise ValueError("筛选标记数量与亮场不一致")
+            decisions[index] = choice
+            option.set(",".join(decisions) if set(decisions) != {"auto"} else "")
+        self.status.set("标记已更改，下一次分析或堆栈时生效。")
+
+    def current_marks(self):
+        decisions = self.values["selection.overrides"].get().split(",")
+        ref = self.values["registration.reference"].get()
+        names = {"keep": "保留", "reject": "排除"}
+        return [("★ " if ref == str(i) else "") +
+                names.get(decisions[i] if i < len(decisions) else "", "自动") for i in range(len(self.inputs))]
+
+    def update_marks(self, *_):
+        # One source of truth for toolbar actions and direct recipe field edits.
+        # Keep row identities, the scroll position, and the last analysis intact.
+        current = self.current_marks()
+        for i, (old, new) in enumerate(zip(self.marks, current)):
+            if old != new:
+                self.frames.set(str(i), "manual", new)
+        self.marks = current
+
+    def refresh(self, keep=False):
+        selected = self.frames.selection()
+        active = selected[0] if keep and selected else "0"
         self.frames.delete(*self.frames.get_children())
         self.count.configure(text=f"{len(self.inputs)} 张亮场")
         self.details.set("")
         records = {r["index"]: r for r in self.report.get("frames", [])}
+        self.records = records
+        self.marks = self.current_marks()
         for i, path in enumerate(self.inputs):
             frame = records.get(i)
             status = ("入选" if frame["selected"] else "排除") if frame else "—"
             self.frames.insert("", "end", iid=str(i), values=(
-                Path(path).name, status, frame["starCount"] if frame else "—", frame["fwhm"] if frame else "—"))
+                reference(path).name, self.marks[i], status, frame["starCount"] if frame else "—", frame["fwhm"] if frame else "—"))
         if self.inputs:
-            self.frames.selection_set("0")
+            self.frames.selection_set(active)
+            self.frames.see(active)
 
     def frame_details(self, *_):
         selected = self.frames.selection()
@@ -191,7 +253,7 @@ class Workspace:
             self.draw()
             if not self.busy:
                 self.status.set("双击文件名查看预览。")
-        frame = next((r for r in self.report.get("frames", []) if r["index"] == i), {})
+        frame = self.records.get(i, {})
         self.details.set("  ·  ".join([self.inputs[i], *frame.get("reasons", []), *frame.get("warnings", [])]))
 
     def draw(self):
@@ -207,17 +269,13 @@ class Workspace:
         selected = self.frames.selection()
         if self.busy or not selected:
             return
-        source = self.inputs[int(selected[0])]
+        self.show_preview(self.inputs[int(selected[0])])
+
+    def show_preview(self, source):
+        selected = self.frames.selection()
+        path = native(source)
         self.preview = self.preview_source = None
         self.draw()
-
-        def render():
-            with tempfile.TemporaryDirectory() as folder:
-                path = Path(folder) / "preview.png"
-                info = self.worker.query("inspect", source)
-                width = max(1, min(500, int(360 * info["width"] / info["height"]), info["width"]))
-                self.worker.query("preview", "--input", source, "--width", str(width), "--output", path)
-                return path.read_bytes()
 
         def display(data):
             if self.frames.selection() != selected:
@@ -228,11 +286,13 @@ class Workspace:
             self.draw()
             self.status.set(f"快速预览   {Path(source).name}    ·    仅供浏览，未应用堆栈参数")
 
-        self.submit(render, display, False)
+        self.submit(lambda: self.worker.thumbnail(path, 500, 360), display, False)
 
     def run(self, action):
         if not self.inputs and action != "finish":
             raise ValueError("请先选择亮场或打开配方。")
+        if action != "finish":
+            validate_locations(self.values_now(), self.inputs)
         master = None
         if action == "finish":
             master = filedialog.askopenfilename(title="选择线性 RGB 主片", parent=self.root)
@@ -246,16 +306,23 @@ class Workspace:
 
         def complete(report):
             if action == "preflight":
-                self.status.set(f"预检   {report['lightCount']} 帧   ·   预计需要 {report['plannedDiskBytes'] / 2**30:.2f} GiB")
+                size = report.get("plannedDiskBytes")
+                estimate = "无法估算磁盘需求" if size is None else f"预计需要 {size / 2**30:.2f} GiB"
+                self.status.set(f"预检   {report['lightCount']} 帧   ·   {estimate}")
                 if report["issues"]:
-                    messagebox.showwarning("预检", "\n".join(map(str, report["issues"])), parent=self.root)
+                    issues = [f"{item['message']}  {item['path']}" for item in report["issues"]]
+                    messagebox.showwarning("预检", "\n".join(issues), parent=self.root)
                 return
             if action != "finish":
                 self.report = report
-                self.refresh()
+                self.refresh(keep=True)
                 self.cache = report.get("analysisCache") or None
+            if action in ("stack", "finish"):
+                self.documents.project.add_run(report, target)
+                self.documents.refresh()
+            self.documents.project.dirty = True
             label = "处理完成" if action == "finish" else f"入选 {report['selectedCount']} / {report['inputCount']} 帧"
-            self.status.set(f"{label}    ·    {target}")
+            self.status.set("    ·    ".join(filter(None, (label, coverage_note(report), str(target)))))
 
         self.submit(lambda: self.worker.run(action, values, self.inputs, target, backend, self.events.put,
                                             cache=self.cache, master=master), complete, action != "preflight")
@@ -297,6 +364,8 @@ class Workspace:
     def close(self):
         if self.busy:
             messagebox.showinfo("PhotonStack", "请等待当前任务完成。若已暂停，请先点击继续。", parent=self.root)
+            return
+        if not self.documents.can_replace():
             return
         self.jobs.shutdown()
         self.root.destroy()

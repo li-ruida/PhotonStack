@@ -20,7 +20,9 @@ std::optional<float> weightedSampleQuantile(std::vector<Sample>& samples, double
     const auto less = [](const auto& a, const auto& b) { return a.value < b.value; };
     const auto interpolate = [&](float a, float b, double lo, double hi) {
         if (a == b || hi <= lo) return b;
-        return float(double(a) + (double(b) - a) * std::clamp((q - lo) / (hi - lo), 0., 1.));
+        // Keep a single rounding for the multiply-add even when FP contraction is disabled.
+        const double lower = a;
+        return float(std::fma(double(b) - lower, std::clamp((q - lo) / (hi - lo), 0., 1.), lower));
     };
     const auto n = samples.size();
     const auto w = samples.front().weight;

@@ -1,3 +1,4 @@
+#include "../../engine/src/WeightedQuantile.hpp"
 #include "photonstack/Platform/ExclusiveRename.hpp"
 #include "photonstack/GeneralizedStretch.hpp"
 #include "photonstack/Histogram.hpp"
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <fstream>
 #include <stdexcept>
+#include <vector>
 
 using namespace photonstack;
 namespace fs = std::filesystem;
@@ -60,6 +62,12 @@ int main() {
     GeneralizedStretchOptions stretch;
     stretch.logStretch = 0;
     require(GeneralizedStretchCurve(stretch).evaluate(.25) == .25, "identity stretch");
+
+    // With two samples the weighted median is (a + 65535*b) / 65536.
+    // Rounding the interpolation product separately loses the entire residual.
+    struct Sample { float value, weight; };
+    std::vector<Sample> weighted{{-0x1.fffdfeP-1F, 1.F}, {0x1.fffffeP-17F, 65535.F}};
+    require(detail::weightedSampleQuantile(weighted, .5) == 0x1p-56F, "weighted median cancellation");
 
     const auto root = fs::temp_directory_path() /
         ("photonstack-portable-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));

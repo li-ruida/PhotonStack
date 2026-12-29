@@ -39,6 +39,38 @@ def call(*args):
     return subprocess.run([CLI,*map(str,args)],capture_output=True)
 
 class Layers(unittest.TestCase):
+    def test_copied_windows_manifest_preserves_product_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tiff(root / "source.tiff", 8, 6, [20000, 15000, 10000] * 48)
+            tiff(root / "removed.tiff", 8, 6, [5000, 8000, 11000] * 48)
+            layers = root / "layers"
+            split = call("star-layers", "split", "--input", root / "source.tiff",
+                         "--starless", root / "removed.tiff", "--output-dir", layers)
+            self.assertEqual(split.returncode, 0, split.stderr)
+            manifest = layers / "layers.txt"
+            data = manifest.read_bytes()
+            self.assertNotIn(b"\r", data)
+
+            def render(name):
+                return call("star-layers", "render", "--layers", layers, "--output-dir", root / name)
+
+            self.assertEqual(render("lf").returncode, 0)
+            windows = data.replace(b"\n", b"\r\n")
+            manifest.write_bytes(windows)
+            self.assertEqual(render("crlf").returncode, 0)
+            self.assertEqual(manifest.read_bytes(), windows)
+            self.assertEqual((root / "lf/combined.fits").read_bytes(), (root / "crlf/combined.fits").read_bytes())
+            manifest.write_bytes(windows.replace(b"\r\n", b"\r\r\n", 1))
+            self.assertNotEqual(render("double-cr").returncode, 0)
+            manifest.write_bytes(windows.replace(b"\r\n", b"\r\n ", 1))
+            self.assertNotEqual(render("padded-hash").returncode, 0)
+            manifest.write_bytes(windows)
+            with (layers / "stars.fits").open("ab") as out:
+                out.write(b"changed")
+            self.assertNotEqual(render("changed").returncode, 0)
+            self.assertFalse((root / "changed").exists())
+
     def test_split_linear_roundtrip_and_recipe(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)

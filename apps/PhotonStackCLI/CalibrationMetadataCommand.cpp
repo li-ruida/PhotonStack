@@ -1,5 +1,6 @@
 #include "CalibrationMetadataCommand.hpp"
 #include "ChannelRecipe.hpp"
+#include "ManifestLine.hpp"
 #include "photonstack/CalibrationMetadata.hpp"
 #include "photonstack/AstrometricValidation.hpp"
 #include "photonstack/FitsCodec.hpp"
@@ -138,12 +139,12 @@ void plan(std::ostream& out, const std::vector<std::string>& args) {
     if (!std::filesystem::is_regular_file(manifest) || std::filesystem::file_size(manifest) > 1024 * 1024)
         throw std::invalid_argument("Calibration manifest must be a regular file of at most 1 MiB");
     const auto manifestSHA = fileSHA256(manifest);
-    std::ifstream stream(manifest);
+    std::ifstream stream(manifest, std::ios::binary);
     std::string line, token;
-    if (!std::getline(stream, line) || line != "PhotonStack-CalibrationPlan-1")
+    if (!readManifestLine(stream, line) || line != "PhotonStack-CalibrationPlan-1")
         throw std::invalid_argument("Invalid calibration manifest version");
     double tolerance = 1;
-    if (!std::getline(stream, line))
+    if (!readManifestLine(stream, line))
         throw std::invalid_argument("Missing temperature tolerance");
     std::istringstream settings(line);
     if (!(settings >> token >> tolerance) || token != "temperature-tolerance" || (settings >> token) ||
@@ -156,7 +157,7 @@ void plan(std::ostream& out, const std::vector<std::string>& args) {
     };
     std::vector<Record> records;
     std::size_t lightCount = 0, masterCount = 0;
-    while (std::getline(stream, line)) {
+    while (readManifestLine(stream, line)) {
         if (line.empty())
             continue;
         std::istringstream in(line);

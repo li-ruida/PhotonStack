@@ -60,6 +60,16 @@ struct DeepSkyResultReviewView: View {
                     .font(.caption).fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("deep-sky.quality.source-summary")
             }
+            if let c = report.coverageDiagnostics, c.belowThresholdPixels > 0 {
+                let original = "\(c.width) × \(c.height)"
+                let candidate = "\(c.candidateWidth) × \(c.candidateHeight)"
+                let minimum = c.minimumCoverage.map { String($0) } ?? "—"
+                Text(chinese
+                     ? "原画幅 \(original)，内缩前可用矩形 \(candidate)。最低覆盖率 \(minimum)，有 \(c.belowThresholdPixels) 个像素低于裁切阈值。"
+                     : "Original \(original), usable area before inset \(candidate). Minimum coverage \(minimum), with \(c.belowThresholdPixels) pixels below the crop threshold.")
+                    .font(.caption.monospacedDigit()).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("deep-sky.quality.coverage")
+            }
             DisclosureGroup(chinese ? "查看复查提示与显示指标" : "Review cues and display metrics", isExpanded: $expanded) {
                 ScrollView {
                   VStack(alignment: .leading, spacing: 6) {

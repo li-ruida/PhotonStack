@@ -1,5 +1,6 @@
 #include "TimeSeriesCommand.hpp"
 #include "ChannelRecipe.hpp"
+#include "ManifestLine.hpp"
 #include "NewProductDirectory.hpp"
 #include "photonstack/FitsCodec.hpp"
 #include "photonstack/StellarPhotometry.hpp"
@@ -17,9 +18,12 @@ struct Star {std::string name;double x=0,y=0;};
 struct Frame {fs::path path;std::string time,sha;double exposure=0;};
 struct Recipe {std::vector<Star> stars;std::vector<Frame> frames;StellarApertureOptions aperture;double gain=0;unsigned channel=0;std::string channelName="mono",filter;bool aligned=false;};
 Recipe recipe(const fs::path& path){
-    require(fs::is_regular_file(path)&&fs::file_size(path)<=4*1024*1024,"Photometry recipe exceeds 4 MiB");std::ifstream input(path);std::string line;std::getline(input,line);require(line=="PhotonStack-TimeSeries-1","Invalid time-series recipe version");
+    require(fs::is_regular_file(path)&&fs::file_size(path)<=4*1024*1024,"Photometry recipe exceeds 4 MiB");
+    std::ifstream input(path, std::ios::binary);
+    std::string line;
+    require(readManifestLine(input, line) && line == "PhotonStack-TimeSeries-1", "Invalid time-series recipe version");
     Recipe r;std::set<std::string> seen,names,paths;bool target=false;
-    while(std::getline(input,line)){
+    while (readManifestLine(input, line)) {
         if(line.empty())continue;std::istringstream in(line);std::string key;in>>key;
         if(key=="target"||key=="comparison"){
             Star star;require(bool(in>>std::quoted(star.name)>>star.x>>star.y)&&std::isfinite(star.x)&&std::isfinite(star.y)&&star.x>=0&&star.y>=0,"Invalid photometry star coordinates");

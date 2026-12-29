@@ -52,8 +52,16 @@ if(NOT PHOTONSTACK_PORTABLE_ONLY)
 
   find_package(Python3 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
-    add_test(NAME photonstack_desktop_worker COMMAND "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tests/desktop/test_worker.py" "$<TARGET_FILE:photonstack>")
-    set_tests_properties(photonstack_desktop_worker PROPERTIES LABELS cpu-worker TIMEOUT 90)
+    foreach(suite IN ITEMS worker project layers legacy)
+      add_test(NAME photonstack_desktop_${suite} COMMAND "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/tests/desktop/test_${suite}.py" "$<TARGET_FILE:photonstack>")
+      set_tests_properties(photonstack_desktop_${suite} PROPERTIES LABELS cpu-worker TIMEOUT 90)
+    endforeach()
+    add_test(NAME photonstack_coverage_cli COMMAND "${Python3_EXECUTABLE}"
+      "${PROJECT_SOURCE_DIR}/tests/cli/test_coverage.py" "$<TARGET_FILE:photonstack>")
+    set_tests_properties(photonstack_coverage_cli PROPERTIES LABELS cpu-worker TIMEOUT 90)
+    add_test(NAME photonstack_worker_parity COMMAND "${Python3_EXECUTABLE}"
+      "${PROJECT_SOURCE_DIR}/tests/portable/test_worker_parity.py" "$<TARGET_FILE:photonstack>")
+    set_tests_properties(photonstack_worker_parity PROPERTIES LABELS cpu-worker TIMEOUT 90)
   endif()
 endif()

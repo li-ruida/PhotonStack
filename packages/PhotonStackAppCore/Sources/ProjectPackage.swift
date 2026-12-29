@@ -64,9 +64,25 @@ struct ProjectPackage: Codable {
         // their receipts. Unrelated edits often share one scratch directory.
         // A new sibling there must not duplicate every previous revision.
         var bundles = Set<String>()
+        var manifests = Set<URL>()
         func parentPath(_ file: URL) -> String { file.deletingLastPathComponent().standardizedFileURL.path }
         for artifact in project.artifacts where [.stackMaster, .editedImage, .mask, .meteorLayer, .starLayer].contains(artifact.kind) {
             files.formUnion(artifact.outputURLs)
+            // Keep explicitly listed worker manifests next to their scientific
+            // products. Never discover auxiliary files by walking a directory.
+            let companions: Set<String>
+            switch artifact.parameters["productBundle"] {
+            case "star-layers": companions = ["layers.txt", "provenance.txt"]
+            case "star-render": companions = ["recipe.json"]
+            case "channel-compose": companions = ["recipe.txt"]
+            default: companions = []
+            }
+            if !companions.isEmpty {
+                let folders = Set(artifact.outputURLs.filter { AssetKind.detect(from: $0) == .fits }.map(parentPath))
+                manifests.formUnion(artifact.outputURLs.filter {
+                    companions.contains($0.lastPathComponent) && folders.contains(parentPath($0))
+                })
+            }
             if artifact.outputURLs.count > 1 || artifact.kind == .stackMaster {
                 bundles.formUnion(artifact.outputURLs.map(parentPath))
             }
@@ -112,7 +128,7 @@ struct ProjectPackage: Codable {
         files.formUnion(evidence)
         let groups = Dictionary(grouping: files.filter { url in
             guard url.isFileURL, !ProjectResourcePath.isForeign(url), !originals.contains(url.standardizedFileURL.path) else { return false }
-            return evidence.contains(url) || [.fits, .tiff, .png, .jpeg, .heif].contains(AssetKind.detect(from: url)) ||
+            return manifests.contains(url) || evidence.contains(url) || [.fits, .tiff, .png, .jpeg, .heif].contains(AssetKind.detect(from: url)) ||
                 (auxiliary.contains(url.path) && ["txt","json","csv"].contains(url.pathExtension.lowercased()))
         }, by: { url in
             let parent = parentPath(url)

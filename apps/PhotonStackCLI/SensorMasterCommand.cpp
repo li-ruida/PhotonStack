@@ -1,5 +1,6 @@
 #include "SensorMasterCommand.hpp"
 #include "ChannelRecipe.hpp"
+#include "ManifestLine.hpp"
 #include "photonstack/FitsCodec.hpp"
 #include "photonstack/SensorMasterBuilder.hpp"
 #include <chrono>
@@ -44,13 +45,13 @@ std::size_t integer(const std::string& s, std::size_t maximum) {
 Recipe read(const fs::path& path, bool saved) {
     if (fs::file_size(path) > 1024 * 1024)
         throw std::invalid_argument("Sensor manifest exceeds 1 MiB");
-    std::ifstream in(path);
+    std::ifstream in(path, std::ios::binary);
     std::string line;
-    if (!std::getline(in, line) || line != "PhotonStack-SensorMaster-1")
+    if (!readManifestLine(in, line) || line != "PhotonStack-SensorMaster-1")
         throw std::invalid_argument("Invalid sensor manifest version");
     Recipe r;
     std::set<std::string> settings;
-    while (std::getline(in, line)) {
+    while (readManifestLine(in, line)) {
         if (line.empty())
             continue;
         std::istringstream row(line);

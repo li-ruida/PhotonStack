@@ -12,6 +12,8 @@ jobs:
   macos-build-test:
     name: macOS build and test
     runs-on: macos-latest
+    outputs:
+      fits: ${{ steps.parity.outputs.fits }}
 
     steps:
       - name: Checkout
@@ -28,6 +30,10 @@ jobs:
 
       - name: Test
         run: ctest --preset debug
+
+      - name: Record macOS FITS results
+        id: parity
+        run: python3 tests/portable/test_worker_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
 
       - name: Swift workspace, storage and CLI integration
         shell: bash
@@ -71,6 +77,8 @@ jobs:
   cpu-worker:
     name: Full CPU worker (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    outputs:
+      windows_fits: ${{ steps.windows_parity.outputs.fits }}
     strategy:
       fail-fast: false
       matrix:
@@ -123,3 +131,25 @@ jobs:
           python -m pip install 'pyinstaller>=6.12,<7'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tools/scripts/package-windows.py --ucrt64 (Get-Content build/worker/ucrt64.txt)
+      - name: Record FITS results from the relocated Windows package
+        if: runner.os == 'Windows'
+        id: windows_parity
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "PhotonStack FITS"
+          Expand-Archive build/worker/PhotonStack-windows-x64.zip -DestinationPath $dest
+          python tests/portable/test_worker_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
+
+  fits-parity:
+    name: Compare macOS and Windows FITS files
+    needs: [macos-build-test, cpu-worker]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require identical inputs and complete outputs for six stack methods
+        env:
+          MACOS: ${{ needs.macos-build-test.outputs.fits }}
+          WINDOWS: ${{ needs.cpu-worker.outputs.windows_fits }}
+        run: |
+          echo "macOS $MACOS"
+          echo "Windows $WINDOWS"
+          test -n "$MACOS" && test "$MACOS" = "$WINDOWS"

@@ -53,6 +53,8 @@ class Review(unittest.TestCase):
     def test_known_plane_preserves_nebula_signed_range_alpha_and_wcs(self):
         with tempfile.TemporaryDirectory() as t:
             p=Path(t);values,bg,signal,points=fixture(p);before=(p/"source.fits").read_bytes()
+            manifest = p/"samples.txt"
+            manifest.write_bytes(manifest.read_text().replace("\n", "\r\n").encode())
             r=run(p);self.assertEqual(r.returncode,0,r.stderr)
             header,out=load(p/"review/corrected.fits");_,model=load(p/"review/model.fits");_,diff=load(p/"review/difference.fits")
             self.assertEqual(header["CTYPE1"],"'RA---TAN-SIP'")

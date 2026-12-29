@@ -5,6 +5,7 @@
 #include "photonstack/WorkerPool.hpp"
 #include "photonstack/StageProfile.hpp"
 #include <array>
+#include <cmath>
 #include <exception>
 #include <limits>
 #include <numeric>
@@ -53,7 +54,7 @@ float unitMedian(std::vector<float>& samples) {
     const double n = double(samples.size());
     const double before = (double(samples.size() / 2) - .5) / n;
     const double after = (double(samples.size() / 2) + .5) / n;
-    return float(double(lower) + double(*upper - lower) * ((.5 - before) / (after - before)));
+    return float(std::fma(double(*upper - lower), (.5 - before) / (after - before), double(lower)));
 }
 
 struct PixelRejections {
@@ -109,8 +110,8 @@ float robustStackValue(std::vector<WeightedValue>& values, std::vector<WeightedV
                     scale = std::max({mad * 1.4826022185,
                         std::abs(center) * double(std::numeric_limits<float>::epsilon()) * 2, 1.e-6});
                 }
-                const double candidateLow = std::max(low, center - options.sigma.sigmaLow * scale);
-                const double candidateHigh = std::min(high, center + options.sigma.sigmaHigh * scale);
+                const double candidateLow = std::max(low, std::fma(-double(options.sigma.sigmaLow), scale, center));
+                const double candidateHigh = std::min(high, std::fma(double(options.sigma.sigmaHigh), scale, center));
                 scratch.clear();
                 for (const auto& v : retained)
                     if (v.value >= candidateLow && v.value <= candidateHigh) scratch.push_back(v);
@@ -127,12 +128,13 @@ float robustStackValue(std::vector<WeightedValue>& values, std::vector<WeightedV
         const double total = totalValueWeight(values);
         for (const auto& value : values) {
             const double delta = static_cast<double>(value.value) - mean;
-            variance += delta * delta * value.weight;
+            variance = std::fma(delta * delta, double(value.weight), variance);
         }
         variance /= total;
         const float standardDeviation = static_cast<float>(std::sqrt(variance));
-        const float low = mean - options.sigma.sigmaLow * standardDeviation;
-        const float high = mean + options.sigma.sigmaHigh * standardDeviation;
+        // A separately rounded product can exclude a sample exactly at 3 sigma.
+        const float low = std::fma(-options.sigma.sigmaLow, standardDeviation, mean);
+        const float high = std::fma(options.sigma.sigmaHigh, standardDeviation, mean);
         rejections.count(values, low, high);
         double sum = 0.0;
         double acceptedWeight = 0.0;
@@ -163,8 +165,9 @@ float robustStackValue(std::vector<WeightedValue>& values, std::vector<WeightedV
             mad = weightedQuantile(scratch, .5F, indices);
         }
         const float sigma = std::max(1.0e-6F, mad * 1.4826F);
-        const float low = median - options.winsorizedSigma.sigmaLow * sigma;
-        const float high = median + options.winsorizedSigma.sigmaHigh * sigma;
+        // Match Metal's single rounding even on CPUs without native fused instructions.
+        const float low = std::fma(-options.winsorizedSigma.sigmaLow, sigma, median);
+        const float high = std::fma(options.winsorizedSigma.sigmaHigh, sigma, median);
         rejections.count(values, low, high);
         double sum = 0.0;
         const double total = totalValueWeight(values);
@@ -214,7 +217,7 @@ AcceptedVariance acceptedVariance(const std::vector<WeightedValue>& values, cons
     for (const auto& v : values) {
         if (v.value < bounds.lowerBound || v.value > bounds.upperBound) continue;
         result.weight += v.weight;
-        result.squaredNoiseWeight += double(v.weight) * v.weight * variances[v.frame];
+        result.squaredNoiseWeight = std::fma(double(v.weight) * v.weight, variances[v.frame], result.squaredNoiseWeight);
         ++result.count;
     }
     // The mean/std sigma implementation falls back to the full mean if every

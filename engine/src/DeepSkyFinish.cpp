@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace photonstack {
 namespace fs = std::filesystem;
@@ -84,16 +85,40 @@ void detail::workflow::finishImage(ImageBuffer stacked, const fs::path& director
                std::isfinite(o.backgroundDenoiseStrength) && o.backgroundDenoiseStrength >= 0 && o.backgroundDenoiseStrength <= 1,
                "ArgumentInvalid", "Invalid denoise options");
         emit("crop", .86);
+        auto& coverage = result.coverageDiagnostics.emplace();
+        coverage.width = stacked.width;
+        coverage.height = stacked.height;
+        coverage.threshold = o.cropCoverage;
         // Resampling a constant unit mask can round down by one Float32 ULP.
         // A single such interior pixel splits the common-coverage rectangle.
         // Canonicalize only that neighbor on the working copy, leaving the
         // linear master and genuinely fractional coverage untouched.
         if (stacked.channels == 4) {
             const float roundedUnit = std::nextafter(1.0F, 0.0F);
-            for (std::size_t i = 3; i < stacked.pixels.size(); i += 4)
-                if (stacked.pixels[i] == roundedUnit) stacked.pixels[i] = 1.0F;
+            // Count the original coverage in the existing pass. Report the
+            // threshold failures separately, after unit rounding.
+            for (std::size_t i = 3; i < stacked.pixels.size(); i += 4) {
+                const float alpha = stacked.pixels[i];
+                if (alpha == 1.0F) continue;
+                if (!std::isfinite(alpha)) {
+                    coverage.minimumCoverage = std::numeric_limits<double>::quiet_NaN();
+                    ++coverage.incompletePixels;
+                    coverage.belowThresholdPixels += o.cropCoverage > 0;
+                    continue;
+                }
+                coverage.minimumCoverage = std::min(coverage.minimumCoverage, double(alpha));
+                coverage.incompletePixels += alpha < 1.0F;
+                if (alpha == roundedUnit) {
+                    stacked.pixels[i] = 1.0F;
+                    ++coverage.roundedToFullPixels;
+                } else if (o.cropCoverage > 0 && alpha < o.cropCoverage) {
+                    ++coverage.belowThresholdPixels;
+                }
+            }
         }
         auto rectangle = detail::coverageRectangle(stacked, o.cropCoverage);
+        coverage.candidateWidth = rectangle.width;
+        coverage.candidateHeight = rectangle.height;
         ensure(rectangle.width > 2ULL * o.cropInset + 15 && rectangle.height > 2ULL * o.cropInset + 15,
             "CoverageInsufficient", "No sufficiently large common-coverage rectangle; review registration and crop settings");
         rectangle.x += o.cropInset; rectangle.y += o.cropInset;

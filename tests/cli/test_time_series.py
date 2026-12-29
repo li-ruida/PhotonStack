@@ -53,8 +53,13 @@ class TimeSeries(unittest.TestCase):
     def test_recovers_variation_through_transparency_with_timing_noise_and_flags(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);frames=[root/f'f{i}.fits' for i in range(25)];truth=[image(p,i,True) for i,p in enumerate(frames)]
-            hashes=[hashlib.sha256(p.read_bytes()).hexdigest() for p in frames];config=root/'sequence.txt';recipe(config,frames);out=root/'result';run(config,out)
+            hashes=[hashlib.sha256(p.read_bytes()).hexdigest() for p in frames];config=root/'sequence.txt';recipe(config,frames)
+            original = config.read_text().replace('\n', '\r\n').encode()
+            config.write_bytes(original)
+            out=root/'result';run(config,out)
             report=json.loads((out/'report.json').read_text());rows=list(csv.DictReader((out/'lightcurve.csv').read_text().splitlines()));measurements=list(csv.DictReader((out/'measurements.csv').read_text().splitlines()))
+            self.assertEqual(report['recipeSHA256'], hashlib.sha256(original).hexdigest())
+            self.assertEqual((out/'recipe.txt').read_bytes(), original)
             self.assertEqual(hashlib.sha256((out/'report.json').read_bytes()).hexdigest(),(out/'report.sha256').read_text().strip());self.assertEqual(len(report['points']),25);self.assertEqual(report['accepted'],21);self.assertEqual(len(rows),25);self.assertTrue(report['saturationKnown'])
             for i,row in enumerate(rows):
                 self.assertNotIn(None,row)

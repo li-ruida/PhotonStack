@@ -288,6 +288,7 @@ public struct DeepSkyReport: Codable, Equatable, Sendable {
     }
     /// Optional for older projects. Coordinates are in the linear master's canvas.
     public var crop: Crop? = nil
+    public var coverageDiagnostics: CoverageDiagnostics? = nil
     public var masterSHA256: String? = nil
     public var developedSHA256: String? = nil
     /// Display-domain measurements, not a quality pass or acquisition clipping.
@@ -301,6 +302,12 @@ public struct DeepSkyReport: Codable, Equatable, Sendable {
     }
     public struct Crop: Codable, Equatable, Sendable {
         public var x, y, width, height: Int
+    }
+    public struct CoverageDiagnostics: Codable, Equatable, Sendable {
+        public var width, height, candidateWidth, candidateHeight: UInt32
+        public var incompletePixels, roundedToFullPixels, belowThresholdPixels: UInt64
+        public var threshold: Double
+        public var minimumCoverage: Double?
     }
     public var frames: [Frame]
     public struct Frame: Codable, Equatable, Sendable, Identifiable {
@@ -336,6 +343,14 @@ public struct DeepSkyReport: Codable, Equatable, Sendable {
         }
     }
     public func validate() throws {
+        if let c = coverageDiagnostics {
+            guard c.width > 0, c.height > 0, c.candidateWidth <= c.width, c.candidateHeight <= c.height,
+                  c.incompletePixels <= UInt64(c.width) * UInt64(c.height),
+                  c.roundedToFullPixels <= c.incompletePixels,
+                  c.belowThresholdPixels <= c.incompletePixels - c.roundedToFullPixels,
+                  c.threshold.isFinite, (0...1).contains(c.threshold), c.minimumCoverage?.isFinite != false
+            else { throw DeepSkyRecipeError.invalidReport }
+        }
         if denoiseStretchLocked == true && (!success || analysisOnly) {
             throw DeepSkyRecipeError.invalidReport
         }

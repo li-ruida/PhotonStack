@@ -51,7 +51,11 @@ class CalibrationJobs(unittest.TestCase):
                 light = frame(root / f'l{i}.fits', [100 + i + p for p in range(120)], 'Light')
                 lights.append((light, f'b{b}', '-', f'f{f}'))
             job = root / 'job'
-            run('calibration-run', '--manifest', manifest(root, lights, masters), '--output-dir', job)
+            config = manifest(root, lights, masters)
+            config.write_bytes(config.read_text().replace('\n', '\r\n').encode())
+            run('calibration-run', '--manifest', config, '--output-dir', job)
+            self.assertEqual((job/'job.sha256').read_bytes(),
+                             hashlib.sha256((job/'job.txt').read_bytes()).hexdigest().encode() + b'\n')
             phase = lambda p: 2 * ((p // 12) % 2) + p % 2
             for i, (b, f) in enumerate(assignments):
                 response = [v - bias for v, bias in zip(flats[f], biases[b])]

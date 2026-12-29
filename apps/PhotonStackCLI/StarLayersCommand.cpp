@@ -1,4 +1,5 @@
 #include "LinearSamples.hpp"
+#include "ManifestLine.hpp"
 #include "StarLayersCommand.hpp"
 #include "OutputPath.hpp"
 #include "photonstack/FileDigest.hpp"
@@ -147,7 +148,7 @@ void split(const Arguments& args) {
     check(FitsCodec().write(starless, out.path / "starless.fits"));
     display(stars, out.path / "stars-preview.tiff");
     display(starless, out.path / "starless-preview.tiff");
-    std::ofstream manifest(out.path / "layers.txt");
+    std::ofstream manifest(out.path / "layers.txt", std::ios::binary);
     manifest << "PhotonStack-StarLayers-1\n"
              << fileSHA256(out.path / "starless.fits") << "\n"
              << fileSHA256(out.path / "stars.fits") << "\n"
@@ -182,10 +183,12 @@ void render(const Arguments& args) {
     const double gamma = number(args, "--nebula-gamma", 1, .25, 4);
     const double starSat = number(args, "--stars-saturation", 1, 0, 3),
                  nebulaSat = number(args, "--nebula-saturation", 1, 0, 3);
-    std::ifstream manifest(input / "layers.txt");
+    using photonstack::cli::readManifestLine;
+    std::ifstream manifest(input / "layers.txt", std::ios::binary);
     std::string version, h1, h2;
-    if (!std::getline(manifest, version) || version != "PhotonStack-StarLayers-1" || !std::getline(manifest, h1) ||
-        !std::getline(manifest, h2) || h1 != fileSHA256(input / "starless.fits") ||
+    if (!readManifestLine(manifest, version) || version != "PhotonStack-StarLayers-1" ||
+        !readManifestLine(manifest, h1) || !readManifestLine(manifest, h2) ||
+        h1 != fileSHA256(input / "starless.fits") ||
         h2 != fileSHA256(input / "stars.fits"))
         throw std::invalid_argument("Layer files changed or the layer manifest is invalid");
     auto nebula = readLinear(input / "starless.fits"), stars = readLinear(input / "stars.fits");
@@ -211,7 +214,7 @@ void render(const Arguments& args) {
         }
     check(FitsCodec().write(nebula, out.path / "combined.fits"));
     display(nebula, out.path / "combined.tiff");
-    std::ofstream recipe(out.path / "recipe.json");
+    std::ofstream recipe(out.path / "recipe.json", std::ios::binary);
     recipe << std::setprecision(17) << "{\"version\":1,\"starsEV\":" << starsEV << ",\"nebulaEV\":" << nebulaEV
            << ",\"nebulaGamma\":" << gamma << ",\"starsSaturation\":" << starSat
            << ",\"nebulaSaturation\":" << nebulaSat << "}\n";

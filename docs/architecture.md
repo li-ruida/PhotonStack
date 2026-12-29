@@ -1,8 +1,8 @@
 # Architecture
 
 PhotonStack shares a C++20 processing engine and a versioned command-line
-worker across macOS and Windows. The native macOS workspace and the portable
-deep-sky desktop have different presentation and document layers.
+worker across macOS and Windows. The native macOS workspace and portable
+desktop share the v1 project format through separate host adapters.
 
 ## Repository layout
 
@@ -49,9 +49,18 @@ services. The CLI links the same engine directly.
 The portable desktop reads capabilities and the complete recipe schema from
 the selected worker. The client transports quoted strings, absolute paths,
 JSON progress and checkpoint requests. Validation, frame decisions, cache
-identity and all pixel calculations stay in the worker. A saved recipe can
-move between hosts after relinking paths. It carries no Swift document or
-edit history. See [build and packaging](build.md#portable-deep-sky-desktop).
+identity and all pixel calculations stay in the worker. A recipe transports
+processing instructions. Use a project to transfer history and products.
+See [build and packaging](build.md#portable-deep-sky-desktop).
+
+In the portable client, `PhotonStack.pyw`, `project_panel.py` and `layers.py`
+own Tk widgets. `worker.py` and `layers_jobs.py` run the CLI and validate
+returned product sets. `project.py` maps the workspace to a project, keeping
+unrecognized fields, edit graphs and native layers. `relink.py` rebinds
+originals by identity. `journal.py` owns revision transactions and
+`project_files.py` verifies immutable products. The legacy JSON adapter only
+copies recognized, explicitly referenced products inside the old directory.
+No desktop client implements its own pixel processing.
 
 CMake builds the C ABI as `photonstack_bridge` over `photonstack_engine`.
 The engine depends on `photonstack_workflow` and cannot include the bridge.
@@ -119,6 +128,16 @@ the product UUID and rejects duplicate normalized product keys. External
 Windows paths on macOS stay offline until relinked. Neither the drive letter
 nor a UNC host grants access to a local file with the same suffix.
 
+The portable journal compares the latest revision number, owner and digest
+inside the write transaction. Saving from a historical version appends a
+new version. A competing writer causes a conflict. Product folders are
+written before the transaction and may be left unreferenced by an interrupted
+save. Original exposures remain external. Decisions in a project use absolute
+asset identities. Only the worker recipe uses a positional vector. The
+bidirectional test in `DesktopProjectExchangeTests.swift` removes the original
+output folders before opening the package and verifies a neutral linear
+reconstruction against the archived master.
+
 `ReviewRenderRequest` builds the preview command from typed transfer and decode
 settings. The cache uses those same decode flags. A v5 cache key selects a
 candidate only. Keep the build, image and receipt checks before reuse.
@@ -135,7 +154,7 @@ document UI and platform image decoding still require their own host adapters.
 | Compute | Algorithms own scientific eligibility and CPU fallback. `Runtime/ComputePolicy.hpp` owns size thresholds and device limits | `Platform/Accelerator.hpp` binds a typed `Compute/KernelSet.hpp` at compile time |
 | Files | Native filesystem paths for I/O, UTF-8 at metadata boundaries, exclusive creation for scientific copies | `Platform/Paths` creates private cache directories and new files. Windows uses wide paths, POSIX uses owner-only directories |
 | Provenance | `DigestingFileReader` hashes each byte once, checks the original handle and checks the named file after reading | `Platform/SourceFile.hpp` handles positional reads and identity. `Platform/SHA256.hpp` selects the OS digest provider |
-| Documents | AppCore maintains project semantics and the public `FileVersionStamp` name | PhotonStorage owns file generations, SHA-256 representations, database path resolution and SQLite connections |
+| Documents | Project v1, SHA-256 of revision bytes, stable asset IDs, immutable products | Swift AppCore and PhotonStorage on macOS, project and journal adapters on the portable desktop |
 
 Preserve the generation strings used by existing projects. Archived products
 use five fields. The v2 source stamp also includes modification seconds and

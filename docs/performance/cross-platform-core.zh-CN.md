@@ -4,10 +4,17 @@
 
 - 共享的 C++ 引擎负责图像计算和配方校验。两个桌面入口共用 CLI 协议。SwiftUI 继续通过 C 接口进行进程内预览。
 - 便携工作台提供亮场与校准帧选择、配方读写、预览、预检、分析、筛片、堆栈和主片后处理。打开跨系统配方时应重新选择在本机失效的路径。重新选择亮场会重置按帧绑定的参数。
-- 原生 macOS 工程、编辑历史和图层界面仍由 SwiftUI 提供。Windows 使用 CPU 和 LibRaw，macOS 可用 Metal 和 Core Image。相机支持、RAW 色彩和元数据可能有差别。HEIF 仍由 Apple 平台提供。
-- Windows x64 交叉编译覆盖了 CLI 和四个 C++ 测试程序。测试包检查了可执行文件、UTF-8 清单、依赖、许可和星表。原生 Windows 执行、冻结版桌面及真实外部解算器仍需在目标机验证。构建步骤见[桌面与打包](../build.md#portable-deep-sky-desktop)。
+- 两端读写同一版工程、历史版本与归档产品。便携端可按摘要重连亮场，使用星点分层、重组和多通道合色。SwiftUI 仍提供完整编辑图操作。Windows 使用 CPU 和 LibRaw，macOS 可用 Metal 和 Core Image。相机支持、RAW 色彩和元数据可能有差别。HEIF 仍由 Apple 平台提供。
+- 在 macOS 上用隔离的 Wine 环境执行了 Windows x64 的 CLI、C++ 测试程序和独立打包的 Tk 桌面。原生 Windows 驱动、文件系统和真实外部解算器仍需目标机验收。构建步骤见[桌面与打包](../build.md#portable-deep-sky-desktop)。
 
-## 比较方法
+## 跨平台精度检查
+
+- `tests/portable/test_worker_parity.py` 独立计算线性 RGBA 期望值，检查平均、中值、最大、最小、Winsorized 和普通 Sigma 堆栈，再对输入和完整 FITS 文件取摘要。CI 比较 macOS 和解压后的 Windows 包。数据包含可精确表示的四分之一单位样本，以及 10 帧的双侧 2σ、3σ 临界值。
+- 在 6 帧 GRBG 合成样本上，原先两端 Winsorized 结果的 18,432 个 RGB 分量中有 60 个相差一个 Float32 间隔。乘法单独舍入还会改变部分 3σ 边界样本的取舍。为此在相应的上下限、插值和方差累计处显式使用融合乘加。保留原来由 Apple Silicon 产生的舍入结果。没有调整拒绝阈值。
+- 在 Apple arm64 上，默认设置和关闭自动融合分别对照原版各 240 万次，比较像素值、接受掩码、上下界和方差，未发现差异。Windows x64 在 Wine 中使用 8 张 768 × 512 合成 RGB 帧交错测试 6 对。配对时间差中位数为 Winsorized −1.6%、中值 −1.5%、普通 Sigma +8.0%。包含启动与文件读写，负载波动较大，不能据此推断原生 Windows 耗时。保留显式舍入以避免边界帧误剔除。
+- 工程交换分两组检查。一组让 Swift 与 Python 交替保存同一个工程并重放归档图层。另一组在 macOS 和 Windows x64 的便携端之间双向交换工程，重连 6 张原片，检查 12 件归档产品和 3 个版本。中性重组的线性主片逐字节一致。
+
+## 首轮优化的比较方法
 
 基线为分支开始时的工作区快照，包含当时尚未提交的修改。候选版沿用这些修改。两者均在 Apple M5 Pro 上使用 Apple Clang 21、CMake Release、`-O3`、关闭 IPO 构建。另从暂存区独立导出并编译，检查本次代码是否依赖工作区中的其他文件。
 
@@ -33,7 +40,7 @@
 
 ## 两版共同的限制
 
-- 这组 NEF 使用严格的全覆盖裁切时只保留窄条。关闭裁切并使用平均堆栈后，部分覆盖值低至 0.99999964。两版均以 `Full coverage is required` 拒绝多尺度降噪。此次保留原有检查和原始主片数值。
+- 这组 NEF 使用严格的全覆盖裁切时只保留窄条。关闭裁切并使用平均堆栈后，部分覆盖值低至 0.99999964。两版均以 `Full coverage is required` 拒绝多尺度降噪。单帧检查显示，Core Image 镜头校正后 5,138,264 个像素的覆盖率小于 1，原有的一档舍入规则处理后仍有 1,767,555 个。关闭校正会改变 73,151,154 个 RGB 分量。保留校正与裁切规则，在 `coverageDiagnostics` 单独报告原因。
 - 近地平线轨迹的后处理可能影响主蒙版外的亮星。一个合成白点的红通道从 1 降到约 0.381。大面积输入 Float32 最大有限值时，两个版本均出现非有限输出。6100 行的合成图在修复阶段结束时才报告一次进度，依赖回调的中止可能延迟。
 - 字节一致性可以捕获重构偏差，以上旧行为仍需单独的科学验收。
 
@@ -49,4 +56,4 @@ python3 tools/scripts/qa/preview_parity.py "$REFERENCE" "$CANDIDATE" \
   "$LIGHT_1" "$LIGHT_2" "$LIGHT_3" --widths 200 320 480 720 960 1600 --pairs 4
 ```
 
-NEF 比较使用 `--backend cpu`。在具备 Python 3.12 和 Tk 的主机上，运行 `python3.12 tests/desktop/test_workspace.py "$CANDIDATE"` 检查预览切换、缓存复用、主片显影和原片保护。测试使用临时生成的 FITS 和中文目录。
+NEF 比较使用 `--backend cpu`。在具备 Python 3.12 和 Tk 的主机上，运行 `python3.12 tests/desktop/test_workspace.py "$CANDIDATE" --benchmark` 检查预览切换、缓存复用、主片显影和原片保护。附加的 5,000 行选片测试交替执行四组，每组预热一次后取十次标记的中位数。强制重建全表约 26 毫秒，只更新变化行约 0.66 毫秒。计时包含同步 Tk 更新，不含读取原片和分析图像。

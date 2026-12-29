@@ -26,6 +26,19 @@ def run(args,ok=True):
     return p
 
 class Plugins(unittest.TestCase):
+    def test_definition_hash_binds_line_endings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory)/'tool.psplugin'
+            definition(config, Path(sys.executable).resolve(), Path(directory)/'unused.py')
+            lf = config.read_text(encoding='utf-8').encode()
+            for data in (lf, lf.replace(b'\n', b'\r\n')):
+                config.write_bytes(data)
+                result = json.loads(run(['plugin-inspect', '--definition', config]).stdout)
+                self.assertEqual(result['definitionSHA256'], hashlib.sha256(data).hexdigest())
+            for data in (lf.replace(b'\n', b'\r\r\n'), lf + b'\r', lf.replace(b'Gain', b'G\x00ain')):
+                config.write_bytes(data)
+                run(['plugin-inspect', '--definition', config], False)
+
     def test_literal_arguments_and_unicode_paths(self):
         with tempfile.TemporaryDirectory(prefix='插件 test ') as d:
             root=Path(d);src=root/'星野.fits';fits(src)
@@ -88,7 +101,9 @@ class Plugins(unittest.TestCase):
             for name,body in programs.items():
                 script=root/(name+'.py');script.write_text('import sys,struct,time\nfrom pathlib import Path\na=bytearray(Path(sys.argv[1]).read_bytes())\n'+body+'\n')
                 config=root/(name+'.psplugin');definition(config,Path(sys.executable).resolve(),script,1)
-                out=root/name;run(['plugin-run','--definition',config,'--input',source,'--output-dir',out],False)
+                out=root/name;result=run(['plugin-run','--definition',config,'--input',source,'--output-dir',out],False)
+                if name=='timeout':self.assertIn('Image plugin timed out',result.stderr)
+                if name=='exit':self.assertIn('Image plugin failed',result.stderr)
                 self.assertFalse(out.exists());self.assertEqual(source.read_bytes(),original);self.assertFalse(list(root.glob('.photonstack-product-*')))
 
 if __name__=='__main__':unittest.main()

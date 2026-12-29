@@ -70,7 +70,7 @@ def stage_worker(worker, prefix, app):
                 shutil.copy2(prefix.parent / name, dest)
     if not inventory or dlls:
         raise RuntimeError(f"Missing MSYS2 package records for {sorted(dlls)}")
-    (app / "runtime.json").write_text(json.dumps(inventory, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    (app / "runtime.json").write_bytes((json.dumps(inventory, indent=2, sort_keys=True) + "\n").encode())
 
 
 def desktop_notices(app):
@@ -91,14 +91,22 @@ def smoke(app, frozen):
         system = Path(os.environ["SystemRoot"])
         env = dict(os.environ, PATH=os.pathsep.join(map(str, [system / "System32", system])), PYTHONUTF8="1")
         cli = app / "photonstack.exe"
-        checks = ["capabilities", "raw_worker", "deep_sky_analysis_cache", "image_plugin", "sky_annotation"]
+        checks = ["capabilities", "raw_worker", "deep_sky_analysis_cache", "coverage", "image_plugin", "sky_annotation"]
         if frozen:
+            listing = subprocess.check_output([sys.executable, "-m", "PyInstaller.utils.cliutils.archive_viewer",
+                                               "--recursive", "--brief", app / "PhotonStackDesktop.exe"],
+                                              env=env, cwd=cwd, text=True, timeout=60)
+            missing = {module.stem for module in DESKTOP.parent.glob("*.py")} - set(listing.split())
+            if missing:
+                raise RuntimeError(f"Missing frozen desktop modules: {sorted(missing)}")
             checks.append("plate_solve")  # The test creates a .exe solver with PyInstaller.
-        for name in checks:
-            subprocess.run([sys.executable, ROOT / f"tests/cli/test_{name}.py", cli],
+        tests = [f"cli/test_{name}.py" for name in checks]
+        tests += ["portable/test_worker_parity.py", "desktop/test_project.py", "desktop/test_legacy.py",
+                  "desktop/test_workspace.py", "desktop/test_layers.py"]
+        for test in tests:
+            extra = ["--tk"] if test == "desktop/test_layers.py" else []
+            subprocess.run([sys.executable, ROOT / "tests" / test, cli, *extra],
                            env=env, cwd=cwd, check=True, timeout=180)
-        subprocess.run([sys.executable, ROOT / "tests/desktop/test_workspace.py", cli],
-                       env=env, cwd=cwd, check=True, timeout=180)
         command = [app / "PhotonStackDesktop.exe"] if frozen else [sys.executable, app / DESKTOP.name]
         subprocess.run([*command, "--smoke-test"], env=env, cwd=cwd, check=True, timeout=60)
 
@@ -125,7 +133,8 @@ def main():
         else:
             app.mkdir()
             shutil.copy2(DESKTOP, app)
-            shutil.copy2(DESKTOP.with_name("worker.py"), app)
+            for module in DESKTOP.parent.glob("*.py"):
+                shutil.copy2(module, app)
         stage_worker(args.worker, args.ucrt64.resolve(), app)
         if frozen:
             desktop_notices(app)

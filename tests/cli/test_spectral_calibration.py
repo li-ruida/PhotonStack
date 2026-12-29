@@ -266,6 +266,8 @@ class SpectralCalibration(unittest.TestCase):
             alias.symlink_to(product)
             args = ['--profile', root/'profile.txt', '--catalog', root/'catalog.txt', '--output-dir', root/'second']
             run('spcc', '--input', product, *args, ok=False)
+            recipe = package/'recipe.txt'
+            recipe.write_bytes(recipe.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
             (package/'report.json').unlink()
             run('spcc', '--input', alias, *args, ok=False)
             self.assertFalse((root/'second').exists())

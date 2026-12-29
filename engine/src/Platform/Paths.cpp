@@ -3,7 +3,9 @@
 #include <atomic>
 #include <chrono>
 #if defined(_WIN32)
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <sddl.h>
 #include <fcntl.h>
@@ -36,10 +38,27 @@ std::filesystem::path createCacheDirectory(const std::filesystem::path& root, Ca
                         kind == CacheKind::Stack ? "photonstack-stack-cache-" : "photonstack-image-row-cache-";
     error.clear();
 #ifdef _WIN32
-    // Protected DACL. Owner and Local System, inherited by cache files and subdirectories.
+    // Bind permissions to the process user even if a group owns new files.
+    HANDLE handle = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &handle)) {
+        error = {static_cast<int>(GetLastError()), std::system_category()};
+        return {};
+    }
+    std::unique_ptr<void, decltype(&CloseHandle)> token(handle, CloseHandle);
+    alignas(TOKEN_USER) unsigned char user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    DWORD size = 0;
+    LPWSTR sid = nullptr;
+    if (!GetTokenInformation(token.get(), TokenUser, user, sizeof(user), &size) ||
+        !ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(user)->User.Sid, &sid)) {
+        error = {static_cast<int>(GetLastError()), std::system_category()};
+        return {};
+    }
+    std::unique_ptr<void, decltype(&LocalFree)> releaseSid(sid, LocalFree);
+    // Protected at creation, inherited by files and subdirectories, no fallback.
+    const auto acl = std::wstring(L"D:P(A;OICI;FA;;;") + sid + L")(A;OICI;FA;;;SY)";
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)", SDDL_REVISION_1, &descriptor, nullptr)) {
+            acl.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) {
         error = {static_cast<int>(GetLastError()), std::system_category()};
         return {};
     }

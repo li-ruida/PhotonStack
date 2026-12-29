@@ -504,10 +504,13 @@ bool photonstack::cli::isSavedSpectralProduct(const std::filesystem::path& input
     const auto adjacent = source.parent_path() / "recipe.txt";
     if (!std::filesystem::is_regular_file(adjacent))
         return false;
-    constexpr std::string_view magic = "PhotonStack-SPCC-1\n";
+    constexpr std::string_view magic = "PhotonStack-SPCC-1";
     std::array<char, magic.size()> prefix{};
-    return std::ifstream(adjacent, std::ios::binary).read(prefix.data(), prefix.size()) &&
-           std::string_view(prefix.data(), prefix.size()) == magic;
+    std::ifstream stream(adjacent, std::ios::binary);
+    if (!stream.read(prefix.data(), prefix.size()) || std::string_view(prefix.data(), prefix.size()) != magic)
+        return false;
+    const auto separator = stream.get();
+    return separator == '\n' || (separator == '\r' && stream.get() == '\n');
 }
 
 photonstack::cli::SpectralReviewInput

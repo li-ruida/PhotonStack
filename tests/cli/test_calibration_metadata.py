@@ -203,6 +203,10 @@ class CalibrationMetadata(unittest.TestCase):
                 records.append(('flat',p,'-'))
             hashes={p:hashlib.sha256(p.read_bytes()).hexdigest() for _,p,_ in records}
             result=plan(root,records)
+            manifest = root/'plan.txt'
+            manifest.write_bytes(manifest.read_text().replace('\n', '\r\n').encode())
+            reopened = run('calibration-plan', '--manifest', manifest)
+            self.assertEqual(reopened, dict(result, manifestSHA=hashlib.sha256(manifest.read_bytes()).hexdigest()))
             self.assertEqual(len(result['groups']),8)
             self.assertEqual(result['dateGrouping'],'UTC-calendar-date')
             self.assertFalse(result['canApply']); self.assertFalse(result['pixelsValidated'])

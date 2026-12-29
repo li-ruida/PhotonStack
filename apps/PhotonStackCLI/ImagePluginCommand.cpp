@@ -1,5 +1,6 @@
 #include "ImagePluginCommand.hpp"
 #include "ChannelRecipe.hpp"
+#include "ManifestLine.hpp"
 #include "NewProductDirectory.hpp"
 #include "LocalProcess.hpp"
 #include "photonstack/FitsCodec.hpp"
@@ -19,9 +20,12 @@ struct Plugin {
 };
 Plugin readPlugin(const fs::path& path){
     require(fs::is_regular_file(path)&&fs::file_size(path)<=65536,"Plugin definition must be a regular file at most 64 KiB");
-    std::ifstream input(path);std::string header;std::getline(input,header);require(header=="PhotonStack-ImagePlugin-1","Unsupported image plugin definition version");
-    Plugin p;std::set<std::string> seen;std::string line;
-    while(std::getline(input,line)){
+    std::ifstream input(path, std::ios::binary);
+    std::string line;
+    require(readManifestLine(input, line) && line == "PhotonStack-ImagePlugin-1",
+            "Unsupported image plugin definition version");
+    Plugin p;std::set<std::string> seen;
+    while (readManifestLine(input, line)) {
         if(line.empty())continue;std::istringstream in(line);std::string key,value;require(bool(in>>key),"Invalid plugin record");
         if(key=="argument"){require(bool(in>>std::quoted(value))&&p.arguments.size()<64,"Invalid plugin argument");p.arguments.push_back(value);}
         else {require(seen.insert(key).second&&bool(in>>std::quoted(value)),"Duplicate or incomplete plugin record");
@@ -74,7 +78,17 @@ int runImagePlugin(const std::vector<std::string>& args){
     std::vector<std::string> expanded;for(const auto& argument:plugin.arguments)expanded.push_back(argument=="{input}"?(product.stage/"input.fits").string():argument=="{output}"?(product.stage/"result.fits").string():argument);
     const auto start=std::chrono::steady_clock::now();
     try{runLocalProcess(plugin.executable,expanded,product.stage,plugin.timeout,"plugin.log","Image plugin");}
-    catch(...){std::ifstream log(product.stage/"plugin.log");if(log){log.seekg(0,std::ios::end);auto size=log.tellg();log.seekg(std::max<std::streamoff>(0,std::streamoff(size)-8192));std::cerr<<log.rdbuf();}throw;}
+    catch (...) {
+        std::ifstream log(product.stage / "plugin.log", std::ios::binary | std::ios::ate);
+        if (log && log.tellg() > 0) {
+            log.seekg(std::max<std::streamoff>(0, std::streamoff(log.tellg()) - 8192));
+            // An empty streambuf sets failbit on cerr and hides the command error.
+            char tail[8192];
+            log.read(tail, sizeof tail);
+            std::cerr.write(tail, log.gcount());
+        }
+        throw;
+    }
     require(fileSHA256(product.stage/"input.fits")==sourceSHA&&fileSHA256(source)==sourceSHA,"Plugin changed its input or the original source");
     require(fileSHA256(definition)==definitionSHA&&fileSHA256(plugin.executable)==plugin.sha,"Plugin definition or executable changed during execution");
     for(const auto& entry:fs::directory_iterator(product.stage)) {

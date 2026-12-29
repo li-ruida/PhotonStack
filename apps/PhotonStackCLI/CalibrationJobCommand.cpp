@@ -1,5 +1,6 @@
 #include "CalibrationJobCommand.hpp"
 #include "ChannelRecipe.hpp"
+#include "ManifestLine.hpp"
 #include "photonstack/FitsCodec.hpp"
 #include "photonstack/SensorCalibration.hpp"
 #include <algorithm>
@@ -56,7 +57,7 @@ void directory(const fs::path& p) {
 std::string readText(const fs::path& p, std::size_t limit) {
     regular(p);
     require(fs::file_size(p) <= limit, "Job record exceeds size limit");
-    std::ifstream in(p);
+    std::ifstream in(p, std::ios::binary);
     std::string text(limit + 1, '\0');
     in.read(text.data(), std::streamsize(text.size()));
     text.resize(std::size_t(in.gcount()));
@@ -176,11 +177,11 @@ SensorMasterSource source(std::istream& row, bool saved) {
 Job parse(const fs::path& path, bool saved) {
     std::istringstream in(readText(path, 2 * 1024 * 1024));
     std::string line;
-    require(bool(std::getline(in, line)) && line == "PhotonStack-CalibrationJob-1", "Invalid calibration job version");
+    require(readManifestLine(in, line) && line == "PhotonStack-CalibrationJob-1", "Invalid calibration job version");
     Job job;
     std::set<std::string> settings;
     std::map<std::size_t, std::size_t> groups;
-    while (std::getline(in, line)) {
+    while (readManifestLine(in, line)) {
         if (line.empty())
             continue;
         std::istringstream row(line);

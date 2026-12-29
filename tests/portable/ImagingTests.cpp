@@ -7,6 +7,14 @@
 #include <cmath>
 #include <fstream>
 #include <stdexcept>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#include <memory>
+#endif
 
 namespace fs = std::filesystem;
 using namespace photonstack;
@@ -15,6 +23,38 @@ namespace {
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
+
+#ifdef _WIN32
+void checkCachePermissions(const fs::path& path) {
+    HANDLE token = nullptr;
+    require(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token), "process token");
+    alignas(TOKEN_USER) unsigned char user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    DWORD length = 0;
+    const auto ok = GetTokenInformation(token, TokenUser, user, sizeof user, &length);
+    CloseHandle(token);
+    require(ok, "current user SID");
+
+    PACL acl = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    auto name = path.wstring();
+    require(GetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                  nullptr, nullptr, &acl, nullptr, &descriptor) == ERROR_SUCCESS, "cache DACL");
+    std::unique_ptr<void, decltype(&LocalFree)> release(descriptor, LocalFree);
+    require(acl && acl->AceCount == 2, "only current user and System");
+    bool hasUser = false, hasSystem = false;
+    constexpr auto inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+    for (DWORD i = 0; i < acl->AceCount; ++i) {
+        void* entry = nullptr;
+        require(GetAce(acl, i, &entry), "cache access entry");
+        auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(entry);
+        require(ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && ace->Header.AceFlags == inherit &&
+                ace->Mask == FILE_ALL_ACCESS, "cache access and inheritance");
+        hasUser |= EqualSid(&ace->SidStart, reinterpret_cast<TOKEN_USER*>(user)->User.Sid) != FALSE;
+        hasSystem |= IsWellKnownSid(&ace->SidStart, WinLocalSystemSid) != FALSE;
+    }
+    require(hasUser && hasSystem, "private cache SID mismatch");
+}
+#endif
 
 void checkSource(const fs::path& path) {
     std::ofstream(path, std::ios::binary) << "abc";
@@ -58,6 +98,9 @@ int main() {
         fs::path root;
         ~Cleanup() { std::error_code ignored; fs::remove_all(root, ignored); }
     } cleanup{root};
+#ifdef _WIN32
+    checkCachePermissions(root);
+#endif
     const auto directory = root / platform::nativePath("\xe6\x98\x9f \xe9\x87\x8e");
     require(fs::create_directory(directory), "Unicode path");
     const auto fresh = directory / "exclusive.fit";

@@ -1,6 +1,7 @@
 """Exercise the actual Tk event loop and worker without interactive dialogs."""
 from pathlib import Path
 import runpy
+from statistics import median
 import sys
 import tempfile
 import time
@@ -8,6 +9,25 @@ from tkinter import Tk, filedialog, messagebox
 from unittest.mock import patch
 
 from test_worker import Worker, digest, light
+
+
+def benchmark_marks(app, directory):
+    """Optional A/B of a single edit with and without rebuilding the entire Tk table."""
+    app.load([directory / f"frame-{i}.fit" for i in range(5000)], app.worker.defaults)
+    app.root.update()
+    app.frames.selection_set("1431")
+    for rebuild in (True, False, False, True):
+        elapsed = []
+        for i in range(11):
+            start = time.perf_counter()
+            app.decide("reject" if i % 2 else "keep")
+            if rebuild:
+                app.refresh(keep=True)
+            app.root.update_idletasks()
+            elapsed.append(1000 * (time.perf_counter() - start))
+            assert app.frames.set("1431", "manual") == ("排除" if i % 2 else "保留")
+        print("full refresh" if rebuild else "changed rows", f"{median(elapsed[1:]):.3f} ms")
+    app.values["selection.overrides"].set("")
 
 
 def main():
@@ -33,6 +53,7 @@ def main():
         assert app.groups.instate(["readonly", "!disabled"])
 
     with tempfile.TemporaryDirectory(prefix="PhotonStack 工作台 ") as temp:
+        temp = str(Path(temp).resolve())
         paths = [Path(temp) / f"亮场 {i}.fit" for i in range(6)]
         for i, path in enumerate(paths):
             light(path, i)
@@ -45,6 +66,11 @@ def main():
             app.groups.event_generate("<<ComboboxSelected>>")
             root.update()
         assert values == app.values_now()
+        try:
+            app.load([paths[0], paths[0]], app.worker.defaults)
+            raise AssertionError("duplicate input accepted")
+        except ValueError:
+            assert values == app.values_now() and app.inputs == list(map(str, paths))
         app.thumbnail()
         assert app.groups.instate(["disabled"])
         wait()
@@ -56,8 +82,24 @@ def main():
         app.frames.selection_set("1")
         wait()
         assert not app.preview
+        with patch.object(app.frames, "delete", side_effect=AssertionError("rebuilt frame list")):
+            app.decide("reject")
+            app.decide("reference")
+            assert app.frames.set("1", "manual") == "★ 排除"
+            app.values["registration.reference"].set("2")
+            assert app.frames.set("2", "manual") == "★ 自动"
+            app.values["registration.reference"].set("-1")
+            assert app.frames.set("2", "manual") == "自动"
+        assert app.frames.set("1", "manual") == "排除"
+        app.decide("auto")
+        assert app.values_now() == values
 
         with patch.object(filedialog, "askdirectory", return_value=temp), patch.object(messagebox, "showwarning"):
+            app.load([*paths, Path(temp) / "missing.fit"], values)
+            app.run("preflight")
+            wait()
+            assert "无法估算" in app.status.get()
+            app.load(paths, values)
             for action in ("preflight", "analyze", "stack"):
                 app.run(action)
                 wait()
@@ -66,7 +108,32 @@ def main():
                 app.run("finish")
                 wait()
         assert list(Path(temp).glob("PhotonStack-finish-*/developed.tiff"))
+        package = Path(temp) / "星云.photonstack"
+        with patch.object(filedialog, "asksaveasfilename", return_value=str(package)):
+            app.documents.save()
+            wait()
+        assert len(app.documents.revisions) == 1
+        assert len(app.documents.names) >= 5
+        app.documents.outputs.current(0)
+        app.documents.view()
+        wait()
+        assert app.preview and "Products" in app.preview_source
+        app.frames.selection_set("3")
+        app.decide("keep")
+        app.documents.save()
+        wait()
+        assert len(app.documents.revisions) == 2
+        app.documents.versions.current(1)
+        app.documents.restore()
+        wait()
+        assert not app.values["selection.overrides"].get()
+        app.documents.read(package)
+        wait()
+        assert len(app.records) == len(paths)
+        assert app.values["selection.overrides"].get().split(",")[3] == "keep"
         assert list(map(digest, paths)) == before
+        if "--benchmark" in sys.argv:
+            benchmark_marks(app, Path(temp))
         app.close()
 
 

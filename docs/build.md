@@ -91,11 +91,13 @@ On macOS, after the debug build above, run
 ```bash
 python3.12 apps/PhotonStackDesktop/PhotonStack.pyw --worker build/debug/apps/PhotonStackCLI/photonstack
 python3.12 tests/desktop/test_workspace.py build/debug/apps/PhotonStackCLI/photonstack
+python3.12 tests/desktop/test_layers.py build/debug/apps/PhotonStackCLI/photonstack --tk
 ```
 
 The first command starts the desktop. Add `--smoke-test` for discovery
 and widget creation only. The second exercises the Tk event loop with
-temporary FITS inputs and no interactive dialogs.
+temporary FITS inputs and no interactive dialogs. The third checks layer
+reconstruction, channel composition and the layer tools window.
 
 The desktop supports light and calibration files, thumbnail
 review, recipe exchange, preflight, analysis, stacking and processing from
@@ -105,8 +107,18 @@ clears its previous reference, per-frame weights and selection overrides.
 The worker verifies cached analysis before reuse. Each processing run writes
 to a new directory. Preflight creates no outputs.
 
-The macOS SwiftUI app retains its full project, layers and editing interface.
-The portable desktop currently covers the deep-sky workflow. Other engine
+Open a `.photonstack` directory to browse versions and verified products.
+Saving creates a new version. Recover a folder of lights by matching recorded
+SHA-256 digests, or select a replacement file individually. Check calibration
+locations separately. Opening an old `project.json` directory leaves it intact.
+Save a new project to import eligible local outputs. External files and
+unverified products may still require the original directory.
+
+The layers window accepts a source and its starless counterpart or prepares
+input for an external star remover. It supports linear FITS and display TIFF
+workflows, neutral reconstruction, channel recipes and HOO, SHO, RGB and LRGB
+presets. The macOS SwiftUI app retains its full native editing interface,
+including edit graph controls unavailable in the portable UI. Other engine
 operations remain available through the [CLI](cli.md).
 
 ### Windows desktop ZIP

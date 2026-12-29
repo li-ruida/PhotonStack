@@ -5,6 +5,24 @@ import PhotonStackAppCore
 import PhotonStackProcessing
 @testable import PhotonStackUI
 
+@Test @MainActor
+func starLayerSessionRecognizesWindowsManifestHeadersWithoutRewritingThem() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("LayerHeaders-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let manifest = root.appendingPathComponent("layers.txt")
+    let session = StarLayerSession()
+    for (header, linear) in [("PhotonStack-StarLayers-1\r\n", false), ("PhotonStack-StarLayers-2\r\nlinear\r\n", true)] {
+        let data = Data(header.utf8)
+        try data.write(to: manifest)
+        try session.open(root)
+        #expect(session.linear == linear)
+        #expect(try Data(contentsOf: manifest) == data)
+    }
+    try Data("PhotonStack-StarLayers-2\r\nlinear \r\n".utf8).write(to: manifest)
+    #expect(throws: (any Error).self) { try session.open(root) }
+}
+
 @Test(.enabled(if: ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"] != nil)) @MainActor
 func starLayerSessionRestoresRecipeAndRejectsChangedBases() async throws {
     let cli = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"]))

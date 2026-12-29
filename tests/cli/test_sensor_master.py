@@ -68,6 +68,11 @@ class SensorMasters(unittest.TestCase):
             replay=root/'replay'
             run('sensor-master-replay','--recipe',dark/'recipe.txt','--output-dir',replay)
             for p in dark.iterdir():self.assertEqual(p.read_bytes(),(replay/p.name).read_bytes())
+            recipe = dark/'recipe.txt'
+            recipe.write_bytes(recipe.read_text().replace('\n', '\r\n').encode())
+            reopened = run('sensor-master-inspect', '--recipe', recipe)
+            self.assertEqual(reopened['inspection']['files']['recipe.txt'], hashlib.sha256(recipe.read_bytes()).hexdigest())
+            self.assertEqual(reopened['invalidPixels'], report['invalidPixels'])
             for p,b in original.items():self.assertEqual(p.read_bytes(),b)
 
     def test_flat_correction_independent_phases_normalization_and_holes(self):

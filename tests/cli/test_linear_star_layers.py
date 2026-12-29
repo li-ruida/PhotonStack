@@ -11,6 +11,38 @@ WCS={'CTYPE1':"'RA---TAN'",'CTYPE2':"'DEC--TAN'",'RADESYS':"'ICRS'",'CRPIX1':12,
      'CRVAL1':30,'CRVAL2':40,'CD1_1':-.001,'CD1_2':0,'CD2_1':0,'CD2_2':.001,'PSCOLOR':"'Linear'"}
 
 class LinearLayers(unittest.TestCase):
+    def test_copied_windows_preparation_and_layers_keep_source_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source.fits"
+            write(source, [v * .25 - 2 for v in range(480)], 24, 20, WCS)
+            prepared, layers = root / "prepared", root / "layers"
+            run("star-layers", "linear-prepare", "--input", source, "--output-dir", prepared)
+
+            def windows(path):
+                raw = path.read_bytes()
+                self.assertNotIn(b"\r", raw)
+                path.write_bytes(raw.replace(b"\n", b"\r\n"))
+                return path.read_bytes()
+
+            before = windows(prepared / "preparation.txt")
+            restore = ("star-layers", "linear-restore", "--prepared", prepared,
+                       "--starless", prepared / "input.fits", "--output-dir")
+            run(*restore, layers)
+            self.assertEqual((prepared / "preparation.txt").read_bytes(), before)
+            manifest = windows(layers / "layers.txt")
+            render = ("star-layers", "linear-render", "--layers", layers, "--output-dir")
+            run(*render, root / "identity")
+            self.assertEqual((root / "identity/combined.fits").read_bytes(), source.read_bytes())
+            self.assertEqual((layers / "layers.txt").read_bytes(), manifest)
+            for path in [prepared / "input.fits", layers / "original.fits"]:
+                with path.open("ab") as out:
+                    out.write(b"changed")
+            run(*restore, root / "modified-input", ok=False)
+            run(*render, root / "modified-copy", ok=False)
+            self.assertFalse((root / "modified-input").exists())
+            self.assertFalse((root / "modified-copy").exists())
+
     def test_signed_layers_linear_gain_and_byte_exact_identity(self):
         with tempfile.TemporaryDirectory() as d:
             r=Path(d);values=[-40+2*x+3*y for y in range(20) for x in range(24)]

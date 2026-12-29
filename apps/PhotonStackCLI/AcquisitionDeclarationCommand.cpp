@@ -1,5 +1,6 @@
 #include "CalibrationMetadataCommand.hpp"
 #include "ChannelRecipe.hpp"
+#include "ManifestLine.hpp"
 #include "NewProductDirectory.hpp"
 #include "photonstack/FitsCodec.hpp"
 #include <iostream>
@@ -13,12 +14,14 @@ int runAcquisitionDeclaration(const std::vector<std::string>& args) {
     const fs::path manifest = args[2];
     if (fs::file_size(manifest) > 1024 * 1024) throw std::invalid_argument("Declaration manifest exceeds 1 MiB");
     const auto manifestSHA = fileSHA256(manifest);
-    std::ifstream in(manifest); std::string line, reason;
-    if (!std::getline(in, line) || line != "PhotonStack-AcquisitionDeclaration-1") throw std::invalid_argument("Invalid declaration version");
+    std::ifstream in(manifest, std::ios::binary);
+    std::string line, reason;
+    if (!readManifestLine(in, line) || line != "PhotonStack-AcquisitionDeclaration-1")
+        throw std::invalid_argument("Invalid declaration version");
     std::map<std::string, std::string> fields;
     std::vector<ChannelSource> sources;
     std::set<std::string> hashes;
-    while (std::getline(in, line)) {
+    while (readManifestLine(in, line)) {
         if (line.empty()) continue;
         std::istringstream row(line); std::string key, name, value, extra;
         row >> key;

@@ -1,0 +1,49 @@
+"""Called from Swift to exercise both implementations on the very same package."""
+from pathlib import Path
+import sys
+from test_worker import Worker, light
+from project import Project
+import journal
+import layers_jobs
+
+
+def main():
+    action, executable, directory = sys.argv[1:]
+    worker = Worker(executable)
+    root = Path(directory)
+    package = root / "深空.photonstack"
+    if action == "create":
+        inputs = [root / f"曝光 {i}.fit" for i in range(6)]
+        for i, path in enumerate(inputs):
+            light(path, i)
+        project = Project(inputs)
+        values = {**worker.defaults, "registration.mode": "none", "selection.measure-stars": "off",
+                  "selection.apply": "off", "selection.sample-side": "32",
+                  "selection.overrides": "reject,auto,keep,auto,auto,auto",
+                  "develop.enabled": "on", "develop.stellar-balance": "off"}
+        report = worker.run("stack", values, project.inputs, root / "run", "cpu", lambda _: None)
+        project.add_run(report, root / "run")
+        # A pass-through starless frame permits exact neutral reconstruction.
+        layers = layers_jobs.split(worker, root / "split", report["master"], report["master"])
+        project.add_result([layers.path, *layers.companions], layers.label)
+        project.save(package, values, report, 2)
+    elif action == "update":
+        project = Project.open(package)
+        assert len(journal.history(package)) == 2
+        assert project.data["layers"][0]["opacity"] == 0.3125
+        assert project.data["editGraph"]["operations"][-1]["parameters"]["source"] == "swift"
+        assert {item.path.name for item in project.products.values()} >= {"stack-linear.fits", "developed.tiff"}
+        files = {item.path.name: item.checked() for item in project.products.values()}
+        rebuilt = layers_jobs.render(worker, root / "replay", files["layers.txt"].parent, {})
+        assert rebuilt.path.read_bytes() == files["stack-linear.fits"].read_bytes()
+        values = project.settings(worker.defaults)
+        assert values["selection.overrides"] == "reject,auto,keep,auto,auto,auto"
+        values["develop.saturation"] = "0.8123456789012345"
+        worker.validate(values, project.inputs)
+        project.save(package, values)
+    else:
+        raise AssertionError(action)
+
+
+if __name__ == "__main__":
+    main()

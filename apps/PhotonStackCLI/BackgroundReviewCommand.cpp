@@ -1,5 +1,6 @@
 #include "LinearSamples.hpp"
 #include "BackgroundReviewCommand.hpp"
+#include "ManifestLine.hpp"
 #include "OutputPath.hpp"
 #include "photonstack/BackgroundExtractor.hpp"
 #include "photonstack/FileDigest.hpp"
@@ -160,11 +161,11 @@ int runBackgroundReview(const std::vector<std::string>& args) {
     if (opts.contains("--samples")) {
         if (fs::file_size(opts.at("--samples")) > 262144)
             throw std::invalid_argument("Sample file exceeds 256 KiB");
-        std::ifstream file(opts.at("--samples"));
+        std::ifstream file(opts.at("--samples"), std::ios::binary);
         std::string line;
-        if (!std::getline(file, line) || line != "PhotonStack-BackgroundSamples-1")
+        if (!photonstack::cli::readManifestLine(file, line) || line != "PhotonStack-BackgroundSamples-1")
             throw std::invalid_argument("Invalid sample file version");
-        while (std::getline(file, line)) {
+        while (photonstack::cli::readManifestLine(file, line)) {
             if (line.empty())
                 continue;
             std::istringstream row(line);

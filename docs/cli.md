@@ -73,6 +73,19 @@ Sensor-pattern correction currently reports its extra storage as unestimated and
 omits `plannedDiskBytes`. A successful preflight command means the planning report
 was produced; it does not certify pixel decoding or calibration compatibility.
 
+## Coverage diagnostics
+
+When finishing reaches the crop stage, the completion report includes
+`coverageDiagnostics`, even if the crop fails or a later stage rejects the
+image. Analysis-only and earlier failures omit it. `width` and `height` are
+the input grid. `minimumCoverage` and `incompletePixels` describe alpha before
+the working copy is normalized. The minimum is null for a nonfinite sample.
+`roundedToFullPixels` counts the immediate Float32 predecessor of one.
+`belowThresholdPixels` counts failures against `threshold` after that existing
+correction. A zero threshold disables cropping. `candidateWidth` and
+`candidateHeight` are measured before the inset. The final `crop` object
+still defines the actual output rectangle.
+
 ## Stack modes
 
 `photonstack stack --method maximum --output trails.fits frame1.fits frame2.fits`

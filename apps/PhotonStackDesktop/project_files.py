@@ -1,0 +1,157 @@
+"""Portable file references and immutable, verified package products."""
+from __future__ import annotations
+from collections import defaultdict
+from dataclasses import dataclass
+import hashlib
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
+from urllib.parse import unquote, urlsplit
+
+from journal import check_leaf, identifier, new_id
+
+
+def reference(value):
+    """Interpret a foreign volume without asking the host to resolve it."""
+    if not value or any(c in value for c in "\0\r\n"):
+        raise ValueError("工程路径无效")
+    if value.startswith("file:"):
+        uri = urlsplit(value)
+        if uri.query or uri.fragment or not uri.path.startswith("/"):
+            raise ValueError("不支持的文件地址")
+        value = unquote(uri.path, errors="strict")
+        if uri.netloc and uri.netloc.lower() != "localhost":
+            value = "//" + uri.netloc + value
+    if re.match(r"^/[a-zA-Z]:[/\\]", value):
+        value = value[1:]
+    windows = value.startswith(("//", "\\\\")) or re.match(r"^[a-zA-Z]:[/\\]", value)
+    path = PureWindowsPath(value) if windows else PurePosixPath(value)
+    components = value.replace("\\", "/") if windows else value
+    if (not path.is_absolute() or not path.name or "." in components.split("/") or ".." in path.parts or
+            any(c in value for c in "\0\r\n")):
+        raise ValueError(f"工程需要绝对路径   {value}")
+    if windows:
+        if path.drive.startswith("\\\\"):
+            server, share = path.drive[2:].split("\\")
+            if server in ("?", ".", "..") or share in (".", "..") or ":" in path.drive:
+                raise ValueError("无效的网络卷")
+            path = PureWindowsPath(f"//{server.lower()}/{share}/", *path.parts[1:])
+        else:
+            path = PureWindowsPath(path.drive.upper() + "/", *path.parts[1:])
+        if any(":" in part for part in path.parts[1:]):
+            raise ValueError("无效的 Windows 路径")
+    return path
+
+
+def local_path(value):
+    path = reference(value)
+    if isinstance(path, PureWindowsPath) != (os.name == "nt"):
+        return None
+    return Path(path)
+
+
+def native(value):
+    path = local_path(value)
+    if path is None:
+        raise ValueError(f"原片位于其他平台，请先重新链接   {value}")
+    return path
+
+
+def asset_identity(value):
+    """Match Swift's assetIdentityPath without rebasing foreign volumes on this host."""
+    path = local_path(value)
+    if path is None or path.drive.startswith("\\\\"):
+        return reference(value).as_posix()
+    return path.resolve().as_posix()
+
+
+def product_path(root, source, folder):
+    name = reference(source).name
+    if os.name == "nt" and (":" in name or "\\" in name or PureWindowsPath(name).is_reserved()
+                            or name.rstrip(" .") != name):
+        raise ValueError("归档文件名不受支持")
+    path = root / "Products" / identifier(folder) / name
+    if path.resolve() != path:
+        raise ValueError("归档目录不能经由链接访问")
+    return path
+
+
+def stamp(info):
+    change = divmod(info.st_ctime_ns, 10**9)
+    modified = divmod(info.st_mtime_ns, 10**9)
+    prefix = (info.st_dev, info.st_ino, info.st_size)
+    return (":".join(map(str, (*prefix, *change))),
+            "v2:" + ":".join(map(str, (*prefix, *modified, *change))))
+
+
+def hash_file(path, destination=None):
+    before = check_leaf(path)
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        if not os.path.samestat(os.fstat(stream.fileno()), before):
+            raise ValueError("文件在打开时已更换")
+        while block := stream.read(1 << 20):
+            digest.update(block)
+            if destination is not None:
+                destination.write(block)
+    if stamp(check_leaf(path)) != stamp(before):
+        raise ValueError(f"读取期间文件发生变化   {path.name}")
+    return digest.hexdigest(), stamp(before)[1]
+
+
+@dataclass(frozen=True)
+class Product:
+    path: Path
+    generation: str
+    entry: dict | None = None
+
+    def checked(self):
+        if stamp(check_leaf(self.path))[1] != self.generation:
+            raise ValueError(f"处理产物已更改，请重新打开工程   {self.path.name}")
+        return self.path
+
+
+def restore(snapshot):
+    result = {}
+    for source, entry in snapshot.products.items():
+        key = reference(source).as_posix()
+        if key in result:
+            raise ValueError("工程包含重复的归档地址")
+        path = product_path(snapshot.root, source, entry["folder"])
+        digest, current = hash_file(path)
+        if digest != entry["digest"]:
+            raise ValueError(f"工程产物校验失败   {path.name}")
+        result[key] = Product(path, current, entry)
+    return result
+
+
+def archive(root, products, reuse):
+    """Create immutable siblings first. Only a committed revision publishes them."""
+    groups = defaultdict(list)
+    catalog, verified = {}, {}
+    for source, product in products.items():
+        product.checked()
+        if reuse and product.entry:
+            catalog[source] = product.entry
+            verified[source] = product
+        else:
+            groups[product.path.parent].append((source, product))
+    for members in groups.values():
+        folder = new_id()
+        for source, product in members:
+            path = product_path(root, source, folder)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as out:
+                digest, generation = hash_file(product.checked(), out)
+                out.flush()
+                os.fsync(out.fileno())
+            if generation != product.generation or (product.entry and digest != product.entry["digest"]):
+                raise ValueError("归档来源在保存时已更换")
+            archived, current = hash_file(path)
+            if archived != digest:
+                raise ValueError("归档副本校验失败")
+            entry = dict(folder=folder, digest=digest, generation=generation,
+                         archiveGeneration=stamp(check_leaf(path))[0])
+            catalog[source] = entry
+            verified[source] = Product(path, current, entry)
+    return catalog, verified

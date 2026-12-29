@@ -23,7 +23,8 @@ final class StarLayerSession: ObservableObject {
         guard (try manifestURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max) < 4096 else {
             throw ProcessingServiceError.invalidArguments("Invalid layer manifest.")
         }
-        let manifest = try String(contentsOf: directory.appendingPathComponent("layers.txt"), encoding: .utf8)
+        let manifest = try String(contentsOf: manifestURL, encoding: .utf8)
+            .replacingOccurrences(of: "\r\n", with: "\n")
         let isLinear = manifest.hasPrefix("PhotonStack-StarLayers-2\nlinear\n")
         guard isLinear || manifest.hasPrefix("PhotonStack-StarLayers-1\n") else {
             throw ProcessingServiceError.invalidArguments("This folder is not a PhotonStack star-layer session.")

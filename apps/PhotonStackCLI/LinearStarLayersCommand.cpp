@@ -1,4 +1,5 @@
 #include "StarLayersCommand.hpp"
+#include "ManifestLine.hpp"
 #include "NewProductDirectory.hpp"
 #include "photonstack/FitsCodec.hpp"
 #include "photonstack/FileDigest.hpp"
@@ -38,12 +39,13 @@ void write(const ImageBuffer& im,const fs::path& p,const std::optional<SolvedPan
     if(!r.ok) throw std::runtime_error(r.message);
 }
 void text(const fs::path& p,const std::string& value) {
-    std::ofstream out(p);out<<value;out.close();if(!out) throw std::runtime_error("Cannot save linear star-layer record");
+    std::ofstream out(p,std::ios::binary);out<<value;out.close();if(!out) throw std::runtime_error("Cannot save linear star-layer record");
 }
 std::vector<std::string> lines(const fs::path& p) {
     require(fs::is_regular_file(p) && !fs::is_symlink(p) && fs::file_size(p)<=4096,"Invalid linear star-layer manifest");
-    std::ifstream in(p);std::vector<std::string> values;std::string line;
-    while(std::getline(in,line)) values.push_back(line);
+    std::ifstream in(p,std::ios::binary);std::vector<std::string> values;std::string line;
+    while(cli::readManifestLine(in,line)) values.push_back(line);
+    require(in.eof() && !in.bad(),"Could not read linear star-layer manifest");
     return values;
 }
 void verify(const fs::path& p,const std::string& hash) {

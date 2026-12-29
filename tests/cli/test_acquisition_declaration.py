@@ -26,6 +26,27 @@ def declaration(root, source, fields, reason='camera log'):
 
 
 class Declarations(unittest.TestCase):
+    def test_manifest_line_endings_preserve_original_bytes(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = frame(root/'source.fits', [10]*120, 'Light')
+            manifest = declaration(root, source, {'FILTER': 'Ha'})
+            lf = manifest.read_text().encode()
+            outputs = set()
+            for i, content in enumerate((lf, lf.replace(b'\n', b'\r\n'), lf.rstrip(b'\n'))):
+                manifest.write_bytes(content)
+                output = root / f'copy-{i}'
+                report = run('calibration-declare', '--manifest', manifest, '--output-dir', output)
+                self.assertEqual(report['manifestSHA'], hashlib.sha256(content).hexdigest())
+                self.assertEqual((output/'declarations.txt').read_bytes(), content)
+                outputs.add((output/'frame-000001.fits').read_bytes())
+            self.assertEqual(len(outputs), 1)
+            for content in (lf.replace(b'\n', b'\r\r\n', 1), lf[:-1] + b'\r', lf[:-1] + b'\r\r\n',
+                            lf.replace(b'camera log', b'camera\x00log'), lf.replace(b'camera log', b'camera\rlog')):
+                manifest.write_bytes(content)
+                run('calibration-declare', '--manifest', manifest, '--output-dir', root/'bad', ok=False)
+                self.assertFalse((root/'bad').exists())
+
     def test_preserves_payload_and_extensions_and_replaces_aliases(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)

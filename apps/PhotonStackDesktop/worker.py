@@ -29,6 +29,25 @@ def recipe_text(schema, values, paths):
     return "\n".join(lines) + "\n"
 
 
+def coverage_note(report):
+    info = report.get("coverageDiagnostics")
+    if not info or info["incompletePixels"] == info["roundedToFullPixels"]:
+        return ""
+    minimum = info.get("minimumCoverage")
+    text = f"原画幅 {info['width']} × {info['height']}，最低覆盖率 {minimum if minimum is not None else '未知'}"
+    if info["belowThresholdPixels"]:
+        text += (f"，{info['belowThresholdPixels']} 个像素低于阈值 {info['threshold']}。"
+                 f"可用矩形 {info['candidateWidth']} × {info['candidateHeight']}（内缩前）")
+    return text
+
+
+class RunFailure(RuntimeError):
+    def __init__(self, report, detail):
+        self.report = report
+        message = report.get("message") or detail or "No completion report."
+        super().__init__("\n".join(filter(None, (message, coverage_note(report)))))
+
+
 class Worker:
     """One task at a time. Worker control applies only to a running deep-sky job."""
     def __init__(self, executable):
@@ -53,10 +72,10 @@ class Worker:
                                 stdout=subprocess.PIPE, stderr=errors, encoding="utf-8", errors="strict",
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
-    def query(self, *args):
+    def query(self, *args, timeout=30):
         with self.start(args, subprocess.PIPE) as process:
             try:
-                text, errors = process.communicate(timeout=30)
+                text, errors = process.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.communicate()
@@ -65,17 +84,29 @@ class Worker:
                 raise ValueError(errors or text)
             return json.loads(text)
 
+    def thumbnail(self, source, width, height):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "preview.png"
+            info = self.query("inspect", source)
+            size = max(1, min(width, int(height * info["width"] / info["height"]), info["width"]))
+            self.query("preview", "--input", source, "--width", str(size), "--output", path)
+            return path.read_bytes()
+
     def inspect(self, path):
         return self.query("deep-sky", "--inspect-recipe", path)
 
-    def export(self, path, values, inputs):
+    def validate(self, values, inputs):
         # Validate before creating anything at the chosen destination. Preserve
         # the entered decimal strings, including precision beyond the UI labels.
         text = recipe_text(self.schema, values, inputs)
         with tempfile.TemporaryDirectory() as folder:
             recipe = Path(folder) / "recipe.txt"
-            recipe.write_text(text, encoding="utf-8", newline="\n")
+            recipe.write_bytes(text.encode("utf-8"))
             self.inspect(recipe)
+        return text
+
+    def export(self, path, values, inputs):
+        text = self.validate(values, inputs)
         with Path(path).open("x", encoding="utf-8", newline="\n") as out:
             out.write(text)
 
@@ -101,7 +132,7 @@ class Worker:
             raise ValueError("Select light frames.")
         with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryFile() as errors:
             recipe = Path(folder) / "recipe.txt"
-            recipe.write_text(recipe_text(self.schema, values, inputs), encoding="utf-8", newline="\n")
+            recipe.write_bytes(recipe_text(self.schema, values, inputs).encode("utf-8"))
             args = ["deep-sky", "--recipe", recipe, "--output-dir", destination, "--compute-backend", backend]
             if action == "preflight":
                 args.append("--preflight")
@@ -129,7 +160,7 @@ class Worker:
                     if process.wait() or not report or report["type"] != "complete":
                         errors.seek(0)
                         detail = errors.read(8192).decode("utf-8", errors="replace")
-                        raise RuntimeError((report or {}).get("message") or detail or "No completion report.")
+                        raise RunFailure(report or {}, detail)
                     return report
                 finally:
                     with self.lock:

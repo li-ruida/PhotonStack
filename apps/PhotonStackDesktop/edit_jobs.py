@@ -1,20 +1,15 @@
 """Single-image operations and export through the installed PhotonStack worker."""
 from dataclasses import dataclass
-import json
 import math
 import os
 from pathlib import Path
 import re
-import sys
 import tempfile
 
 from journal import check_leaf
-from project_files import hash_file, source_version, stamp
+from project_files import FITS, HEIF, JPEG, TIFF, content_digest, hash_file, publish, source_version
+from worker import query_complete
 
-FITS = (".fits", ".fit", ".fts")
-TIFF = (".tiff", ".tif")
-JPEG = (".jpg", ".jpeg")
-HEIF = (".heic", ".heif", ".hif")
 LOSSY = JPEG + HEIF
 FORMATS = {"tiff": TIFF, "png": (".png",), "jpeg": JPEG, "heif": HEIF, "fits": FITS}
 DISPLAY = ("develop", "stretch", "auto-stretch")
@@ -160,20 +155,6 @@ def _number(text):
         return False
 
 
-def _query(worker, command, *arguments):
-    try:
-        report = worker.query(*command.split(), *arguments, timeout=None)
-    except ValueError as error:
-        try:
-            message = json.loads(str(error))["message"]
-        except (ValueError, KeyError, TypeError):
-            message = str(error)
-        raise ValueError(message) from error
-    if not isinstance(report, dict) or report.get("type") != "complete" or report.get("command") != command:
-        raise ValueError("引擎未返回完整的处理报告。")
-    return report
-
-
 def _check_range(report, approved_sha, *, preflight):
     # Mirror FITSIntegerPreflight in the Swift client. Only the engine measures pixels.
     r = report.get("range")
@@ -249,40 +230,6 @@ def _summary(operation, suffix, options, report):
     return "16 位 TIFF 显示图"
 
 
-def publish(staged, output):
-    # Match the engine's platform::renameExclusive. POSIX os.rename would overwrite.
-    try:
-        if os.name == "nt":
-            os.rename(staged, output)
-        elif sys.platform == "darwin":
-            import ctypes
-            rename = ctypes.CDLL(None, use_errno=True).renamex_np
-            rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
-            rename_excl = 0x00000004  # Darwin sys/stdio.h
-            if rename(os.fsencode(staged), os.fsencode(output), rename_excl):
-                code = ctypes.get_errno()
-                raise OSError(code, os.strerror(code), output)
-        else:
-            os.link(staged, output)
-    except FileExistsError as error:
-        raise ValueError("目标已存在，请另选新文件名。") from error
-
-
-def publish_verified(staged, output, parent, original_parent, inspected, versions):
-    """Check the inspected generation, sources and destination before claiming a new name."""
-    output_digest, generation = hash_file(staged)
-    for path, version in versions:
-        if source_version(path) != version:
-            raise ValueError(f"处理期间原图发生变化，请重新选择    {path}")
-    final = check_leaf(staged)
-    if final.st_nlink != 1 or inspected != generation or stamp(final)[1] != generation:
-        raise ValueError("发布前处理结果已变化。")
-    if not os.path.samestat(original_parent, output.parent.stat()):
-        raise ValueError("处理期间目标文件夹已更换。")
-    publish(staged, parent / output.name)
-    return output_digest
-
-
 def submit(worker, source, output, operation, values, approved_sha=None, *, expected_version=None,
            record=False):
     """Render privately, then publish to a new name without replacing existing files."""
@@ -329,7 +276,7 @@ def submit(worker, source, output, operation, values, approved_sha=None, *, expe
     checked = scientific and worker.capabilities.get("fitsCheckedExport") is True
     preflight = None
     if scientific and not checked:
-        preflight = _query(worker, "convert", *args, "--preflight", suffix[1:])
+        preflight = query_complete(worker, "convert", *args, "--preflight", suffix[1:])
         _check_range(preflight, approved_sha, preflight=True)
     if approved_sha is not None:
         args.extend(("--allow-clipping", approved_sha))
@@ -337,7 +284,7 @@ def submit(worker, source, output, operation, values, approved_sha=None, *, expe
         args.append("--preflight-or-export")
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".photonstack-edit-") as folder:
         staged = Path(folder) / ("image" + suffix)
-        report = _query(worker, command, *args, "--output", staged)
+        report = query_complete(worker, command, *args, "--output", staged)
         if scientific:
             paused = checked and approved_sha is None and report.get("preflight") is True
             if paused and (os.path.lexists(staged) or source_version(source) != before):
@@ -357,9 +304,3 @@ def submit(worker, source, output, operation, values, approved_sha=None, *, expe
         publish(staged, output)
     report["output"] = str(output)
     return Result(output, OPERATIONS[operation], summary, report, options, input_digest, output_digest)
-
-
-def content_digest(path, version):
-    if re.fullmatch("[a-f0-9]{64}", version[0]):
-        return version[0]
-    return hash_file(path.resolve(strict=True))[0]

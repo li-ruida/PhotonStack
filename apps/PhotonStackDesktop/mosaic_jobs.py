@@ -7,9 +7,8 @@ import re
 import tempfile
 from unicodedata import normalize
 
-from edit_jobs import FITS, content_digest, publish_verified
 from journal import check_leaf
-from project_files import asset_identity, native, source_version, stamp
+from project_files import FITS, asset_identity, content_digest, native, publish_verified, source_version, stamp
 from worker import invoke_streamed
 
 

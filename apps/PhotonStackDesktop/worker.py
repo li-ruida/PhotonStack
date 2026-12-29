@@ -44,6 +44,20 @@ def coverage_note(report):
     return text
 
 
+def query_complete(worker, command, *arguments):
+    try:
+        report = worker.query(*command.split(), *arguments, timeout=None)
+    except ValueError as error:
+        try:
+            message = json.loads(str(error))["message"]
+        except (ValueError, KeyError, TypeError):
+            message = str(error)
+        raise ValueError(message) from error
+    if not isinstance(report, dict) or report.get("type") != "complete" or report.get("command") != command:
+        raise ValueError("引擎未返回完整的处理报告。")
+    return report
+
+
 def invoke_streamed(worker, args, on_progress):
     """Stream CLI events around one JSON report. Keep stderr separate to avoid deadlocks."""
     body = []

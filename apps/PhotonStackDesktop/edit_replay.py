@@ -11,7 +11,7 @@ import edit_jobs as jobs
 import relink
 from journal import unique_keys
 from native_edits import translate
-from project_files import asset_identity, local_path, reference, source_version
+from project_files import DEVELOPED_IMAGES, asset_identity, content_digest, hash_file, local_path, publish, reference, source_version
 
 
 @dataclass(frozen=True)
@@ -216,7 +216,7 @@ def extension(worker, steps, source):
             continue
         if step.native and suffix in jobs.FITS and step.operation not in ("auto-stretch", "develop", "crop-aspect"):
             raise ValueError("该原生步骤会把科学数据转为显示图。请先显影或拉伸。")
-        if step.native and suffix not in jobs.FITS + jobs.TIFF + jobs.JPEG + jobs.HEIF + (".png",):
+        if step.native and suffix not in DEVELOPED_IMAGES:
             raise ValueError("此分支依赖原生 RAW 解码设置。请先生成并确认显示图。")
         suffix = jobs.extensions(step.operation, "input" + suffix, worker)[0]
     if not any(s.enabled for s in steps):
@@ -232,7 +232,7 @@ def render(worker, recipe, source, destination, *, progress=lambda i, n, name: N
     if destination.suffix.lower() != suffix or os.path.lexists(destination):
         raise ValueError(f"请选择未使用的 {suffix} 文件名。")
     version = source_version(source)
-    digest = jobs.content_digest(source, version)
+    digest = content_digest(source, version)
     if recipe.digest and digest != recipe.digest:
         raise ValueError("原片与记录的内容摘要不符。请重连原片或明确选择另一张图套用。")
     active = [step for step in recipe.steps if step.enabled]
@@ -253,7 +253,7 @@ def render(worker, recipe, source, destination, *, progress=lambda i, n, name: N
             if i > 1:
                 current.unlink()
             current = path
-        output_digest = jobs.hash_file(current)[0]
+        output_digest = hash_file(current)[0]
         if version != source_version(source):
             raise ValueError("处理期间原片已更改，未发布结果。")
         if cancelled():
@@ -262,5 +262,5 @@ def render(worker, recipe, source, destination, *, progress=lambda i, n, name: N
         params = dict(editInput=recipe.source, editInputSHA256=digest, editOutputSHA256=output_digest,
                       editStepsV1=json.dumps(saved, ensure_ascii=False,
                                              allow_nan=False, separators=(",", ":")))
-        jobs.publish(current, destination)
+        publish(current, destination)
         return params

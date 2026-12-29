@@ -3,8 +3,8 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
-FITS = (".fit", ".fits", ".fts")
-TIFF = (".tif", ".tiff")
+from project_files import FITS, TIFF
+
 ADJUSTMENTS = {
     # CLI option, recipe field, label, minimum, maximum, default
     "stars-ev": ("starsEV", "星点曝光 EV", -8, 4, 0),

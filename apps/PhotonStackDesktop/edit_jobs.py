@@ -35,6 +35,8 @@ class Result:
     summary: str
     report: dict
     values: dict[str, str]
+    input_digest: str = ""
+    output_digest: str = ""
 
 
 class ApprovalRequired(ValueError):
@@ -68,7 +70,13 @@ _TOOLS = {
         Field("tone-curve", "色调曲线", "rational", ("rational", "asinh")),
         Field("brightness", "亮度", "1"), Field("background", "背景", "0.025"),
         Field("saturation", "饱和度", "1"), Field("star-exposure", "星点曝光倍率", "1"),
-        Field("shadow-neutralization", "暗部中和", "0"))),
+        Field("shadow-neutralization", "暗部中和", "0"),
+        Field("color-transfer", "混色空间", "linear-light", ("linear-light", "legacy-code")),
+        Field("tone-scale", "色调尺度", "0"), Field("white-point", "白点", "0"),
+        Field("sky-percentile", "天空分位数", "0.5"),
+        Field("star-color-cleanup", "恒星彩边抑制", "0"),
+        Field("star-peak-threshold", "亮星衰减阈值", "0"),
+        Field("red-gain", "红色增益", "1"), Field("blue-gain", "蓝色增益", "1"))),
     "local-contrast": ("局部对比度", (
         Field("amount", "强度", "0.25"), Field("radius", "半径（像素）", "8"),
         Field("protect-structure", "保护结构", "off", _SWITCH))),
@@ -116,7 +124,7 @@ def extensions(operation, source, worker=None):
     return suffixes
 
 
-def _options(operation, values):
+def options_for(operation, values):
     definitions = fields(operation)
     if not isinstance(values, dict) or values.keys() - {f.key for f in definitions}:
         raise ValueError("操作中含有未知参数。")
@@ -239,7 +247,7 @@ def _summary(operation, suffix, options, report):
     return "16 位 TIFF 显示图"
 
 
-def _publish(staged, output):
+def publish(staged, output):
     # Match the engine's platform::renameExclusive. POSIX os.rename would overwrite.
     try:
         if os.name == "nt":
@@ -258,9 +266,10 @@ def _publish(staged, output):
         raise ValueError("目标已存在，请另选新文件名。") from error
 
 
-def submit(worker, source, output, operation, values, approved_sha=None, *, expected_version=None):
+def submit(worker, source, output, operation, values, approved_sha=None, *, expected_version=None,
+           record=False):
     """Render privately, then publish to a new name without replacing existing files."""
-    options = _options(operation, values)
+    options = options_for(operation, values)
     if not source or not Path(source).is_file():
         raise ValueError("请选择有效的原图。")
     source = Path(source).absolute()
@@ -292,6 +301,10 @@ def submit(worker, source, output, operation, values, approved_sha=None, *, expe
     before = source_version(source)
     if expected_version is not None and before != expected_version:
         raise ValueError("当前文件已变化，请重新选择。")
+    input_digest = output_digest = ""
+    if record:
+        # Windows and coarse timestamps already carry a full content digest.
+        input_digest = content_digest(source, before)
     if fits_input and operation not in ("fits-original", "export"):
         _check_linear(worker, source)
     preflight = _preflight(worker, args, suffix, approved_sha) if scientific else None
@@ -310,6 +323,14 @@ def submit(worker, source, output, operation, values, approved_sha=None, *, expe
         if source_version(source) != before:
             raise ValueError("处理期间原片发生变化，请重新打开。")
         summary = _summary(operation, suffix, options, report)
-        _publish(staged, output)
+        if record:
+            output_digest = hash_file(staged)[0]
+        publish(staged, output)
     report["output"] = str(output)
-    return Result(output, OPERATIONS[operation], summary, report, options)
+    return Result(output, OPERATIONS[operation], summary, report, options, input_digest, output_digest)
+
+
+def content_digest(path, version):
+    if re.fullmatch("[a-f0-9]{64}", version[0]):
+        return version[0]
+    return hash_file(path.resolve(strict=True))[0]

@@ -241,6 +241,11 @@ InspectResult inspect(const std::filesystem::path& path, ImageFormat format) {
     result.metadata.height = height;
     result.metadata.channels = 4;
     result.metadata.bitsPerChannel = 16;
+    if (format == ImageFormat::HEIF) {
+        const auto depth = uint32Value(properties.get(), kCGImagePropertyDepth);
+        if (depth > 0 && depth <= std::numeric_limits<std::uint16_t>::max())
+            result.metadata.bitsPerChannel = static_cast<std::uint16_t>(depth);
+    }
     populateImageIOMetadata(properties.get(), result.metadata);
     if (format == ImageFormat::RAW) {
         result.metadata.rawDecoder = "Apple RAW / ImageIO";

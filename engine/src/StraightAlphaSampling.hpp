@@ -10,13 +10,17 @@
 
 namespace photonstack::detail {
 
+// Registration validates its source once before sampling. With finite RGBA
+// every color has the same coverage, including for a partially masked cell.
+template<bool finiteRGBA = false>
 inline void sampleBilinearPixel(
     const ImageBuffer& image,
     float x,
     float y,
     bool clampToEdge, float* out
 ) {
-    std::fill_n(out, image.channels, 0.0F);
+    const unsigned channels = finiteRGBA ? 4 : image.channels;
+    std::fill_n(out, channels, 0.0F);
     if (image.empty() || !std::isfinite(x) || !std::isfinite(y)) {
         return;
     }
@@ -35,7 +39,7 @@ inline void sampleBilinearPixel(
     const float tx = x - static_cast<float>(x0);
     const float ty = y - static_cast<float>(y0);
     const auto pixelOffset = [&](std::uint32_t px, std::uint32_t py) {
-        return (static_cast<std::size_t>(py) * image.width + px) * image.channels;
+        return (static_cast<std::size_t>(py) * image.width + px) * channels;
     };
     const std::array<std::size_t, 4> offsets = {
         pixelOffset(x0, y0),
@@ -52,15 +56,26 @@ inline void sampleBilinearPixel(
 
     std::array<double, 4> sampleWeights{};
     double alpha = 0;
-    const bool hasAlpha = image.channels >= 4;
+    const bool hasAlpha = channels >= 4;
     for (unsigned k = 0; k < 4; ++k) {
         const float a = hasAlpha ? image.pixels[offsets[k] + 3] : 1.F;
-        sampleWeights[k] = std::isfinite(a) ? double(weights[k]) * std::clamp(a, 0.F, 1.F) : 0.;
+        sampleWeights[k] = (finiteRGBA || std::isfinite(a)) ? double(weights[k]) * std::clamp(a, 0.F, 1.F) : 0.;
         alpha += sampleWeights[k];
     }
     if (hasAlpha) out[3] = float(alpha);
     if (alpha <= 1.e-6) return;
-    for (unsigned c = 0; c < image.channels; ++c) {
+    if constexpr (finiteRGBA) {
+        std::array<double, 3> sums{};
+        for (unsigned k = 0; k < 4; ++k) {
+            if (sampleWeights[k] <= 0) continue;
+            for (unsigned c = 0; c < 3; ++c)
+                sums[c] += sampleWeights[k] * image.pixels[offsets[k] + c];
+        }
+        for (unsigned c = 0; c < 3; ++c)
+            out[c] = float(sums[c] / alpha);
+        return;
+    }
+    for (unsigned c = 0; c < channels; ++c) {
         if (hasAlpha && c == 3) continue;
         double sum = 0, coverage = 0;
         for (unsigned k = 0; k < 4; ++k) {

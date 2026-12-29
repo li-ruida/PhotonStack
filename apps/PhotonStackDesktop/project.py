@@ -3,6 +3,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+from unicodedata import normalize
 
 import journal
 import relink
@@ -79,6 +80,7 @@ def validate(project):
     locations = [asset_identity(a["originalURL"]) for a in project["assets"]]
     if len(set(locations)) != len(locations):
         raise ValueError("同一文件不能重复添加到工程")
+    return {normalize("NFC", location).casefold() for location in locations}
 
 
 class Project:
@@ -87,7 +89,7 @@ class Project:
         self.data = snapshot.project if snapshot else dict(
             id=new_id(), name="未命名", template="deepSky", createdAt=now(), updatedAt=now(),
             assets=[asset(p, "light") for p in inputs], artifacts=[], layers=[], editGraph={"operations": []})
-        validate(self.data)
+        self.asset_names = validate(self.data)
         self.legacy_warnings = []
         if snapshot and snapshot.latest is None:
             from legacy import collect
@@ -150,7 +152,9 @@ class Project:
         if old in hashes and actual != hashes[old]:
             raise ValueError("新文件的内容与原片摘要不一致")
         hashes[old] = actual
-        self.data = relink.relocate(self.data, {old: replacement}, hashes, KINDS)
+        state = relink.relocate(self.data, {old: replacement}, hashes, KINDS)
+        self.asset_names = validate(state)
+        self.data = state
         self.dirty = True
 
     def relink_folder(self, folder, report=None):
@@ -158,9 +162,22 @@ class Project:
         matches = relink.folder_matches(self.lights, hashes, folder)
         if not matches:
             raise ValueError("未找到内容摘要一致且需要重连的亮场。没有摘要时请逐张确认。")
-        self.data = relink.relocate(self.data, matches, hashes, KINDS)
+        state = relink.relocate(self.data, matches, hashes, KINDS)
+        self.asset_names = validate(state)
+        self.data = state
         self.dirty = True
         return len(matches)
+
+    def check_edit_target(self, path):
+        """Offline sources and relocated products still own their logical paths."""
+        def name(value):
+            return normalize("NFC", asset_identity(str(value))).casefold()
+
+        target = name(path)
+        if target in self.asset_names:
+            raise ValueError("该位置属于工程原片，即使离线也不能用作输出。")
+        if any(name(key) == target or name(product.path) == target for key, product in self.products.items()):
+            raise ValueError("该位置已有工程产物记录，请另选文件名。")
 
     def add_result(self, files, label, kind="editedImage", recipe=None, *, parameters=None):
         paths = [Path(path).absolute() for path in files]
@@ -168,6 +185,8 @@ class Project:
             raise ValueError("缺少处理产物")
         incoming = {}
         for path in paths:
+            if parameters and ("singleImageOperation" in parameters or "editStepsV1" in parameters):
+                self.check_edit_target(path)
             key = path.as_posix()
             product = Product(path, stamp(journal.check_leaf(path))[1])
             if key in self.products:
@@ -178,7 +197,15 @@ class Project:
         if recipe:
             item.update(operationKind="stack", parameters={"recipe": recipe})
         elif parameters is not None:
-            item["parameters"] = parameters
+            item["parameters"] = dict(parameters)
+            if "editInput" in parameters:
+                # Journal keys survive package moves. The current Products
+                # directory is a physical location, never a stable graph edge.
+                source = local_path(parameters["editInput"])
+                for key, product in self.products.items():
+                    if source == product.path:
+                        item["parameters"]["editInput"] = key
+                        break
         elif paths[0].name in ("stars.fits", "combined.fits", "RGB.fits"):
             bundle = {"stars.fits": "star-layers", "combined.fits": "star-render",
                       "RGB.fits": "channel-compose"}[paths[0].name]
@@ -239,11 +266,21 @@ class Project:
                     state["assets"].append(asset(local, role))
                     known.add(identity)
         state["updatedAt"] = now()
-        validate(state)
+        asset_names = validate(state)
         if not same:
             target.mkdir()
         target = target.resolve(strict=True)
         catalog, products = archive(target, self.products, same)
+        # A product replaced between publication and its first save must
+        # never be attached to the original chain, even with restored dates.
+        for item in state.get("artifacts", []):
+            digest = item.get("parameters", {}).get("editOutputSHA256")
+            if digest is not None:
+                url, = item["outputURLs"]
+                key = reference(url).as_posix()
+                if catalog.get(key, {}).get("digest") != digest:
+                    raise ValueError("单图处理结果已更改，未保存工程版本。")
         snapshot = journal.append(target, self.snapshot.latest if same else None, state, catalog, records(state))
         self.snapshot, self.products, self.data = snapshot, products, state
+        self.asset_names = asset_names
         self.dirty = False

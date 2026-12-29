@@ -94,13 +94,16 @@ python3.12 tests/desktop/test_workspace.py build/debug/apps/PhotonStackCLI/photo
 python3.12 tests/desktop/test_layers.py build/debug/apps/PhotonStackCLI/photonstack --tk
 python3.12 tests/desktop/test_editor.py build/debug/apps/PhotonStackCLI/photonstack
 python3.12 tests/desktop/test_registration.py build/debug/apps/PhotonStackCLI/photonstack --tk
+python3.12 tests/desktop/test_native_edits.py build/debug/apps/PhotonStackCLI/photonstack
+python3.12 tests/desktop/test_edit_replay.py build/debug/apps/PhotonStackCLI/photonstack
 ```
 
 The first command starts the desktop. Add `--smoke-test` for discovery
 and widget creation only. The second exercises the Tk event loop with
 temporary FITS inputs and no interactive dialogs. The third checks layer
 reconstruction, channel composition and the layer tools window. The last
-two exercise editing, export approval, project history and batch registration.
+four exercise editing, export approval, registration, native parameter
+translation and branch replay.
 
 The desktop supports light and calibration files, thumbnail
 review, recipe exchange, preflight, analysis, stacking and processing from
@@ -125,6 +128,14 @@ FITS editing writes a Float32 derivative and can lose WCS and BUNIT. Integer
 export of scientific values checks clipping against the current source digest.
 Stretch and develop produce a 16-bit display TIFF.
 
+Use **处理工具 → 编辑历史与重放** to choose a recorded branch, edit its
+parameters, move or disable steps and render a new file. Save a version
+to keep the new branch. The tool renders full-resolution image steps only.
+It does not composite project layers. A verified archived stack can be
+the starting image. Missing source digests require confirmation. Use
+**套用到另一张** to deliberately change the starting image. Exports and
+old portable artifacts without source identities remain available as files.
+
 Batch registration starts with the chosen reference, the analysis reference
 or the first light. Check the reference before starting. FITS is the default.
 Each run keeps individual successes and errors in `registration.json` in a
@@ -134,7 +145,8 @@ The layers window accepts a source and its starless counterpart or prepares
 input for an external star remover. It supports linear FITS and display TIFF
 workflows, neutral reconstruction, channel recipes and HOO, SHO, RGB and LRGB
 presets. The macOS SwiftUI app retains its full native editing interface,
-including edit graph controls unavailable in the portable UI. Other engine
+including photo adjustments and graph operations outside the portable
+adapter. Other engine
 operations remain available through the [CLI](cli.md).
 
 ### Portable macOS ZIP

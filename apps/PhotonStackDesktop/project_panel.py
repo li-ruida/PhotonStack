@@ -28,7 +28,8 @@ class ProjectPanel:
             app.buttons.append(button)
         tools = ttk.Menubutton(bar, text="处理工具")
         menu = Menu(tools, tearoff=False)
-        for title, action in (("单图编辑与导出", self.edit), ("批量配准", self.register), ("图层与通道", self.layers)):
+        for title, action in (("单图编辑与导出", self.edit), ("编辑历史与重放", self.replay),
+                              ("批量配准", self.register), ("图层与通道", self.layers)):
             menu.add_command(label=title, command=action)
         tools.configure(menu=menu)
         tools.pack(side="left", padx=2)
@@ -198,7 +199,11 @@ class ProjectPanel:
 
     def edit(self):
         from editor import Editor
-        self.open_tool(Editor, self.source())
+        self.open_tool(Editor, self.source(), self.project)
+
+    def replay(self):
+        from replay_window import ReplayWindow
+        self.open_tool(ReplayWindow, self.project)
 
     def register(self):
         from registration import open_registration

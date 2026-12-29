@@ -508,16 +508,12 @@ bool renderSimilarity(const ImageBuffer& image, SimilarityTransform transform, R
                       PixelStorage* destination = nullptr, const detail::RegistrationBandConsumer* bands = nullptr) {
     if (!finiteSimilarityTransform(transform) || (!consumer && !destination && !bands)) return false;
     bool opaque = false;
-#if defined(__aarch64__) && defined(__ARM_NEON)
     auto* coverage = interpolation == RegistrationInterpolation::Bicubic ? &opaque : nullptr;
-#else
-    bool* coverage = nullptr;
-#endif
     if (!(bands ? validBandSource(image, coverage) : validImageBuffer(image, coverage))) return false;
     const InverseSimilarity mapper(transform);
     const auto render = [&]<bool opaqueRGBA>() {
         return renderValidatedRows(image, consumer, grid, mapper, [&](float sx, float sy, float* out) {
-            sampleRegisteredPixel<opaqueRGBA>(image, sx, sy, interpolation, out);
+            sampleRegisteredPixel<opaqueRGBA, true>(image, sx, sy, interpolation, out);
         }, {}, destination, bands);
     };
     return opaque ? render.operator()<true>() : render.operator()<false>();
@@ -537,7 +533,7 @@ bool renderAffine(const ImageBuffer& image, AffineTransform transform, Registrat
     return renderMappedRows(
         image, consumer, grid, InverseAffine(transform, determinant),
         [&](float sourceX, float sourceY, float* out) {
-            sampleRegisteredPixel(image, sourceX, sourceY, interpolation, out);
+            sampleRegisteredPixel<false, true>(image, sourceX, sourceY, interpolation, out);
         }, {}, bands);
 }
 
@@ -697,7 +693,7 @@ bool detail::renderRegistrationRegions(unsigned width, unsigned height, BandTran
                                 if constexpr (nearest) {
                                     for (unsigned c = 0; c < 4; ++c) out[c] = sampleNearest(rows, sx, sy - int(origin), c);
                                 } else {
-                                    sampleRegisteredPixel<solidRGBA>(rows, sx, sy - origin, interpolation, out);
+                                    sampleRegisteredPixel<solidRGBA, true>(rows, sx, sy - origin, interpolation, out);
                                 }
                             }
                         }
@@ -726,7 +722,7 @@ bool Registration::renderDistortionRows(const ImageBuffer& image, const Distorti
     const DistortionCoordinateMapper mapper(transform, image.width, image.height);
     return renderMappedRows(image, consumer, grid,
         [&](std::uint32_t x, std::uint32_t y) { return mapper.sourceForTarget(float(x), float(y)); },
-        [&](float x, float y, float* out) { sampleRegisteredPixel(image, x, y, interpolation_, out); },
+        [&](float x, float y, float* out) { sampleRegisteredPixel<false, true>(image, x, y, interpolation_, out); },
         backend_ == ComputeBackend::Metal ? std::optional(interpolation_) : std::nullopt);
 }
 

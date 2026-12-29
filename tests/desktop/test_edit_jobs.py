@@ -1,6 +1,7 @@
 """Run the desktop edit adapter against the production worker without a GUI."""
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
@@ -162,7 +163,12 @@ def exports(worker, root):
 
     normalized = root / "归一化.fits"
     write_fixture(normalized, [[.25, .5, .75]])
-    for suffix, depth in [(".png", "16"), (".jpg", "8")]:
+    formats = [(".png", "16"), (".jpg", "8")]
+    if sys.platform == "darwin" and "heif" in worker.capabilities["imageWrite"] and os.access("/usr/bin/sips", os.X_OK):
+        supported = subprocess.run(["/usr/bin/sips", "--formats"], capture_output=True, text=True)
+        if any(row.split() == ["public.heic", "heic", "Writable"] for row in supported.stdout.splitlines()):
+            formats.append((".heic", "8"))
+    for suffix, depth in formats:
         result = jobs.submit(worker, normalized, root / ("普通导出" + suffix), "export", {"bit-depth": depth})
         assert result.report["clippingApproved"] is False and result.report["bitDepth"] == depth
         assert worker.query("inspect", result.path)["bitsPerChannel"] == int(depth)

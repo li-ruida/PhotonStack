@@ -52,7 +52,7 @@ if(NOT PHOTONSTACK_PORTABLE_ONLY)
 
   find_package(Python3 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
-    foreach(suite IN ITEMS worker project layers legacy edit_jobs registration)
+    foreach(suite IN ITEMS worker project layers legacy edit_jobs registration native_edits edit_replay)
       add_test(NAME photonstack_desktop_${suite} COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/desktop/test_${suite}.py" "$<TARGET_FILE:photonstack>")
       set_tests_properties(photonstack_desktop_${suite} PROPERTIES LABELS cpu-worker TIMEOUT 90)

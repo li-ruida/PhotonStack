@@ -98,8 +98,62 @@ void checkBicubicPaths() {
         }));
         require(row == image.height);
     }
+    // The plane is masked elsewhere. A complete local stencil can use the
+    // opaque kernel, but its bilinear coverage still rounds one step below 1.
+    const SimilarityTransform offset{1, 0, -.001F, -.038F};
+    const auto mixed = sharp.applySimilarity(image, offset);
+    require(mixed.pixels.size() == image.sampleCount());
+    float expected[4];
+    registration::sampleRegisteredPixel(image, 2.F - offset.dx, 2.F - offset.dy,
+                                        RegistrationInterpolation::Bicubic, expected);
+    require(expected[3] == std::nextafter(1.F, 0.F));
+    require(!std::memcmp(mixed.pixels.data() + 4 * (2 * image.width + 2), expected, sizeof(expected)));
     image.pixels.back() = std::numeric_limits<float>::infinity();
     require(sharp.applySimilarity(image, transform).empty());
+}
+
+void checkMaskedBicubicFallback() {
+    using namespace photonstack;
+    ImageBuffer image;
+    image.width = image.height = 4;
+    image.pixels.resize(image.sampleCount());
+    for (unsigned p = 0; p < 16; ++p) {
+        image.pixels[4*p] = p & 1 ? -3.e30F : 1.e30F;
+        image.pixels[4*p+1] = (int(p) - 6) / 7.F;
+        image.pixels[4*p+2] = p % 3 ? -0.F : .333F;
+        image.pixels[4*p+3] = 1.F;
+    }
+    const auto check = [&](bool finite) {
+        for (float x : {1.F, 1.031F, 1.5F, std::nextafter(2.F, 1.F)}) {
+            for (float y : {1.F, 1.211F, 1.75F}) {
+                float expected[4], actual[4];
+                // Any of the 16 masked neighbors must use the same four
+                // central pixels and channel-specific non-finite handling.
+                detail::sampleBilinearPixel(image, x, y, false, expected);
+                registration::sampleRegisteredPixel(image, x, y, RegistrationInterpolation::Bicubic, actual);
+                require(!std::memcmp(actual, expected, sizeof(actual)));
+                if (finite) {
+                    registration::sampleRegisteredPixel<false, true>(
+                        image, x, y, RegistrationInterpolation::Bicubic, actual);
+                    require(!std::memcmp(actual, expected, sizeof(actual)));
+                }
+            }
+        }
+    };
+    for (unsigned p = 0; p < 16; ++p) {
+        for (float alpha : {-1.F, -0.F, 0.F, 1.e-6F, .375F, std::nextafter(1.F, 0.F), 2.F}) {
+            image.pixels[4*p+3] = alpha;
+            check(true);
+        }
+        image.pixels[4*p+3] = 1.F;
+    }
+    for (float alpha : {-1.F, 1.e-6F, std::nextafter(1.e-6F, 1.F)}) {
+        for (unsigned p : {5, 6, 9, 10}) image.pixels[4*p+3] = alpha;
+        check(true);
+    }
+    image.pixels[4*5] = std::numeric_limits<float>::quiet_NaN();
+    image.pixels[4*9+3] = std::numeric_limits<float>::infinity();
+    check(false);
 }
 
 void checkRegistrationBands() {
@@ -192,6 +246,7 @@ void checkRegistrationBands() {
 int main() {
     using namespace photonstack;
     checkBicubicPaths();
+    checkMaskedBicubicFallback();
     checkRegistrationBands();
     checkMovingCatalog();
     // Combined-channel interpolation must preserve the scalar contract at

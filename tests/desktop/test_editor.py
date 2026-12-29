@@ -102,6 +102,24 @@ def main():
         assert [p["singleImageOperation"] for p in parameters] == ["crop", "export", "fits-original"]
         assert parameters[0]["width"] == "40" and parameters[1]["bit-depth"] == "16"
         assert not restored.data["editGraph"]["operations"] and not restored.lights
+        docs.project = restored
+        docs.replay()
+        tool = docs.tool
+        assert len(tool.steps) == 1 and tool.values["width"].get() == "40"
+        tool.toggle()
+        assert tool.apply.instate(["disabled"])
+        tool.toggle()
+        tool.values["width"].set("27")
+        saved = folder / "重放新分支.fits"
+        save(saved)
+        assert tool.image and tool.preview_source == saved
+        assert len(tool.history.targets) == 2
+        assert int(read(saved)[0]["NAXIS1"]) == 27 and int(read(cropped)[0]["NAXIS1"]) == 40
+        assert tool.values["width"].get() == "27"
+        tool.targets.current(0)
+        tool.load()
+        assert tool.values["width"].get() == "40"
+        tool.close()
         app.load([source, cropped], {**app.worker.defaults, "registration.reference": "1"})
         docs.register()
         assert docs.tool.ref.current() == 1

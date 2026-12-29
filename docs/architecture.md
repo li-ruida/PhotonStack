@@ -67,6 +67,16 @@ Single-image steps create immutable artifacts with string parameters.
 Exporting a copy keeps the current working source. The undo history switches
 between files while the tool is open. A saved project retains those products
 without inserting unsupported replay instructions into a native edit graph.
+`edit_replay.py` follows the selected branch and checks source digests.
+Stored paths locate dependencies only. `native_edits.py` translates explicit
+Swift parameters for full-resolution image transforms, including the old
+color-transfer defaults. A stack can serve as an anchor only through a
+verified archive. The client refuses ambiguous producers, unsupported
+domains and missing session parameters. Each step runs through the same
+worker adapter as an interactive edit. Intermediate files remain private
+and the last file is published exclusively after verifying the original.
+Modified sequences are saved as new artifacts with a versioned step list.
+Stage order, disabled steps and the original native branch survive a save.
 `project.py` maps the workspace to a project, keeping
 unrecognized fields, edit graphs and native layers. `relink.py` rebinds
 originals by identity. `journal.py` owns revision transactions and

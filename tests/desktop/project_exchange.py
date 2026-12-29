@@ -5,6 +5,7 @@ from test_worker import Worker, light
 from project import Project
 import journal
 import edit_jobs
+import edit_replay
 import layers_jobs
 
 
@@ -35,13 +36,26 @@ def main():
         project = Project.open(package)
         assert len(journal.history(package)) == 2
         assert project.data["layers"][0]["opacity"] == 0.3125
-        assert project.data["editGraph"]["operations"][-1]["parameters"]["source"] == "swift"
+        assert project.data["editGraph"]["operations"][1]["parameters"]["source"] == "swift"
         assert {item.path.name for item in project.products.values()} >= {"stack-linear.fits", "developed.tiff"}
         files = {item.path.name: item.checked() for item in project.products.values()}
         crop = next(a for a in project.data["artifacts"] if a.get("parameters", {}).get("singleImageOperation") == "crop")
         assert crop["parameters"]["width"] == "48" and files["crop.fits"].is_file()
         rebuilt = layers_jobs.render(worker, root / "replay", files["layers.txt"].parent, {})
         assert rebuilt.path.read_bytes() == files["stack-linear.fits"].read_bytes()
+        history = edit_replay.History(project)
+        recipe = history.plan(history.targets[-1][1])
+        assert [s.enabled for s in recipe.steps] == [True, False, True]
+        image = files["developed.tiff"]
+        assert history.resolve(recipe) == image and recipe.anchor
+        destination = root / "重放.tiff"
+        params = edit_replay.render(worker, recipe, image, destination)
+        worker.query("denoise", "--input", image, "--output", root / "clean.tiff",
+                     "--amount", "0.28", "--chroma-amount", "0.45", "--radius", "2")
+        worker.query("curves", "--input", root / "clean.tiff", "--output", root / "expected.tiff",
+                     "--points", "0:0,0.5:0.7,1:1", "--channel", "rgb")
+        assert destination.read_bytes() == (root / "expected.tiff").read_bytes()
+        project.add_result([destination], "编辑重放", parameters=params)
         values = project.settings(worker.defaults)
         assert values["selection.overrides"] == "reject,auto,keep,auto,auto,auto"
         values["develop.saturation"] = "0.8123456789012345"

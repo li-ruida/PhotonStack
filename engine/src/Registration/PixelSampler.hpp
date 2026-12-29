@@ -2,6 +2,7 @@
 
 #include "../StraightAlphaSampling.hpp"
 #include "photonstack/Registration.hpp"
+#include <bit>
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -9,7 +10,7 @@
 namespace photonstack::registration {
 #if defined(__aarch64__) && defined(__ARM_NEON)
 // Accumulate independent colors together in the original row-major order.
-// Called only after validation proves that every alpha in the image is one.
+// The whole plane or this individual 4x4 stencil must be opaque.
 inline void reconstructOpaque(const float* origin, std::size_t row, const std::array<double, 4>& wx,
                               const std::array<double, 4>& wy, float* out) {
     float64x2_t rg = vdupq_n_f64(0), ba = rg;
@@ -39,7 +40,7 @@ inline void reconstructOpaque(const float* origin, std::size_t row, const std::a
 // Catmull-Rom reconstruction with a central-cell range clamp. Use the
 // existing straight-alpha bilinear sampler near boundaries or incomplete
 // coverage; negative kernel weights must never extrapolate through masks.
-template<bool opaqueRGBA = false>
+template<bool opaqueRGBA = false, bool finiteSamples = false>
 inline void sampleRegisteredPixel(const ImageBuffer& image, float x, float y, RegistrationInterpolation interpolation,
                                   float* out) {
     if (interpolation == RegistrationInterpolation::Bilinear || !std::isfinite(x) || !std::isfinite(y) || x < 1 ||
@@ -52,16 +53,28 @@ inline void sampleRegisteredPixel(const ImageBuffer& image, float x, float y, Re
         return std::array<double, 4>{-.5 * t + t * t - .5 * t * t * t, 1 - 2.5 * t * t + 1.5 * t * t * t,
                                      .5 * t + 2 * t * t - 1.5 * t * t * t, -.5 * t * t + .5 * t * t * t};
     };
-    const auto wx = weights(x - ix), wy = weights(y - iy);
-    // The caller has already validated every source sample. Specialize
-    // the contiguous RGB stencil so the compiler can vectorize across channels
+    // Specialize the RGB stencil so the compiler can vectorize across channels
     // without changing the order of the 16 double-precision additions.
     const auto stencil = [&]<unsigned stride, unsigned colors>() {
         const auto step = stride ? stride : image.channels;
         const auto row = std::size_t(image.width) * step;
         const auto* origin = image.pixels.data() + (iy - 1) * row + std::size_t(ix - 1) * step;
+        if constexpr (stride == 4 && finiteSamples && !opaqueRGBA) {
+            // Reduce all 16 comparisons before computing cubic weights. Only
+            // the exact bits of 1.F qualify, even for near-opaque RAW pixels.
+            constexpr auto solid = std::bit_cast<std::uint32_t>(1.F);
+            std::uint32_t masked = 0;
+            for (unsigned j = 0; j < 4; ++j)
+                for (unsigned i = 0; i < 4; ++i)
+                    masked |= std::bit_cast<std::uint32_t>(origin[j * row + 4 * i + 3]) ^ solid;
+            if (masked) {
+                detail::sampleBilinearPixel<true>(image, x, y, false, out);
+                return;
+            }
+        }
+        const auto wx = weights(x - ix), wy = weights(y - iy);
 #if defined(__aarch64__) && defined(__ARM_NEON)
-        if constexpr (stride == 4 && opaqueRGBA) {
+        if constexpr (stride == 4 && (opaqueRGBA || finiteSamples)) {
             reconstructOpaque(origin, row, wx, wy, out);
         } else
 #endif
@@ -70,7 +83,7 @@ inline void sampleRegisteredPixel(const ImageBuffer& image, float x, float y, Re
             for (int j = 0; j < 4; ++j) {
                 for (int i = 0; i < 4; ++i) {
                     const auto* source = origin + j * row + i * step + base;
-                    if constexpr (stride == 4) {
+                    if constexpr (stride == 4 && !finiteSamples) {
                         if (source[3] != 1.F) {
                             detail::sampleBilinearPixel(image, x, y, false, out);
                             return;

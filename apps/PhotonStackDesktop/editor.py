@@ -7,9 +7,37 @@ import edit_jobs as jobs
 from tool_window import ToolWindow, chooser, row
 
 
+def parameter_form(parent, operation, defaults):
+    """Share the same controls and field definitions for edits and replay."""
+    for child in parent.winfo_children():
+        child.destroy()
+    fields = jobs.fields(operation)
+    columns = [parent]
+    if len(fields) > 8:
+        tabs = ttk.Notebook(parent)
+        tabs.pack(fill="x")
+        columns = []
+        for title in ("基本", "高级"):
+            page = ttk.Frame(tabs)
+            tabs.add(page, text=title)
+            columns.append(page)
+    values = {}
+    for i, field in enumerate(fields):
+        line = row(columns[i // 8])
+        value = values[field.key] = tk.StringVar(parent, defaults.get(field.key, field.default))
+        ttk.Label(line, text=field.label, width=16).pack(side="left")
+        if field.choices:
+            entry = ttk.Combobox(line, textvariable=value, state="readonly", values=field.choices, width=18)
+        else:
+            entry = ttk.Entry(line, textvariable=value, width=20)
+        entry.pack(fill="x", expand=True)
+    return values
+
+
 class Editor(ToolWindow):
-    def __init__(self, parent, worker, source, on_result):
+    def __init__(self, parent, worker, source, project, on_result):
         super().__init__(parent, worker, on_result)
+        self.project = project
         self.title("PhotonStack    /    单图编辑与导出")
         self.minsize(870, 540)
         self.source = tk.StringVar(self)
@@ -95,20 +123,9 @@ class Editor(ToolWindow):
 
     def configure_fields(self, *_):
         self.operation = list(jobs.OPERATIONS)[self.tools.current()]
-        for child in self.form.winfo_children():
-            child.destroy()
-        self.values = {}
         display = self.operation == "remove-green" and self.source.get() and Path(self.source.get()).suffix.lower() not in jobs.FITS
         defaults = {"green-method": "average-neutral", "preserve-lightness": "on", "green-threshold": "0"} if display else {}
-        for field in jobs.fields(self.operation):
-            line = row(self.form)
-            value = self.values[field.key] = tk.StringVar(self, defaults.get(field.key, field.default))
-            ttk.Label(line, text=field.label, width=16).pack(side="left")
-            if field.choices:
-                entry = ttk.Combobox(line, textvariable=value, state="readonly", values=field.choices, width=18)
-            else:
-                entry = ttk.Entry(line, textvariable=value, width=20)
-            entry.pack(fill="x", expand=True)
+        self.values = parameter_form(self.form, self.operation, defaults)
         self.update_hint()
 
     def update_hint(self):
@@ -140,9 +157,13 @@ class Editor(ToolWindow):
         target = Path(name)
         values = {k: v.get() for k, v in self.values.items()}
 
+        editing = operation not in ("export", "fits-original")
+
         def render(approval=None):
+            self.project.check_edit_target(target)
             try:
-                return jobs.submit(self.worker, path, target, operation, values, approval, expected_version=identity)
+                return jobs.submit(self.worker, path, target, operation, values, approval,
+                                   expected_version=identity, record=editing)
             except jobs.ApprovalRequired as risk:
                 return risk
 
@@ -154,9 +175,13 @@ class Editor(ToolWindow):
                     self.status.set("已取消导出。")
                 return
             self.folder = target.parent
-            self.on_result(result.path, result.label, parameters={"singleImageOperation": operation, **result.values})
+            parameters = {"singleImageOperation": operation, **result.values}
+            if editing:
+                parameters.update(editInput=str(path), editInputSHA256=result.input_digest,
+                                  editOutputSHA256=result.output_digest)
+            self.on_result(result.path, result.label, parameters=parameters)
             # An export must never make a lossy copy the next editing source.
-            if operation not in ("export", "fits-original"):
+            if editing:
                 self.history[self.index + 1:] = [(target, result.label, None)]
                 self.move(self.index + 1)
             self.status.set(f"{result.summary}    ·    {target}")

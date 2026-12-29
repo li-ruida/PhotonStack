@@ -2,8 +2,14 @@
 #include "photonstack/FileDigest.hpp"
 #include "photonstack/ImageCodec.hpp"
 #include "photonstack/ImageInspector.hpp"
+#include "photonstack/SequenceQualityAnalyzer.hpp"
+#include "photonstack/StarDetector.hpp"
+#include "Luminance.hpp"
 #include "Platform/Paths.hpp"
+#include "Registration/PixelSampler.hpp"
+#include "Registration/TransformGeometry.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <fstream>
 #include <stdexcept>
@@ -22,6 +28,30 @@ using namespace photonstack;
 namespace {
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+// A small rotation from a 2160-wide frame. Rounding the first product
+// separately puts a point just outside the last column back inside it.
+void checkSimilaritySampling() {
+    volatile float angle = .0002561685396F; // Keep the map at runtime, including under LTO.
+    const registration::InverseSimilarity map({1.000067234F, angle, -87.91287231F, -32.47203827F});
+    ImageBuffer band;
+    band.width = 2160;
+    band.height = 4;
+    band.pixels.resize(band.sampleCount(), 1.F);
+    for (std::size_t i = 0; i < band.pixelCount(); ++i) band.pixels[4 * i] = float(i % band.width);
+    auto sample = [&](unsigned x, unsigned y, unsigned firstRow) {
+        const auto [u, v] = map(x, y);
+        std::array<float, 4> values;
+        registration::sampleRegisteredPixel<true>(band, u, v - firstRow,
+                                                   RegistrationInterpolation::Bicubic, values.data());
+        return values;
+    };
+    require(sample(2071, 876, 906) == std::array<float, 4>{}, "similarity edge coverage");
+    const auto interior = sample(425, 0, 31);
+    require(interior[0] == 0x1.00717ep+9F && interior[3] == std::nextafter(1.F, 0.F),
+            "similarity ramp color and coverage");
+    require(map(339, 0).second == 0x1.02e24ep+5F, "similarity vertical coordinate");
 }
 
 #ifdef _WIN32
@@ -88,9 +118,35 @@ void checkSource(const fs::path& path) {
         require(rejected, "reject symlink by default");
     }
 }
+
+// The native RGB weighted sums for (1, 1, 27) and twice that signal
+// change by one ULP if the red or blue multiply-add is rounded separately.
+void checkLuminance() {
+    const auto detailLuma = detail::rec709Luminance<double>(0x1.d20908p+3F, 0x1.b66cep+3F, 0x1.02efcp+5F);
+    require(float(detailLuma) == 0x1.e76bf8p+3F, "multiscale luminance before component separation");
+    ImageBuffer image;
+    image.width = image.height = 16;
+    image.colorEncoding = ColorEncoding::Linear;
+    image.pixels.resize(image.sampleCount());
+    for (std::size_t i = 0; i < image.pixelCount(); ++i) {
+        const float signal = i == 8 * 16 + 8 ? 2.F : 1.F;
+        image.pixels[i * 4] = image.pixels[i * 4 + 1] = signal;
+        image.pixels[i * 4 + 2] = signal * 27;
+        image.pixels[i * 4 + 3] = 1;
+    }
+#ifndef PHOTONSTACK_CPU_ONLY
+    const auto measure = SequenceQualityAnalyzer{}.sample(image, {.measureStars = false});
+    require(measure.ok && measure.sky == 0x1.704816f0068dbp+1, "double precision sky luminance");
+#endif
+    const auto peaks = StarDetector{}.detect(image);
+    require(peaks.ok && peaks.stars.size() == 1 && peaks.stars.front().peak == 0x1.704818p+2F,
+            "single precision registration star luminance");
+}
 } // namespace
 
 int main() {
+    checkLuminance();
+    checkSimilaritySampling();
     std::error_code error;
     const auto root = platform::createCacheDirectory(fs::temp_directory_path(), platform::CacheKind::Stack, error);
     require(!error && !root.empty(), "temporary directory");

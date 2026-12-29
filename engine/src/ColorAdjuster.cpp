@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "DisplayGamut.hpp"
+#include "Luminance.hpp"
 #include "MaskedImageSampling.hpp"
 
 namespace photonstack {
@@ -190,7 +191,7 @@ ColorAdjustmentResult ColorAdjuster::suppressGreenCast(const ImageBuffer& image,
             const float red = image.pixels[offset];
             const float green = image.pixels[offset + 1];
             const float blue = image.pixels[offset + 2];
-            const float luminance = detail::displayLuminance(red, green, blue);
+            const float luminance = detail::rec709Luminance(red, green, blue);
             const float neutralGreen = (red + blue) * 0.5F;
             const float excess = green - neutralGreen;
             if (excess <= options.greenExcessThreshold) {

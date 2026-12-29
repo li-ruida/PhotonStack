@@ -1,3 +1,4 @@
+#include "Luminance.hpp"
 #include "photonstack/StarDetector.hpp"
 #include "photonstack/ParallelRanges.hpp"
 #include "photonstack/StageProfile.hpp"
@@ -31,7 +32,8 @@ float luminanceAt(const ImageBuffer& image, std::uint32_t x, std::uint32_t y) {
     if (image.channels < 3) {
         return image.pixels[offset];
     }
-    return image.pixels[offset] * 0.2126F + image.pixels[offset + 1] * 0.7152F + image.pixels[offset + 2] * 0.0722F;
+    // Preserve the native peak thresholds and the centroids used to register frames.
+    return detail::rec709Luminance(image.pixels[offset], image.pixels[offset + 1], image.pixels[offset + 2]);
 }
 
 StarDetectionResult detectLuminanceBuffer(

@@ -53,8 +53,8 @@ bool fit(const std::vector<Sample>& samples, int channel, int terms, Basis& coef
                 const auto& s = samples[n];
                 for (int i = 0; i < terms; ++i) {
                     for (int j = 0; j < terms; ++j)
-                        system[i][j] += s.basis[i] * s.basis[j];
-                    system[i][terms] += s.basis[i] * s.color[channel];
+                        system[i][j] = std::fma(s.basis[i], s.basis[j], system[i][j]);
+                    system[i][terms] = std::fma(s.basis[i], s.color[channel], system[i][terms]);
                 }
             }
         if (count < std::size_t(std::max(12, 2 * terms)))
@@ -75,7 +75,7 @@ bool fit(const std::vector<Sample>& samples, int channel, int terms, Basis& coef
                 if (k != i) {
                     const double factor = system[k][i];
                     for (int j = i; j <= terms; ++j)
-                        system[k][j] -= factor * system[i][j];
+                        system[k][j] = std::fma(-factor, system[i][j], system[k][j]);
                 }
         }
         for (int i = 0; i < terms; ++i)

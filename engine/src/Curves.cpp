@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "DisplayGamut.hpp"
+#include "Luminance.hpp"
 #include "MaskedImageSampling.hpp"
 
 namespace photonstack {
@@ -136,10 +137,10 @@ void applyLuminanceCurve(const ImageBuffer& image, ImageBuffer& output, std::siz
     const float red = image.pixels[offset];
     const float green = image.pixels[offset + 1];
     const float blue = image.pixels[offset + 2];
-    const float luminance = std::clamp(detail::displayLuminance(red, green, blue), 0.0F, 1.0F);
+    const float luminance = std::clamp(detail::rec709Luminance(red, green, blue), 0.0F, 1.0F);
     const float mapped = sampleCurve(luminance, curve);
     if (preserveGamut) {
-        const double center = detail::displayLuminance<double>(red, green, blue);
+        const double center = detail::rec709Luminance<double>(red, green, blue);
         double scale = 1;
         if (center > 0)
             scale = std::min(scale, mapped / center);

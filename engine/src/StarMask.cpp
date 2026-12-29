@@ -26,21 +26,9 @@ void setMaskPixel(ImageBuffer& mask, std::uint32_t x, std::uint32_t y, float val
     mask.pixels[offset + 3] = 1.0F;
 }
 
-StarDetectionResult detectDisplayStars(const ImageBuffer& image, const StarDetectionOptions& options) {
-    // The display conversion guarantees finite RGBA samples. Preserve the
-    // native multiply-add order at minPeak and the 0.75 large-star threshold.
-    std::vector<float> luma(image.pixelCount()), coverage(image.pixelCount());
-    detail::parallelRanges(luma.size(), 16384, [&](std::size_t begin, std::size_t end) {
-        for (auto i = begin; i < end; ++i) {
-            const auto* rgb = image.pixels.data() + 4 * i;
-            luma[i] = std::fma(rgb[2], .0722F, std::fma(rgb[0], .2126F, rgb[1] * .7152F));
-            coverage[i] = rgb[3];
-        }
-    });
-    return StarDetector{}.detectLuminanceWithCoverage(image.width, image.height, luma, coverage, options);
-}
+} // namespace
 
-StarMaskResult buildMask(const ImageBuffer& image, const StarMaskOptions& options, bool displayFits) {
+StarMaskResult StarMask::create(const ImageBuffer& image, const StarMaskOptions& options) const {
     if (image.empty() || image.channels < 3 || image.pixels.size() != image.sampleCount()) {
         return maskError("ImageBufferInvalid", "Input image must be a non-empty RGB/RGBA float buffer");
     }
@@ -52,8 +40,7 @@ StarMaskResult buildMask(const ImageBuffer& image, const StarMaskOptions& option
         return maskError("ArgumentInvalid", "Star mask options are outside valid ranges");
     }
 
-    const auto detection = displayFits ? detectDisplayStars(image, options.detection)
-                                       : StarDetector{}.detect(image, options.detection);
+    const auto detection = StarDetector{}.detect(image, options.detection);
     if (!detection.ok) {
         return maskError(detection.errorCode, detection.message);
     }
@@ -129,18 +116,12 @@ StarMaskResult buildMask(const ImageBuffer& image, const StarMaskOptions& option
     return result;
 }
 
-} // namespace
-
 StarMaskResult StarMask::createFromDisplayFits(ImageBuffer image, const StarMaskOptions& options) const {
     if (image.colorEncoding != ColorEncoding::Linear || image.channels != 4 || image.empty() ||
         image.pixels.size() != image.sampleCount())
         return maskError("ImageEncodingInvalid", "Expected a linear RGBA FITS display image");
     detail::star_mask_display::apply(image);
-    return buildMask(image, options, true);
-}
-
-StarMaskResult StarMask::create(const ImageBuffer& image, const StarMaskOptions& options) const {
-    return buildMask(image, options, false);
+    return create(image, options);
 }
 
 } // namespace photonstack

@@ -1,3 +1,4 @@
+#include "Luminance.hpp"
 #include <array>
 #include "WeightedQuantile.hpp"
 #include "photonstack/BackgroundExtractor.hpp"
@@ -64,7 +65,7 @@ std::optional<float> gridBackgroundSample(std::vector<WeightedSample>& samples, 
 float luminanceAt(const ImageBuffer& image, std::size_t pixel) {
     const auto offset = pixel * image.channels;
     if (image.channels >= 3) {
-        return image.pixels[offset] * 0.2126F + image.pixels[offset + 1] * 0.7152F + image.pixels[offset + 2] * 0.0722F;
+        return detail::rec709Luminance(image.pixels[offset], image.pixels[offset + 1], image.pixels[offset + 2]);
     }
     return image.pixels[offset];
 }
@@ -511,9 +512,13 @@ BackgroundExtractionResult BackgroundExtractor::extractGrid(const ImageBuffer& i
             const auto cell = static_cast<std::size_t>(gy) * options.columns + gx;
             return values.size() == gridSize ? cell : cell * colorChannels + sampleChannel;
         };
-        const float top = values[index(x0, y0, channel)] + (values[index(x1, y0, channel)] - values[index(x0, y0, channel)]) * tx;
-        const float bottom = values[index(x0, y1, channel)] + (values[index(x1, y1, channel)] - values[index(x0, y1, channel)]) * tx;
-        return top + (bottom - top) * ty;
+        const auto row = [&](std::uint32_t gy) {
+            const float left = values[index(x0, gy, channel)];
+            const float right = values[index(x1, gy, channel)];
+            return std::fma(right - left, tx, left);
+        };
+        const float top = row(y0);
+        return std::fma(row(y1) - top, ty, top);
     };
 
     for (std::uint32_t y = 0; y < image.height; ++y) {

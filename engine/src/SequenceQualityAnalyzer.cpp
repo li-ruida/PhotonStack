@@ -1,3 +1,4 @@
+#include "Luminance.hpp"
 #include "photonstack/StageProfile.hpp"
 #include "photonstack/SequenceQualityAnalyzer.hpp"
 
@@ -80,7 +81,7 @@ double coverageAt(const ImageBuffer& image, std::size_t pixel) {
 double luminanceAt(const ImageBuffer& image, std::size_t pixel) {
     const auto offset = pixel * image.channels;
     return image.channels == 1 ? image.pixels[offset]
-        : .2126 * image.pixels[offset] + .7152 * image.pixels[offset + 1] + .0722 * image.pixels[offset + 2];
+        : detail::rec709Luminance<double>(image.pixels[offset], image.pixels[offset + 1], image.pixels[offset + 2]);
 }
 
 bool validSample(const SequenceFrameSample& f) {

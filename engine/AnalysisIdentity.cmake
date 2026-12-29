@@ -59,7 +59,7 @@ function(photonstack_analysis_identity target)
   # Calibration masters are built with Stacker before measuring the lights.
   set(calibration MasterFrameBuilder Calibrator Stacker FrameNormalizer FrameQualityAnalyzer
     Integration/RobustTile StreamingStackAccumulator)
-  set(measurement SequenceQualityAnalyzer ImageResizer StarCentroid StarDetector StarDetectionStatistics)
+  set(measurement Luminance SequenceQualityAnalyzer ImageResizer StarCentroid StarDetector StarDetectionStatistics)
   set(registration Registration Registration/TransformFit Registration/TransformGeometry
     Registration/SpatialPointIndex Registration/ReferenceCatalogCache Registration/MovingStarCatalog Registration/PixelSampler
     Registration/Resampler Registration/WideFieldFit Registration/WideFieldBootstrap)

@@ -71,8 +71,9 @@ struct InverseSimilarity {
     std::pair<float, float> operator()(std::uint32_t x, std::uint32_t y) const {
         const float targetX = static_cast<float>(x) - dx;
         const float targetY = static_cast<float>(y) - dy;
-        return {(cosine * targetX + sine * targetY) / scale,
-                (-sine * targetX + cosine * targetY) / scale};
+        // A single ULP at the boundary changes coverage and rejection counts.
+        return {std::fma(cosine, targetX, sine * targetY) / scale,
+                std::fma(-sine, targetX, cosine * targetY) / scale};
     }
 };
 

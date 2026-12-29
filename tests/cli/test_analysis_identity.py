@@ -49,6 +49,7 @@ photonstack_analysis_identity(engine)
         "src/Stacker.cpp": "calibration", "src/MasterFrameBuilder.cpp": "calibration",
         "include/photonstack/StarDetector.hpp": "measurement",
         "src/SequenceQualityAnalyzer.cpp": "measurement",
+        "src/Luminance.hpp": "measurement",
         "src/DeepSkyWorkflow.cpp": "common", "src/DeepSkyAnalysisCache.cpp": "common",
         "include/photonstack/Storage/CompactLight.hpp": "common", "src/FrameReadAhead.hpp": "common",
         "src/Registration/NewHelper.hpp": "common",

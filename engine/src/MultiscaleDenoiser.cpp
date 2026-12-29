@@ -1,3 +1,4 @@
+#include "Luminance.hpp"
 #include "photonstack/ParallelRanges.hpp"
 #include "photonstack/MultiscaleDenoiser.hpp"
 #include <algorithm>
@@ -143,16 +144,15 @@ NonlocalDenoiseResult MultiscaleDenoiser::apply(const ImageBuffer& image, const 
             noiseCurrent.resize(count);
             noiseNext.resize(count);
         }
+        const auto componentAt = [component](const float* rgb) {
+            if (component == 0)
+                return float(detail::rec709Luminance<double>(rgb[0], rgb[1], rgb[2]));
+            return rgb[component == 1 ? 0 : 2] - rgb[1];
+        };
         pixels([&](std::size_t p) {
-            const auto i=p*image.channels;
-            current[p]=component==0 ? float(.2126*image.pixels[i]+.7152*image.pixels[i+1]+.0722*image.pixels[i+2]) :
-                image.pixels[i+(component==1?0:2)]-image.pixels[i+1];
-            if(useReference) {
-                const auto j=p*noiseReference->channels;
-                const auto& samples=noiseReference->pixels;
-                noiseCurrent[p]=component==0 ? float(.2126*samples[j]+.7152*samples[j+1]+.0722*samples[j+2]) :
-                    samples[j+(component==1?0:2)]-samples[j+1];
-            }
+            current[p] = componentAt(image.pixels.data() + p * image.channels);
+            if (useReference)
+                noiseCurrent[p] = componentAt(noiseReference->pixels.data() + p * noiseReference->channels);
         });
         for(unsigned scale=0;scale<options.scales;++scale) {
             smooth(current, image.width, image.height, 1 << scale, scratch, next);

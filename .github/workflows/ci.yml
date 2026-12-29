@@ -14,6 +14,7 @@ jobs:
     runs-on: macos-latest
     outputs:
       fits: ${{ steps.parity.outputs.fits }}
+      workflow: ${{ steps.parity.outputs.workflow }}
       edits: ${{ steps.parity.outputs.edits }}
       mosaics: ${{ steps.parity.outputs.mosaics }}
       composites: ${{ steps.parity.outputs.composites }}
@@ -40,6 +41,7 @@ jobs:
         id: parity
         run: |
           python3 tests/portable/test_worker_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
+          python3 tests/portable/test_workflow_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
           python3 tests/portable/test_edit_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
           python3 tests/portable/test_mosaic_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
           python3 tests/portable/test_composite_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
@@ -90,6 +92,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     outputs:
       windows_fits: ${{ steps.windows_parity.outputs.fits }}
+      windows_workflow: ${{ steps.windows_parity.outputs.workflow }}
       windows_edits: ${{ steps.windows_parity.outputs.edits }}
       windows_mosaics: ${{ steps.windows_parity.outputs.mosaics }}
       windows_composites: ${{ steps.windows_parity.outputs.composites }}
@@ -155,6 +158,7 @@ jobs:
           $dest = Join-Path $env:RUNNER_TEMP "PhotonStack FITS"
           Expand-Archive build/worker/PhotonStack-windows-x64.zip -DestinationPath $dest
           python tests/portable/test_worker_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
+          python tests/portable/test_workflow_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tests/portable/test_edit_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -212,4 +216,10 @@ jobs:
         run: |
           echo "macOS $MACOS"
           echo "Windows $WINDOWS"
+          test -n "$MACOS" && test "$MACOS" = "$WINDOWS"
+      - name: Require identical registered masters, rejection maps and developed pixels
+        env:
+          MACOS: ${{ needs.macos-build-test.outputs.workflow }}
+          WINDOWS: ${{ needs.cpu-worker.outputs.windows_workflow }}
+        run: |
           test -n "$MACOS" && test "$MACOS" = "$WINDOWS"

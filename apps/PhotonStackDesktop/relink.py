@@ -51,6 +51,23 @@ def _mosaic_records(data):
             yield params, mosaic_rows(params)
 
 
+def composite_inputs(data):
+    """External layer or mask inputs. Archived products have their own location and identity."""
+    artifacts = data.get("artifacts", [])
+    products = None
+    for item in artifacts:
+        params = item.get("parameters", {})
+        if "compositeInputsV1" not in params:
+            continue
+        from composite_jobs import composite_rows
+        if products is None:
+            products = {reference(url).as_posix() for a in artifacts for url in a.get("outputURLs", [])}
+        for row in composite_rows(params):
+            for source in (row["source"], row["mask"]):
+                if source and source["path"] not in products:
+                    yield source
+
+
 def panel_frames(data):
     for asset in data["assets"]:
         if asset.get("mosaicFolder") is not None:
@@ -73,20 +90,10 @@ def evidence(data, report=None):
             path = key(row["path"])
             if historical.setdefault(path, row["sha256"]) != row["sha256"]:
                 historical[path] = None
-    # Composite history can pin an unanalysed asset or mask. Archived
-    # products have independent identities and must not authorize a relink.
-    artifacts = data.get("artifacts", [])
-    products = {reference(url).as_posix() for item in artifacts for url in item.get("outputURLs", [])}
-    for item in artifacts:
-        params = item.get("parameters", {})
-        if "compositeInputsV1" in params:
-            from composite_jobs import composite_rows
-            for row in composite_rows(params):
-                for source in (row["source"], row["mask"]):
-                    if source and source["path"] not in products:
-                        path, digest = key(source["path"]), source["sha256"]
-                        if historical.setdefault(path, digest) != digest:
-                            historical[path] = None
+    for source in composite_inputs(data):
+        path, digest = key(source["path"]), source["sha256"]
+        if historical.setdefault(path, digest) != digest:
+            historical[path] = None
     for path, digest in historical.items():
         if not sources.get(path):
             sources[path] = digest

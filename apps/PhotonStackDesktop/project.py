@@ -293,8 +293,13 @@ class Project:
         sources = [a for a in self.data["assets"] if a.get("role", "light") in ("light", "mosaic")]
         sources.extend({"originalURL": url} for url in relink.panel_frames(self.data) if relink.key(url) in hashes)
         matches = relink.folder_matches(sources, hashes, folder)
+        # Unrelated external masks may share no ancestor directory with
+        # the light frames. Preserve the relative paths of each group.
+        layers = [{"originalURL": path} for path in dict.fromkeys(
+            item["path"] for item in relink.composite_inputs(self.data)) if relink.key(path) not in matches]
+        matches.update(relink.folder_matches(layers, hashes, folder))
         if not matches:
-            raise ValueError("未找到内容摘要一致且需要重连的亮场或拼接面板。没有摘要时请逐张确认。")
+            raise ValueError("未找到内容摘要一致且需要重连的亮场、面板或图层来源。")
         state = relink.relocate(self.data, matches, hashes, KINDS)
         self.asset_names = validate(state)
         self.data = state

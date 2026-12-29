@@ -73,8 +73,12 @@ def main():
     resources = native / "Resources"
     worker = args.libraw_worker or native / "MacOS/photonstack"
     if args.libraw_worker:
-        versions = [subprocess.check_output([p, "--version"]) for p in (worker, native / "MacOS/photonstack")]
-        if versions[0] != versions[1]:
+        def version(binary):
+            # Separate CMake configurations can have distinct build times.
+            lines = subprocess.check_output([binary, "--version"], text=True).splitlines()
+            return [line for line in lines if not line.startswith("Build ")]
+
+        if version(worker) != version(native / "MacOS/photonstack"):
             raise ValueError("The optional worker and native app must be from the same version")
     output = args.out_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)

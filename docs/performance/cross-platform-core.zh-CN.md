@@ -133,3 +133,14 @@ python3 tools/scripts/package-portable-macos.py --native-app build/PhotonStack.a
 ```
 
 打包时使用单独的运行库目录，包含 install name 为 `@rpath/libraw_r.25.dylib` 的线程安全库和通过 `@loader_path` 加载的 JPEG 依赖。提供含 Third-Party-Notices.txt、对应许可证和原始源码的目录。打包工具另生成 PhotonStackPortableLibRaw 并检查异地启动。四张合成 RGGB DNG、三种去马赛克模式的对照中，Mac LibRaw 0.22.3 按默认浮点收缩方式编译仍有末位差异。只对该依赖设置 `-ffp-contract=off` 后，12 份科学 FITS 与 Windows x64 工作器逐字节一致。此结论受相机、库配置和输入影响。跨设备交换时，保留同一份线性 FITS 最便于复核。
+
+### 实拍 NEF 的交换边界
+
+两张 Nikon Z6 III 高效压缩 NEF 在三档插值设置下均可由 Mac 的 Apple RAW 输出 6048 × 4032 科学 FITS。两端的 LibRaw 0.22.3 均拒绝这组文件，六次均无输出。请保留 NEF 原件，先在 Mac 默认版导出线性 FITS，再把 FITS 用作跨端处理的输入。Windows 工作者将这六份 FITS 重新导出，文件摘要和所有 RGB、覆盖率分量均与输入相同。该检查只覆盖像素交换，不代表相机元数据完整保留，也不代表其他 NEF 可以直接解码。
+
+```sh
+photonstack convert --input frame.NEF --output frame-linear.fits \
+  --fits-values scientific --raw-linear on --raw-demosaic high
+```
+
+图层合成的手选原片和蒙版也可通过「匹配目录」按摘要找回，重连不会把它们加入亮场。Swift 再保存时可能更新归档产物的地址。若旧外部文件已离线，只有文件名与摘要唯一对应的已验证归档副本才可替代。旧路径已换图、候选不唯一或重放后的输入摘要变化时，停止合成。

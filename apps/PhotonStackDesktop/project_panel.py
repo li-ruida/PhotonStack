@@ -171,7 +171,7 @@ class ProjectPanel:
         self.app.submit(lambda: self.project.relink(index, path, self.app.report), self.relinked, False)
 
     def relink_folder(self):
-        folder = filedialog.askdirectory(title="按 SHA-256 匹配亮场与面板，只重连内容完全一致的文件",
+        folder = filedialog.askdirectory(title="按 SHA-256 匹配亮场、面板、图层和蒙版，只重连内容完全一致的文件",
                                          parent=self.app.root, mustexist=True)
         if folder:
             self.app.submit(lambda: self.project.relink_folder(folder, self.app.report), self.relinked, False)

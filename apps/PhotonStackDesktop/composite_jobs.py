@@ -14,7 +14,7 @@ from edit_replay import Recipe, Step
 from journal import check_leaf, unique_keys
 import layer_sources
 from layer_sources import Source
-from project_files import asset_identity, native, reference, source_version, stamp
+from project_files import asset_identity, local_path, native, reference, source_version, stamp
 from worker import invoke_streamed
 
 
@@ -93,6 +93,19 @@ def previous(project, params):
     def restore(row):
         key = row["path"]
         product = project.products.get(key)
+        if product is None:
+            # A subsequent Swift save can re-key a product to its archive
+            # URL without rewriting nested JSON. Never bypass a changed
+            # original, or infer a replacement from a file name alone.
+            original = local_path(key)
+            if original is None or not os.path.lexists(original):
+                name = reference(key).name
+                matches = [p for p in project.products.values() if p.entry and p.path.name == name
+                           and p.entry["digest"] == row["sha256"]]
+                if len(matches) > 1:
+                    raise ValueError(f"合成记录匹配多份同名归档，无法确认来源    {name}")
+                if matches:
+                    product = matches[0]
         source = layer_sources.file_source(product.checked() if product else native(key))
         recipe = _recipe(row)
         return replace(source, label=source.label + ("  ·  全尺寸重放" if recipe else ""), logical_path=key,

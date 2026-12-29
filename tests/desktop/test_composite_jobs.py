@@ -42,6 +42,31 @@ class CompositeJobs(unittest.TestCase):
         self.assertEqual(list(map(digest, self.paths)), self.before)
         self.assertFalse(list(self.root.glob(".photonstack-composite-*")))
 
+    def test_folder_reconnects_external_layers_and_masks_without_adding_lights(self):
+        project = Project([])
+        _, params = jobs.run(self.worker, [Layer(self.back), Layer(self.front, "screen", .5, self.mask)], self.output)
+        project.add_result([self.output], "图层合成", parameters=params)
+        package = self.root / "工程.photonstack"
+        project.save(package, self.worker.defaults)
+        reopened = Project.open(package)
+        target = self.root / "异地"
+        target.mkdir()
+        copied = [target / p.name for p in self.paths]
+        for source, dest in zip(self.paths, copied):
+            dest.write_bytes(source.read_bytes())
+        copied[2].write_bytes(self.paths[1].read_bytes())
+        self.assertEqual(reopened.relink_folder(target), 2)
+        rows = jobs.previous(reopened, reopened.data["artifacts"][0]["parameters"])
+        self.assertEqual(rows[1].mask.path, self.paths[2])
+        copied[2].write_bytes(self.paths[2].read_bytes())
+        self.assertEqual(reopened.relink_folder(target), 1)
+        rows = jobs.previous(reopened, reopened.data["artifacts"][0]["parameters"])
+        self.assertEqual([rows[0].source.path, rows[1].source.path, rows[1].mask.path], copied)
+        self.assertEqual(reopened.inputs, [])
+        result = target / "重放.fits"
+        jobs.run(self.worker, rows, result)
+        self.assertEqual(digest(self.output), digest(result))
+
     def test_blend_mask_weights_and_progress(self):
         for mode, blend in (("normal", .75), ("lighten", .75), ("screen", .8125),
                             ("multiply", .1875), ("overlay", .375)):
@@ -129,6 +154,32 @@ class CompositeJobs(unittest.TestCase):
         rerun = self.root / "重放.fits"
         jobs.run(self.worker, layers, rerun)
         self.assertEqual(digest(self.output), digest(rerun))
+
+    def test_swift_resave_rekeys_mask_without_changing_nested_record(self):
+        project = Project()
+        package = self.root / "原生再保存.photonstack"
+        mask = self.root / "独立蒙版.fit"
+        mask.write_bytes(self.mask.path.read_bytes())
+        _, params = jobs.run(self.worker, [Layer(self.front, mask=file_source(mask))], self.output)
+        project.add_result([mask], "蒙版", kind="mask")
+        project.save(package, self.worker.defaults)
+        product = project.products.pop(mask.as_posix())
+        project.products[product.path.as_posix()] = product
+        mask.unlink()
+        layer, = jobs.previous(project, params)
+        self.assertEqual(layer.mask.path, product.path)
+        self.assertEqual(layer.mask.logical_path, mask.as_posix())
+        replay = self.root / "再合成.fits"
+        jobs.run(self.worker, [layer], replay)
+        self.assertEqual(digest(replay), digest(self.output))
+        project.products["copy"] = product
+        with self.assertRaisesRegex(ValueError, "多份"):
+            jobs.previous(project, params)
+        mask.write_bytes(self.front.path.read_bytes())
+        layer, = jobs.previous(project, params)
+        self.assertEqual(layer.mask.path, mask)
+        with self.assertRaisesRegex(ValueError, "摘要"):
+            jobs.run(self.worker, [layer], self.root / "禁止.fits")
 
     def test_invalid_settings_do_not_launch_or_replace(self):
         bad = [dict(blend="unknown"), dict(opacity=-1), dict(opacity=True), dict(invert=True),

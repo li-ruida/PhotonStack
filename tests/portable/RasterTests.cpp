@@ -49,7 +49,47 @@ void check(const fs::path& file, const ImageBuffer& input, ImageWriteOptions opt
     require(proxy.ok && proxy.image.width == 13 && proxy.image.height <= 4, "proxy dimensions");
 }
 
+void checkStraightPNG(const fs::path& dir, ImageWriteBitDepth depth) {
+    ImageBuffer input;
+    input.width = 7;
+    input.height = 3;
+    input.colorEncoding = ColorEncoding::SRGB;
+    const unsigned max = depth == ImageWriteBitDepth::Sixteen ? 65535 : 255;
+    const unsigned alpha[] = {0, 1, 2, 7, max / 2, max - 1, max};
+    input.pixels.resize(input.sampleCount());
+    for (unsigned p = 0; p < input.pixelCount(); ++p) {
+        const float scale = static_cast<float>(max);
+        input.pixels[4 * p] = (max - p) / scale;
+        input.pixels[4 * p + 1] = (max / 2 + p) / scale;
+        input.pixels[4 * p + 2] = (p + 1) / scale;
+        input.pixels[4 * p + 3] = alpha[p % input.width] / scale;
+    }
+    const ImageCodec codec;
+    const ImageWriteOptions options{.bitDepth = depth, .straightPNG = true};
+    const auto file = dir / "straight.PNG", rows = dir / "straight-rows.png";
+    require(codec.write(input, file, options).ok, "write straight PNG");
+    require(codec.writeRows(input, rows, [&](const auto& consume) {
+        const auto stride = input.width * 4;
+        for (unsigned y = 0; y < input.height; ++y)
+            if (!consume(y, input.pixels.data() + y * stride, stride)) return false;
+        return true;
+    }, options).ok, "write straight PNG rows");
+    for (const auto& path : {file, rows}) {
+        const auto decoded = codec.read(path, {.straightPNG = true});
+        require(decoded.ok && decoded.image.width == input.width && decoded.image.height == input.height &&
+                    decoded.image.colorEncoding == ColorEncoding::SRGB && decoded.image.channels == 4 &&
+                    decoded.image.pixels == input.pixels,
+                "straight PNG changed RGB or coverage");
+    }
+    std::string original, requested;
+    require(codec.encodedTIFFSHA256(input, {.bitDepth = depth}, original).ok &&
+                codec.encodedTIFFSHA256(input, options, requested).ok && original == requested,
+            "PNG option changed TIFF export");
+}
+
 void run(const fs::path& dir) {
+    checkStraightPNG(dir, ImageWriteBitDepth::Eight);
+    checkStraightPNG(dir, ImageWriteBitDepth::Sixteen);
     // Independently rounded sRGB values at two 16-bit code boundaries.
     const float linear[] = {3182.F / 4096, 2733.F / 4096, 0.F, 1.F};
     std::uint8_t codes[8]{};

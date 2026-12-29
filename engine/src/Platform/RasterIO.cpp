@@ -86,7 +86,8 @@ struct Png {
             image.pixels[i] = depth == 16 ? (bytes[i * 2] * 256 + bytes[i * 2 + 1]) / 65535.F : bytes[i] / 255.F;
         return true;
     }
-    bool encode(FILE* file, const ImageBuffer& image, Bytes& rgba, bool wide, const Bytes& profile) {
+    bool encode(FILE* file, const ImageBuffer& image, Bytes& rgba, bool wide, const Bytes& profile,
+                const ImageWriteOptions& options) {
         if (!info)
             return false;
         if (setjmp(png_jmpbuf(png)))
@@ -94,12 +95,17 @@ struct Png {
         png_init_io(png, file);
         png_set_IHDR(png, info, image.width, image.height, wide ? 16 : 8, PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_NONE,
                      PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-        png_set_iCCP(png, info, "RGB", PNG_COMPRESSION_TYPE_BASE, profile.data(),
-                     static_cast<unsigned>(profile.size()));
+        // ImageIO recognizes the standard sRGB chunk without re-rendering
+        // through an ICC transform and a premultiplied bitmap context.
+        if (options.straightPNG && options.colorSpace == ImageWriteColorSpace::SRGB)
+            png_set_sRGB(png, info, PNG_sRGB_INTENT_PERCEPTUAL);
+        else
+            png_set_iCCP(png, info, "RGB", PNG_COMPRESSION_TYPE_BASE, profile.data(),
+                         static_cast<unsigned>(profile.size()));
         png_write_info(png, info);
-        // Shared quantization emits associated alpha. PNG requires straight RGB.
+        // Legacy callers supply associated colors. Layer exports are already straight.
         const unsigned max = wide ? 65535 : 255;
-        for (std::size_t p = 0; p < image.pixelCount(); ++p) {
+        for (std::size_t p = 0; !options.straightPNG && p < image.pixelCount(); ++p) {
             auto* pixel = rgba.data() + p * (wide ? 8 : 4);
             const unsigned alpha = wide ? pixel[6] * 256 + pixel[7] : pixel[3];
             if (alpha == max)
@@ -429,15 +435,16 @@ bool decodeFile(const std::filesystem::path& path, ImageFormat format, RasterDat
     return false;
 }
 
-bool encodeFile(const std::filesystem::path& path, const ImageBuffer& image, Bytes& rgba, bool wide, float quality,
+bool encodeFile(const std::filesystem::path& path, const ImageBuffer& image, Bytes& rgba, bool wide,
+                const ImageWriteOptions& options,
                 const Bytes& profile, std::string* digest) {
     const auto ext = lowercaseExtension(path);
     if (digest) return false;
     auto file = openFile(path, true);
     if (!file)
         return false;
-    const bool ok = ext == ".png" ? Png(true).encode(file.get(), image, rgba, wide, profile)
-                                    : Jpeg().encode(file.get(), image, rgba, quality, profile);
+    const bool ok = ext == ".png" ? Png(true).encode(file.get(), image, rgba, wide, profile, options)
+                                   : Jpeg().encode(file.get(), image, rgba, options.quality, profile);
     return std::fclose(file.release()) == 0 && ok;
 }
 } // namespace photonstack::raster

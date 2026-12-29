@@ -106,3 +106,30 @@ python3 tools/scripts/qa/preview_parity.py "$REFERENCE" "$CANDIDATE" \
 ```
 
 NEF 比较使用 `--backend cpu`。在具备 Python 3.12 和 Tk 的主机上，运行 `python3.12 tests/desktop/test_workspace.py "$CANDIDATE" --benchmark` 检查预览切换、缓存复用、主片显影和原片保护。附加的 5,000 行选片测试交替执行四组，每组预热一次后取十次标记的中位数。强制重建全表约 26 毫秒，只更新变化行约 0.66 毫秒。计时包含同步 Tk 更新，不含读取原片和分析图像。
+
+## 全幅解码与跨端图层
+
+- 全幅 FITS 显示解码按连续块并行统计最小值和最大值，按原次序合并，保留正负零、空白值和非有限值的判定。科学解码在写入最后一个通道时填充覆盖率。传感器校正和 CFA 插值保留原流程。与 `e8d33ab` 对照，707 组像素、头信息、序列化或错误结果一致。6048 × 4032 实拍叠后 RGBA Float32 主片四组中位数，显示解码 300.16 → 181.98 ms，科学解码 114.71 → 110.30 ms，科学解码带无效值掩码 119.49 → 118.99 ms。这里仅测解码。
+- 共享工作台的「处理工具 → 图层合成」可以从原生工程读取图层，另选全尺寸图像与蒙版，调整顺序、显示、混合方式、不透明度、反相、浓度和羽化。「上次合成」恢复已保存成片的可见图层。原工程的编辑图、隐藏图层及未知字段不改写。对来源不明确、依赖预览、需要重新生成星点或笔刷蒙版的图层，需明确选择全尺寸来源。显示合成不会保存为线性科学主片。要保留原始 FITS 的样本、WCS 和扩展 HDU，请走「单图编辑与导出」中的原样导出。
+- `layer_sources.py` 在一次解析中共用素材、归档和编辑图索引，`composite_jobs.py` 负责全幅重放、来源校验与新文件发布，`LayerCompositor` 只接收显示 RGBA 缓冲区。底层决定画幅，后续图层左下角对齐。蒙版取绿色通道乘以透明度，按像素中心双线性缩放。羽化以图层短边乘以比例作为高斯标准差，边界延伸，核半径取六倍标准差向上取整。采用正常、滤色、变亮、正片叠底和叠加五种混合模式。合成采用浮点计算，输出非预乘 16 位 PNG 或带 `PSCOLOR=SRGB-DISPLAY` 的 32 位显示 FITS。FITS 图层按显示范围归一化，蒙版使用 0 至 1 原值。CFA 需先显影。
+- `tests/portable/test_composite_parity.py` 独立验证每个像素的 RGB、覆盖率、缩放与羽化并输出整份 FITS 的摘要。共享渲染与原生 Core Image 的算法有差异。用原生 LayerRenderer 生成的 74 组 16 位 PNG 对照中，71 组的每个分量最多相差 1 个码值，8 位蒙版放大一组最多差 8，另两组羽化最多差 554。原生 Mac 图层导出仍使用原渲染器。
+
+```sh
+photonstack layer-compose --output display.png --layer base.png \
+  --layer stars.png --blend screen --opacity 0.75 --mask sky.png --density 0.8
+```
+
+## 可选的 macOS LibRaw 处理器
+
+原生 Mac 与默认共享工作台保留 Apple RAW。需要对照 Windows 解码结果时，可单独编译 CMake 处理器。Apple 平台的显示图像仍使用 ImageIO，开启此选项后 RAW 元数据、全幅与预览解码统一使用 LibRaw，禁用 Apple 专用分带。不同解码器的分析缓存隔离。SwiftPM 的默认构建不依赖 LibRaw。
+
+```sh
+cmake -S . -B build/libraw -DCMAKE_BUILD_TYPE=Release -DPHOTONSTACK_APPLE_LIBRAW=ON \
+  -DLIBRAW_INCLUDE_DIR="$LIBRAW_ROOT" -DLIBRAW_LIBRARY="$DYLIB_DIR/libraw_r.25.dylib"
+cmake --build build/libraw --target photonstack -j 6
+python3 tools/scripts/package-portable-macos.py --native-app build/PhotonStack.app \
+  --libraw-worker build/libraw/apps/PhotonStackCLI/photonstack \
+  --libraw-libraries "$DYLIB_DIR" --libraw-notices "$NOTICES"
+```
+
+打包时使用单独的运行库目录，包含 install name 为 `@rpath/libraw_r.25.dylib` 的线程安全库和通过 `@loader_path` 加载的 JPEG 依赖。提供含 Third-Party-Notices.txt、对应许可证和原始源码的目录。打包工具另生成 PhotonStackPortableLibRaw 并检查异地启动。四张合成 RGGB DNG、三种去马赛克模式的对照中，Mac LibRaw 0.22.3 按默认浮点收缩方式编译仍有末位差异。只对该依赖设置 `-ffp-contract=off` 后，12 份科学 FITS 与 Windows x64 工作器逐字节一致。此结论受相机、库配置和输入影响。跨设备交换时，保留同一份线性 FITS 最便于复核。

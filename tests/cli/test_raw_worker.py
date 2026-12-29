@@ -64,7 +64,7 @@ def dng(width=WIDTH, height=HEIGHT):
     return dng_header(width, height) + pixels
 
 
-def check_stack(cli, root):
+def check_stack(cli, root, apple_bands=True):
     # Two full Core Image bands and a short tail. Neither the band nor
     # the complete frame ends on a random-access block boundary.
     width, height = 1030, 1050
@@ -88,6 +88,8 @@ def check_stack(cli, root):
         images.append(hashlib.sha256(output.read_bytes()).digest())
     assert len(set(images)) == 1
     assert [hashlib.sha256(p.read_bytes()).digest() for p in lights] == original
+    if not apple_bands:
+        return
     check_registration(cli, root, width, height)
     bands = root / "bands"
     bands.mkdir()
@@ -201,7 +203,19 @@ def check(cli, root):
     assert info["path"] == str(source)
     assert (info["format"], info["width"], info["height"]) == ("RAW", WIDTH, HEIGHT)
     assert info["metadata"]["cameraModel"] == "Synthetic"
-    backend = "apple-raw" if sys.platform == "darwin" else "libraw"
+    backend = "apple-raw" if sys.platform == "darwin" and "--libraw" not in sys.argv[2:] else "libraw"
+    assert info["metadata"]["rawDecoder"] == ("Apple RAW / ImageIO" if backend == "apple-raw" else "LibRaw")
+    preview = root / "preview.png"
+    report = run("preview", "--input", source, "--width", "113", "--output", preview)
+    assert report["decodeBackend"] == backend and not report["decodeFallback"]
+    assert (report["width"], report["height"]) == (113, 85)
+    if backend == "libraw":
+        # A readable raster carrying a RAW suffix must not fall back to ImageIO.
+        disguised = root / "not-a-camera.dng"
+        disguised.write_bytes(preview.read_bytes())
+        for args in (("inspect", disguised), ("preview", "--input", disguised, "--output", root / "invalid.png")):
+            assert subprocess.run([cli, *args], cwd=root, capture_output=True).returncode != 0
+        assert not (root / "invalid.png").exists()
     for linear in ("on", "off"):
         output = root / f"{linear}.tiff"
         report = run("raw", "convert", "--input", source, "--output", output,
@@ -235,8 +249,8 @@ def check(cli, root):
     raw = next(s for s in stages if s["name"] == "raw-decode")
     assert raw["executed"] and raw["wallSeconds"] > 0 and raw["backend"] == "cpu" and raw["gpuSeconds"] == 0, raw
     assert hashlib.sha256(source.read_bytes()).digest() == original
-    if backend == "apple-raw":
-        check_stack(cli, root)
+    if sys.platform == "darwin":
+        check_stack(cli, root, apple_bands=backend == "apple-raw")
 
 
 if __name__ == "__main__":

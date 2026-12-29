@@ -119,7 +119,7 @@ public:
 
 namespace raster {
 void encodePixels(const float* src, std::size_t count, std::uint8_t* dst, ColorEncoding encoding,
-                  ImageWriteColorSpace space, bool flatten, bool wide) {
+                  ImageWriteColorSpace space, bool flatten, bool wide, bool straight) {
     const bool transfer = encoding == ColorEncoding::Linear && space == ImageWriteColorSpace::SRGB;
     for (std::size_t pixel = 0; pixel < count; ++pixel, src += 4, dst += wide ? 8 : 4) {
         const float alpha = finiteUnitValue(src[3]);
@@ -130,7 +130,7 @@ void encodePixels(const float* src, std::size_t count, std::uint8_t* dst, ColorE
             } else dst[c] = static_cast<std::uint8_t>(code);
         };
         for (int c = 0; c < 3; ++c) {
-            if (transfer && (alpha == 1.F || flatten)) {
+            if (transfer && (alpha == 1.F || flatten || straight)) {
                 const float x = flatten ? finiteUnitValue(src[c]) * alpha : src[c];
                 if (wide) {
                     static const LinearSRGBCodes<65535> codes;
@@ -141,7 +141,7 @@ void encodePixels(const float* src, std::size_t count, std::uint8_t* dst, ColorE
                 }
             } else {
                 const float v = flatten ? colorComponentFlattenedToBlack(src[c], alpha, encoding, space)
-                                        : colorComponentForOutput(src[c], encoding, space) * alpha;
+                                        : colorComponentForOutput(src[c], encoding, space) * (straight ? 1.F : alpha);
                 put(c, wide ? floatToUInt16(v) : floatToByte(v));
             }
         }
@@ -158,7 +158,7 @@ std::size_t PixelSource::read(std::uint64_t position, std::span<std::uint8_t> ou
     std::size_t pixel = position / stride;
     auto partial = [&](std::size_t skip, std::size_t n) {
         std::array<std::uint8_t, 8> temp;
-        encodePixels(image.pixels.data() + pixel * 4, 1, temp.data(), image.colorEncoding, space, flatten, wide);
+        encodePixels(image.pixels.data() + pixel * 4, 1, temp.data(), image.colorEncoding, space, flatten, wide, straight);
         std::copy_n(temp.data() + skip, n, output.data());
         output = output.subspan(n);
         ++pixel;
@@ -168,7 +168,7 @@ std::size_t PixelSource::read(std::uint64_t position, std::span<std::uint8_t> ou
     if (whole) {
         detail::parallelRanges(whole, 16384, [&](std::size_t first, std::size_t last) {
             encodePixels(image.pixels.data() + (pixel + first) * 4, last - first, output.data() + first * stride,
-                         image.colorEncoding, space, flatten, wide);
+                         image.colorEncoding, space, flatten, wide, straight);
         });
         pixel += whole;
         output = output.subspan(whole * stride);
@@ -178,8 +178,8 @@ std::size_t PixelSource::read(std::uint64_t position, std::span<std::uint8_t> ou
 }
 
 std::vector<std::uint8_t> encodedPixels(const ImageBuffer& image, ImageWriteColorSpace space,
-                                        bool flatten, bool wide) {
-    const PixelSource source{image, space, flatten, wide};
+                                        bool flatten, bool wide, bool straight) {
+    const PixelSource source{image, space, flatten, wide, straight};
     std::vector<std::uint8_t> bytes(source.size());
     source.read(0, bytes);
     return bytes;

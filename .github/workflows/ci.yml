@@ -16,6 +16,7 @@ jobs:
       fits: ${{ steps.parity.outputs.fits }}
       edits: ${{ steps.parity.outputs.edits }}
       mosaics: ${{ steps.parity.outputs.mosaics }}
+      composites: ${{ steps.parity.outputs.composites }}
 
     steps:
       - name: Checkout
@@ -39,6 +40,7 @@ jobs:
           python3 tests/portable/test_worker_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
           python3 tests/portable/test_edit_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
           python3 tests/portable/test_mosaic_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
+          python3 tests/portable/test_composite_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
 
       - name: Swift workspace, storage and CLI integration
         shell: bash
@@ -86,6 +88,7 @@ jobs:
       windows_fits: ${{ steps.windows_parity.outputs.fits }}
       windows_edits: ${{ steps.windows_parity.outputs.edits }}
       windows_mosaics: ${{ steps.windows_parity.outputs.mosaics }}
+      windows_composites: ${{ steps.windows_parity.outputs.composites }}
     strategy:
       fail-fast: false
       matrix:
@@ -150,6 +153,8 @@ jobs:
           python tests/portable/test_edit_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tests/portable/test_mosaic_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/portable/test_composite_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
 
   fits-parity:
     name: Compare macOS and Windows FITS and TIFF results
@@ -171,6 +176,12 @@ jobs:
         run: |
           echo "macOS $MACOS"
           echo "Windows $WINDOWS"
+          test -n "$MACOS" && test "$MACOS" = "$WINDOWS"
+      - name: Require identical display composites, alpha and mask weights
+        env:
+          MACOS: ${{ needs.macos-build-test.outputs.composites }}
+          WINDOWS: ${{ needs.cpu-worker.outputs.windows_composites }}
+        run: |
           test -n "$MACOS" && test "$MACOS" = "$WINDOWS"
       - name: Require identical edited FITS files and full-depth TIFF samples
         env:

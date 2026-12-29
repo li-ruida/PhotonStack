@@ -16,6 +16,7 @@ set(PHOTONSTACK_PORTABLE_SOURCES
   src/Platform/RasterMetadata.cpp
   src/FileDigest.cpp
   src/ImageCodec.cpp
+  src/LayerCompositor.cpp
   src/ImageExport.cpp
   src/ImageInspector.cpp
   src/RawCodec.cpp
@@ -48,6 +49,11 @@ function(photonstack_link_platform target)
     target_link_libraries(${target} PRIVATE OpenSSL::Crypto)
   endif()
 endfunction()
+
+option(PHOTONSTACK_APPLE_LIBRAW "Decode camera RAW files on macOS with LibRaw instead of Core Image" OFF)
+if(PHOTONSTACK_APPLE_LIBRAW AND (NOT APPLE OR PHOTONSTACK_PORTABLE_ONLY))
+  message(FATAL_ERROR "PHOTONSTACK_APPLE_LIBRAW requires a full macOS build")
+endif()
 
 if(PHOTONSTACK_PORTABLE_ONLY)
   add_library(photonstack_portable STATIC ${PHOTONSTACK_PORTABLE_SOURCES})
@@ -136,23 +142,28 @@ add_library(photonstack_engine STATIC
 if(APPLE)
   target_sources(photonstack_engine PRIVATE src/AppleRawDecoder.mm src/MetalCompute.mm)
   target_compile_options(photonstack_engine PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
+  if(PHOTONSTACK_APPLE_LIBRAW)
+    target_compile_definitions(photonstack_engine PUBLIC PHOTONSTACK_APPLE_LIBRAW=1)
+  endif()
 endif()
 photonstack_link_platform(photonstack_engine)
 
-# The Apple build always uses ImageIO and Core Image. Only the full CPU
-# worker depends on external raster libraries, supplied by the host.
+# Camera RAW selection is independent of the platform's display raster codecs.
 if(NOT APPLE)
   find_package(PNG REQUIRED)
   find_package(JPEG REQUIRED)
   find_package(TIFF REQUIRED)
   find_path(LCMS2_INCLUDE_DIR lcms2.h REQUIRED)
   find_library(LCMS2_LIBRARY NAMES lcms2 REQUIRED)
+  target_include_directories(photonstack_engine PRIVATE ${LCMS2_INCLUDE_DIR})
+  target_link_libraries(photonstack_engine PRIVATE PNG::PNG JPEG::JPEG TIFF::TIFF ${LCMS2_LIBRARY})
+  target_compile_definitions(photonstack_engine PUBLIC PHOTONSTACK_SYSTEM_RASTER=1)
+endif()
+if(NOT APPLE OR PHOTONSTACK_APPLE_LIBRAW)
   find_path(LIBRAW_INCLUDE_DIR libraw/libraw.h REQUIRED)
   find_library(LIBRAW_LIBRARY NAMES raw_r raw libraw REQUIRED)
-  target_include_directories(photonstack_engine PRIVATE ${LCMS2_INCLUDE_DIR} ${LIBRAW_INCLUDE_DIR})
-  target_link_libraries(photonstack_engine PRIVATE PNG::PNG JPEG::JPEG TIFF::TIFF
-    ${LCMS2_LIBRARY} ${LIBRAW_LIBRARY})
-  target_compile_definitions(photonstack_engine PUBLIC PHOTONSTACK_SYSTEM_RASTER=1)
+  target_include_directories(photonstack_engine PRIVATE ${LIBRAW_INCLUDE_DIR})
+  target_link_libraries(photonstack_engine PRIVATE ${LIBRAW_LIBRARY})
 endif()
 
 target_include_directories(photonstack_engine

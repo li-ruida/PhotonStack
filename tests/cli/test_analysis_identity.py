@@ -16,7 +16,7 @@ def configure(root, *args):
     return ids
 
 
-def check(root, apple):
+def check(root, apple, apple_libraw=False):
     engine = Path(__file__).resolve().parents[2] / "engine"
     root.mkdir()
     for name in ("AnalysisIdentity.cmake", "AnalysisIdentity.hpp.in"):
@@ -28,6 +28,7 @@ project(Identity NONE)
 set(CMAKE_CONFIGURATION_TYPES "")
 set(CMAKE_BUILD_TYPE Release)
 set(APPLE """ + ("ON" if apple else "OFF") + """)
+set(PHOTONSTACK_APPLE_LIBRAW """ + ("ON" if apple_libraw else "OFF") + """)
 set(PNG_LIBRARY "${CMAKE_CURRENT_SOURCE_DIR}/libpng")
 set(LIBRAW_LIBRARY "${CMAKE_CURRENT_SOURCE_DIR}/libraw")
 add_library(engine INTERFACE)
@@ -38,6 +39,7 @@ photonstack_analysis_identity(engine)
     (root / "libraw").touch()
     current = configure(root)
     assert current == configure(root, "-DPHOTONSTACK_GIT_COMMIT=changed", "-DPHOTONSTACK_BUILD_DATE=tomorrow")
+    native_raw = apple and not apple_libraw
     changes = {
         "src/DeepSkyFinish.cpp": None, "src/ImageExport.cpp": None,
         "src/AstroDevelop.cpp": None, "src/ReviewRenderer.cpp": None,
@@ -52,10 +54,11 @@ photonstack_analysis_identity(engine)
         "src/Registration/NewHelper.hpp": "common",
         "include/photonstack/Stacker.hpp": "common",
         "include/photonstack/Registration.hpp": "common",
-        "src/AppleRawDecoder.mm": "raw" if apple else None,
-        "src/Platform/RawBackend.cpp": None if apple else "raw",
+        "src/AppleRawDecoder.mm": "raw" if native_raw else None,
+        "src/Platform/RawBackend.cpp": None if native_raw else "raw",
+        "src/Platform/RasterTransform.hpp": None if native_raw else "raw" if apple else "raster",
         "src/Platform/RasterIO.cpp": None if apple else "raster",
-        "libpng": None if apple else "raster", "libraw": None if apple else "raw",
+        "libpng": None if apple else "raster", "libraw": None if native_raw else "raw",
     }
     for name, group in changes.items():
         path = root / name
@@ -75,3 +78,4 @@ photonstack_analysis_identity(engine)
 with tempfile.TemporaryDirectory() as directory:
     for apple in (True, False):
         check(Path(directory) / ("apple" if apple else "worker"), apple)
+    check(Path(directory) / "apple-libraw", True, apple_libraw=True)

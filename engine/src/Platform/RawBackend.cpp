@@ -1,5 +1,6 @@
-#ifdef PHOTONSTACK_SYSTEM_RASTER
+#if defined(PHOTONSTACK_SYSTEM_RASTER) || defined(PHOTONSTACK_APPLE_LIBRAW)
 #include "SystemRaster.hpp"
+#include "RasterTransform.hpp"
 #include "photonstack/StageProfile.hpp"
 #include <libraw/libraw.h>
 #include <cmath>
@@ -24,16 +25,14 @@ Raw openRaw(const std::filesystem::path& path) {
 }
 } // namespace
 
-InspectResult inspect(const std::filesystem::path& path, ImageFormat format) {
-    if (format != ImageFormat::RAW)
-        return error("PlatformUnsupported", "HEIF requires the Apple image backend", path);
+InspectResult inspectLibRaw(const std::filesystem::path& path) {
     auto raw = openRaw(path);
     if (!raw)
         return error("ImageHeaderInvalid", "LibRaw cannot identify this RAW file", path);
     InspectResult result;
     auto& m = result.metadata;
     m.path = platform::utf8Path(path);
-    m.format = format;
+    m.format = ImageFormat::RAW;
     m.width = raw->sizes.width;
     m.height = raw->sizes.height;
     if (raw->sizes.flip & 4)
@@ -53,7 +52,7 @@ InspectResult inspect(const std::filesystem::path& path, ImageFormat format) {
     return result;
 }
 
-ImageReadResult decodeRaw(const std::filesystem::path& path, const RawDecodeOptions& options) {
+static ImageReadResult decodeRaw(const std::filesystem::path& path, const RawDecodeOptions& options) {
     const detail::StageScope timer(detail::Stage::RawDecode);
     auto raw = openRaw(path);
     if (!raw)
@@ -110,6 +109,17 @@ ImageReadResult decodeRaw(const std::filesystem::path& path, const RawDecodeOpti
     result.backend = ImageReadBackend::LibRaw;
     result.ok = true;
     return result;
+}
+
+ImageReadResult readLibRaw(const std::filesystem::path& path, const ImageReadOptions& options) try {
+    if (!std::filesystem::exists(path))
+        return readError("InputFileNotFound", "Input file does not exist");
+    auto result = decodeRaw(path, options.raw);
+    if (result.ok)
+        orientAndScale(result.image, 1, options.maximumDecodePixelSize); // LibRaw applied the orientation.
+    return result;
+} catch (const std::exception& ex) {
+    return readError("ImageDecodeFailed", ex.what());
 }
 } // namespace photonstack::raster
 #endif

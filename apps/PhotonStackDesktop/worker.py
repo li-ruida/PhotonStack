@@ -44,6 +44,31 @@ def coverage_note(report):
     return text
 
 
+def invoke_streamed(worker, args, on_progress):
+    """Stream CLI events around one JSON report. Keep stderr separate to avoid deadlocks."""
+    body = []
+    with tempfile.TemporaryFile() as errors, worker.start(args, errors, progress=True) as process:
+        try:
+            for line in process.stdout:
+                if line.startswith('{"type":"progress",'):
+                    on_progress(json.loads(line))
+                else:
+                    body.append(line)
+            status = process.wait()
+        finally:
+            if process.poll() is None:
+                process.kill()
+        if status or not body:
+            errors.seek(0)
+            detail = errors.read(8192).decode("utf-8", errors="replace")
+            try:
+                detail = json.loads(detail)["message"]
+            except (ValueError, KeyError, TypeError):
+                pass
+            raise ValueError(detail or "引擎未返回完整报告。")
+    return json.loads("".join(body))
+
+
 class RunFailure(RuntimeError):
     def __init__(self, report, detail):
         self.report = report

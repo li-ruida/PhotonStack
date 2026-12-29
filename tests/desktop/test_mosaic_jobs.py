@@ -195,7 +195,7 @@ class MosaicJobs(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "interrupted"):
             jobs.run(self.worker, self.inputs, self.output, MANUAL, failure)
-        original = jobs._invoke
+        original = jobs.invoke_streamed
         for defect in ("wrong-name", "wrong-order", "invalid-position", "truncated", "linked"):
             def altered(*args):
                 report = original(*args)
@@ -213,7 +213,7 @@ class MosaicJobs(unittest.TestCase):
                     os.link(self.inputs[0], staged)
                 return report
 
-            with self.subTest(defect=defect), patch.object(jobs, "_invoke", altered), self.assertRaises(ValueError):
+            with self.subTest(defect=defect), patch.object(jobs, "invoke_streamed", altered), self.assertRaises(ValueError):
                 jobs.run(self.worker, self.inputs, self.output, MANUAL)
             self.assertFalse(self.output.exists())
 

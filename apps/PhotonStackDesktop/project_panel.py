@@ -29,7 +29,8 @@ class ProjectPanel:
         tools = ttk.Menubutton(bar, text="处理工具")
         menu = Menu(tools, tearoff=False)
         for title, action in (("单图编辑与导出", self.edit), ("编辑历史与重放", self.replay),
-                              ("批量配准", self.register), ("面板拼接", self.mosaic), ("图层与通道", self.layers)):
+                              ("批量配准", self.register), ("面板拼接", self.mosaic), ("图层与通道", self.layers),
+                              ("图层合成", self.composite)):
             menu.add_command(label=title, command=action)
         tools.configure(menu=menu)
         tools.pack(side="left", padx=2)
@@ -198,6 +199,10 @@ class ProjectPanel:
     def layers(self):
         from layers import open_layers
         self.open_tool(open_layers, self.source())
+
+    def composite(self):
+        from composite_window import CompositeWindow
+        self.open_tool(CompositeWindow, self.project)
 
     def edit(self):
         from editor import Editor

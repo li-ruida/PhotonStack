@@ -100,7 +100,17 @@ def validate(project):
         raise ValueError("同一文件不能重复添加到工程")
     protected = {normalize("NFC", location).casefold() for location in locations}
     protected.update(_protected_name(url) for url in set(relink.panel_frames(project)))
+    for item in project.get("artifacts", []):
+        protected.update(composite_sources(item.get("parameters", {})))
     return protected
+
+
+def composite_sources(params):
+    if "compositeInputsV1" not in params and "compositeOutputSHA256" not in params:
+        return set()
+    from composite_jobs import composite_rows
+    return {_protected_name(row[key]["path"]) for row in composite_rows(params)
+            for key in ("source", "mask") if row[key]}
 
 
 class Project:
@@ -305,16 +315,18 @@ class Project:
             raise ValueError("缺少处理产物")
         incoming = {}
         mosaic = parameters and ("mosaicOutputSHA256" in parameters or "mosaicInputsV1" in parameters)
-        sources = set()
+        sources = composite_sources(parameters or {})
+        if sources and (len(paths) != 1 or mosaic):
+            raise ValueError("合成记录需要唯一的显示成片。")
         if mosaic:
             if len(paths) != 1 or "mosaicInputsV1" not in parameters or "mosaicOutputSHA256" not in parameters:
                 raise ValueError("拼接结果缺少唯一主图或完整的来源记录。")
             sources = {_protected_name(row["path"]) for row in relink.mosaic_rows(parameters)}
         for path in paths:
-            if mosaic or parameters and ("singleImageOperation" in parameters or "editStepsV1" in parameters):
+            if sources or parameters and ("singleImageOperation" in parameters or "editStepsV1" in parameters):
                 self.check_edit_target(path)
             if sources and _protected_name(path) in sources:
-                raise ValueError("拼接输出不能与输入面板同名。")
+                raise ValueError("处理产物不能与原图或蒙版同名。")
             key = path.as_posix()
             product = Product(path, stamp(journal.check_leaf(path))[1])
             if key in self.products:
@@ -426,7 +438,7 @@ class Project:
         # never be attached to the original chain, even with restored dates.
         for item in state.get("artifacts", []):
             params = item.get("parameters", {})
-            for field in ("editOutputSHA256", "mosaicOutputSHA256"):
+            for field in ("editOutputSHA256", "mosaicOutputSHA256", "compositeOutputSHA256"):
                 if field not in params:
                     continue
                 url, = item["outputURLs"]

@@ -25,7 +25,8 @@ bool decodeFile(const std::filesystem::path&, ImageFormat, RasterData&, bool met
 ImageWriteResult encodeTiffRows(const std::filesystem::path&, const ImageBuffer&, bool wide,
                                 const ImageWriteOptions&, const Bytes& profile, const ImageRowProducer&,
                                 std::string* digest, bool direct);
-bool encodeFile(const std::filesystem::path&, const ImageBuffer&, Bytes&, bool wide, float quality,
+bool encodeFile(const std::filesystem::path&, const ImageBuffer&, Bytes&, bool wide, const ImageWriteOptions&,
                 const Bytes& profile, std::string* digest);
-ImageReadResult decodeRaw(const std::filesystem::path&, const RawDecodeOptions&);
+InspectResult inspectLibRaw(const std::filesystem::path&);
+ImageReadResult readLibRaw(const std::filesystem::path&, const ImageReadOptions&);
 } // namespace photonstack::raster

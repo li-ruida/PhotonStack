@@ -73,6 +73,20 @@ def evidence(data, report=None):
             path = key(row["path"])
             if historical.setdefault(path, row["sha256"]) != row["sha256"]:
                 historical[path] = None
+    # Composite history can pin an unanalysed asset or mask. Archived
+    # products have independent identities and must not authorize a relink.
+    artifacts = data.get("artifacts", [])
+    products = {reference(url).as_posix() for item in artifacts for url in item.get("outputURLs", [])}
+    for item in artifacts:
+        params = item.get("parameters", {})
+        if "compositeInputsV1" in params:
+            from composite_jobs import composite_rows
+            for row in composite_rows(params):
+                for source in (row["source"], row["mask"]):
+                    if source and source["path"] not in products:
+                        path, digest = key(source["path"]), source["sha256"]
+                        if historical.setdefault(path, digest) != digest:
+                            historical[path] = None
     for path, digest in historical.items():
         if not sources.get(path):
             sources[path] = digest
@@ -159,6 +173,28 @@ def relocate(data, mapping, hashes, kinds):
                 changed = True
         if changed:
             params["panelSources"] = json.dumps(folders, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+    # Only relocate a historical source if this is the same capture.
+    # A project may have reused the same pathname for multiple revisions.
+    for item in state.get("artifacts", []):
+        params = item.get("parameters", {})
+        if "compositeInputsV1" not in params:
+            continue
+        from composite_jobs import composite_rows
+        rows = composite_rows(params)
+        changed = False
+        for row in rows:
+            for source in (row["source"], row["mask"]):
+                if not source:
+                    continue
+                old = key(source["path"])
+                if old in mapping and hashes.get(old) == source["sha256"]:
+                    source["path"] = mapping[old].as_posix()
+                    if source["recipe"]:
+                        source["recipe"]["source"] = source["path"]
+                    changed = True
+        if changed:
+            params["compositeInputsV1"] = json.dumps(rows, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
     for params, rows in _mosaic_records(state):
         changed = False

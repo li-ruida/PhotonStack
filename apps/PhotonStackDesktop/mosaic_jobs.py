@@ -7,9 +7,10 @@ import re
 import tempfile
 from unicodedata import normalize
 
-from edit_jobs import FITS, content_digest, publish
+from edit_jobs import FITS, content_digest, publish_verified
 from journal import check_leaf
-from project_files import asset_identity, hash_file, native, source_version, stamp
+from project_files import asset_identity, native, source_version, stamp
+from worker import invoke_streamed
 
 
 _CHOICES = {
@@ -37,32 +38,6 @@ def _arguments(options):
             raise ValueError(f"拼接参数或取值无效    {key}")
         args.extend(("--" + key, value))
     return args
-
-
-def _invoke(worker, args, on_progress):
-    # Progress events bracket a pretty-printed completion report, including
-    # large seam grids. Keep stderr separate so neither stream blocks the other.
-    body = []
-    with tempfile.TemporaryFile() as errors, worker.start(args, errors, progress=True) as process:
-        try:
-            for line in process.stdout:
-                if line.startswith('{"type":"progress",'):
-                    on_progress(json.loads(line))
-                else:
-                    body.append(line)
-            status = process.wait()
-        finally:
-            if process.poll() is None:
-                process.kill()
-        if status or not body:
-            errors.seek(0)
-            detail = errors.read(8192).decode("utf-8", errors="replace")
-            try:
-                detail = json.loads(detail)["message"]
-            except (ValueError, KeyError, TypeError):
-                pass
-            raise ValueError(detail or "拼接引擎未返回完整报告。")
-    return json.loads("".join(body))
 
 
 def _finite(value):
@@ -154,18 +129,9 @@ def run(worker, inputs, destination, options, on_progress=lambda event: None, *,
 
     with tempfile.TemporaryDirectory(dir=parent, prefix=".photonstack-mosaic-") as folder:
         staged = Path(folder) / "mosaic.fits"
-        report = _invoke(worker, ["mosaic", "--output", staged, *args, *paths], on_progress)
+        report = invoke_streamed(worker, ["mosaic", "--output", staged, *args, *paths], on_progress)
         inspected = _verify(worker, report, paths, staged, options)
-        output_digest, generation = hash_file(staged)
-        for path, version in zip(paths, versions):
-            if source_version(path) != version:
-                raise ValueError(f"拼接期间原图发生变化，请重新选择    {path}")
-        final = check_leaf(staged)
-        if final.st_nlink != 1 or inspected != generation or stamp(final)[1] != generation:
-            raise ValueError("发布前拼接结果已变化。")
-        if not os.path.samestat(original_parent, output.parent.stat()):
-            raise ValueError("拼接期间目标文件夹已更换。")
-        publish(staged, parent / output.name)
+        output_digest = publish_verified(staged, output, parent, original_parent, inspected, zip(paths, versions))
     report["output"] = str(output)
     params = dict(options, mosaicInputsV1=json.dumps(panels, ensure_ascii=False, separators=(",", ":")),
                   mosaicOutputSHA256=output_digest)

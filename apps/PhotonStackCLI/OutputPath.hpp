@@ -23,18 +23,28 @@ inline void requireNewOutputPath(const std::filesystem::path& path) {
 // the completed file is published, with exclusive destination semantics.
 class NewOutputFile {
   public:
-    explicit NewOutputFile(const std::filesystem::path& destination) : destination_(destination) {
-        requireNewOutputPath(destination_);
-        directory_ = stagingDirectory(destination.parent_path(), ".photonstack-output-XXXXXX");
+    explicit NewOutputFile(const std::filesystem::path& destination) {
+        requireNewOutputPath(destination);
+        // Anchor temporary files and publication to the same physical parent.
+        // A redirected user alias must never redirect cleanup to another tree.
+        parent_ = destination.has_parent_path() ? destination.parent_path() : std::filesystem::path(".");
+        destination_ = std::filesystem::canonical(parent_) / destination.filename();
+        const auto name = "result" + destination_.extension().string();
+        directory_ = stagingDirectory(destination_.parent_path(), ".photonstack-output-XXXXXX");
+        file_ = directory_ / name;
     }
     NewOutputFile(const NewOutputFile&) = delete;
     NewOutputFile& operator=(const NewOutputFile&) = delete;
     ~NewOutputFile() {
         std::error_code ignored;
-        std::filesystem::remove_all(directory_, ignored);
+        if (std::filesystem::is_directory(std::filesystem::symlink_status(directory_, ignored)))
+            std::filesystem::remove(file(), ignored);
+        std::filesystem::remove(directory_, ignored);
     }
-    std::filesystem::path file() const { return directory_ / ("result" + destination_.extension().string()); }
+    const std::filesystem::path& file() const { return file_; }
     void publish() const {
+        if (!std::filesystem::equivalent(parent_, destination_.parent_path()))
+            throw std::runtime_error("Output directory changed while writing");
 #if defined(__APPLE__) || defined(_WIN32)
         photonstack::platform::renameExclusive(file(), destination_, "Cannot publish new output file");
 #else
@@ -43,7 +53,8 @@ class NewOutputFile {
     }
 
   private:
+    std::filesystem::path parent_;
     std::filesystem::path destination_;
-    std::filesystem::path directory_;
+    std::filesystem::path directory_, file_;
 };
 } // namespace photonstack::cli

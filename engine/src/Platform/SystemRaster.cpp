@@ -1,6 +1,6 @@
 #ifdef PHOTONSTACK_SYSTEM_RASTER
 #include "SystemRaster.hpp"
-#include "../StraightAlphaSampling.hpp"
+#include "RasterTransform.hpp"
 #include "photonstack/RawCodec.hpp"
 #define CMS_NO_REGISTER_KEYWORD
 #include <lcms2.h>
@@ -79,34 +79,6 @@ bool convert(RasterData& data) {
     }
     return true;
 }
-
-// Apply EXIF orientation and the longest-edge limit in a single sampling pass.
-void orientAndScale(ImageBuffer& image, unsigned orientation, unsigned limit) {
-    const bool transpose = orientation >= 5 && orientation <= 8;
-    const unsigned longest = std::max(image.width, image.height);
-    const double scale = limit && limit < longest ? double(limit) / longest : 1;
-    if (orientation == 1 && scale == 1)
-        return;
-    ImageBuffer out;
-    out.width = std::max(1L, std::lround((transpose ? image.height : image.width) * scale));
-    out.height = std::max(1L, std::lround((transpose ? image.width : image.height) * scale));
-    out.sourceBitsPerChannel = image.sourceBitsPerChannel;
-    out.colorEncoding = image.colorEncoding;
-    out.pixels.resize(out.sampleCount());
-    for (unsigned y = 0; y < out.height; ++y)
-        for (unsigned x = 0; x < out.width; ++x) {
-            double u = (x + .5) / out.width, v = (y + .5) / out.height;
-            if (transpose)
-                std::swap(u, v);
-            if (orientation == 2 || orientation == 3 || orientation == 7 || orientation == 8)
-                u = 1 - u;
-            if (orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7)
-                v = 1 - v;
-            detail::sampleBilinearPixel(image, float(u * image.width - .5), float(v * image.height - .5), true,
-                                        out.pixels.data() + 4 * (std::size_t(y) * out.width + x));
-        }
-    image = std::move(out);
-}
 } // namespace
 
 InspectResult enrich(const std::filesystem::path& path, InspectResult result) {
@@ -126,15 +98,11 @@ InspectResult enrich(const std::filesystem::path& path, InspectResult result) {
 }
 
 ImageReadResult read(const std::filesystem::path& path, const ImageReadOptions& options) try {
+    if (isRawPath(path))
+        return readLibRaw(path, options);
     ImageReadResult result;
     if (!std::filesystem::exists(path))
         return readError("InputFileNotFound", "Input file does not exist");
-    if (isRawPath(path)) {
-        result = decodeRaw(path, options.raw);
-        if (result.ok)
-            orientAndScale(result.image, 1, options.maximumDecodePixelSize);
-        return result;
-    }
     const auto info = ImageInspector{}.inspect(path);
     if (!info.ok)
         return readError(info.errorCode, info.message);
@@ -179,6 +147,7 @@ static ImageWriteResult write(const ImageBuffer& image, const std::filesystem::p
         return writeError("ImageAllocationFailed", "Cannot allocate the encoded image buffer");
     }
     const auto stride = std::size_t(image.width) * 4;
+    const bool straight = options.straightPNG && ext == ".png";
     unsigned next = 0;
     bool failed = false;
     if (!producer || !producer([&](unsigned y, const float* samples, std::size_t count) {
@@ -187,14 +156,14 @@ static ImageWriteResult write(const ImageBuffer& image, const std::filesystem::p
                 return false;
             }
             encodePixels(samples, image.width, bytes.data() + y * stride * (wide ? 2 : 1), image.colorEncoding,
-                         options.colorSpace, flatten, wide);
+                         options.colorSpace, flatten, wide, straight);
             ++next;
             return true;
         }) ||
         failed || next != image.height)
         return writeError("ImageRowProductionFailed", "Expected every image row in order");
     try {
-        if (!encodeFile(path, image, bytes, wide, options.quality, outputProfile(options.colorSpace), digest))
+        if (!encodeFile(path, image, bytes, wide, options, outputProfile(options.colorSpace), digest))
             return writeError("ImageEncodeFailed", "Cannot encode raster image");
     } catch (const std::exception& ex) {
         return writeError("ImageEncodeFailed", ex.what());

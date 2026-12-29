@@ -43,14 +43,17 @@ function(photonstack_analysis_identity target)
     StarMask StarReducer StellarPhotometry Stretch TonePreview Version WideFieldRestoration)
   set(fits FitsCodec CalibrationMetadata CfaCalibration SensorCalibration SensorMasterBuilder
     SensorQuality DemosaicMalvar16 DemosaicMenon DemosaicRatio DemosaicStarGuard)
-  # RAW can fall back through the system raster path on Apple.
+  # The default Apple RAW decoder can fall back through ImageIO.
   set(raster Platform/RasterBackend Platform/RasterMetadata)
-  if(APPLE)
+  if(APPLE AND NOT PHOTONSTACK_APPLE_LIBRAW)
     set(raw AppleRawDecoder)
-    list(APPEND unused Platform/RawBackend Platform/SystemRaster Platform/RasterIO)
+    list(APPEND unused Platform/RawBackend Platform/SystemRaster Platform/RasterIO Platform/RasterTransform)
+  elseif(APPLE)
+    set(raw Platform/RawBackend Platform/SystemRaster Platform/RasterTransform)
+    list(APPEND unused AppleRawDecoder Platform/RasterIO)
   else()
     set(raw Platform/RawBackend)
-    list(APPEND raster Platform/SystemRaster Platform/RasterIO)
+    list(APPEND raster Platform/SystemRaster Platform/RasterIO Platform/RasterTransform)
     list(APPEND unused AppleRawDecoder MetalCompute)
   endif()
   # Calibration masters are built with Stacker before measuring the lights.
@@ -92,10 +95,13 @@ function(photonstack_analysis_identity target)
     endforeach()
   endforeach()
 
-  # Host codecs are linked only by the full non-Apple worker. Fingerprint the
-  # actual libraries, independent of where the package manager installed them.
-  if(NOT APPLE)
-    foreach(name PNG_LIBRARY JPEG_LIBRARY TIFF_LIBRARY ZLIB_LIBRARY LCMS2_LIBRARY LIBRAW_LIBRARY)
+  # Fingerprint linked host codecs independently of installation paths.
+  if(NOT APPLE OR PHOTONSTACK_APPLE_LIBRAW)
+    set(codecs LIBRAW_LIBRARY)
+    if(NOT APPLE)
+      list(PREPEND codecs PNG_LIBRARY JPEG_LIBRARY TIFF_LIBRARY ZLIB_LIBRARY LCMS2_LIBRARY)
+    endif()
+    foreach(name IN LISTS codecs)
       foreach(library IN LISTS ${name})
         if(library MATCHES "^(optimized|debug|general)$")
           continue()

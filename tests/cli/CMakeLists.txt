@@ -49,7 +49,8 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME photonstack_analysis_identity COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_analysis_identity.py" "${CMAKE_COMMAND}")
   add_test(NAME photonstack_raw_worker COMMAND "${Python3_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/test_raw_worker.py" "$<TARGET_FILE:photonstack>")
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_raw_worker.py" "$<TARGET_FILE:photonstack>"
+    "$<$<BOOL:${PHOTONSTACK_APPLE_LIBRAW}>:--libraw>")
   add_test(NAME photonstack_image_commands COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_image_commands.py" "$<TARGET_FILE:photonstack>")
   add_test(NAME photonstack_output_conflicts COMMAND "${Python3_EXECUTABLE}"

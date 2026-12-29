@@ -1,5 +1,8 @@
 #include "RasterBackend.hpp"
 #include "photonstack/RawCodec.hpp"
+#if defined(PHOTONSTACK_SYSTEM_RASTER) || defined(PHOTONSTACK_APPLE_LIBRAW)
+#include "SystemRaster.hpp"
+#endif
 #if defined(__APPLE__) && !defined(PHOTONSTACK_CPU_ONLY)
 #include <CoreFoundation/CoreFoundation.h>
 #include <ImageIO/ImageIO.h>
@@ -202,6 +205,10 @@ InspectResult enrich(const std::filesystem::path& path, InspectResult result) {
 }
 
 InspectResult inspect(const std::filesystem::path& path, ImageFormat format) {
+#ifdef PHOTONSTACK_APPLE_LIBRAW
+    if (format == ImageFormat::RAW)
+        return inspectLibRaw(path);
+#endif
     auto url = createFileUrl(path);
     if (url.get() == nullptr) {
         return error("InputPathInvalid", "Could not create file URL for input", path);
@@ -254,7 +261,15 @@ InspectResult inspect(const std::filesystem::path& path, ImageFormat format) {
 }
 
 } // namespace photonstack::raster
-#elif !defined(PHOTONSTACK_SYSTEM_RASTER)
+#elif defined(PHOTONSTACK_SYSTEM_RASTER)
+namespace photonstack::raster {
+InspectResult inspect(const std::filesystem::path& path, ImageFormat format) {
+    if (format != ImageFormat::RAW)
+        return error("PlatformUnsupported", "HEIF requires the Apple image backend", path);
+    return inspectLibRaw(path);
+}
+} // namespace photonstack::raster
+#else
 namespace photonstack::raster {
 InspectResult inspect(const std::filesystem::path& path, ImageFormat format) {
     return error("PlatformUnsupported", format == ImageFormat::RAW ?

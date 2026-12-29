@@ -78,8 +78,11 @@ def _advances_image(kind, params):
 class History:
     """Only earlier producers can be dependencies. Ambiguity is local to a branch."""
 
-    def __init__(self, project):
+    def __init__(self, project, *, evidence=None):
         self.project = project
+        # A short-lived layer resolver can pin one evidence table for the
+        # batch. Long-lived editors must still re-read it after a relink.
+        self._evidence = evidence
         self.targets = []
         self.nodes = project.data.get("editGraph", {}).get("operations", [])
         self.parents = []
@@ -136,7 +139,8 @@ class History:
         if stack:
             raise ValueError("缺少已验证的堆栈结果，请先重新堆栈并保存版本。")
         if location in self._assets:
-            digest = relink.evidence(self.project.data).get(location)
+            evidence = self._evidence if self._evidence is not None else relink.evidence(self.project.data)
+            digest = evidence.get(location)
             return Recipe(_key(self._assets[location]), digest, tuple(reversed(pieces)))
         raise ValueError("该原生分支的输入不在工程素材或归档中。")
 

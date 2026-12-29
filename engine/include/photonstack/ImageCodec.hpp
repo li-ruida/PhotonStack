@@ -110,12 +110,16 @@ struct ImageReadOptions {
     // Zero decodes at source resolution. A positive value asks ImageIO for an
     // orientation-correct proxy whose longest edge does not exceed this size.
     std::uint32_t maximumDecodePixelSize = 0;
+    // Preserve unassociated RGB in full-size, untransformed sRGB PNG layers.
+    bool straightPNG = false;
 };
 
 struct ImageWriteOptions {
     ImageWriteBitDepth bitDepth = ImageWriteBitDepth::Auto;
     ImageWriteColorSpace colorSpace = ImageWriteColorSpace::SRGB;
     float quality = 0.92F;
+    // Quantize PNG color independently of coverage, including invisible RGB.
+    bool straightPNG = false;
 };
 
 bool isValidRawDecodeOptions(const RawDecodeOptions& options);

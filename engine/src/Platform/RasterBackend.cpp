@@ -1,4 +1,7 @@
 #include "RasterBackend.hpp"
+#ifdef PHOTONSTACK_APPLE_LIBRAW
+#include "SystemRaster.hpp"
+#endif
 #if defined(__APPLE__) && !defined(PHOTONSTACK_CPU_ONLY)
 #include "../AppleRawDecoder.hpp"
 #include "ImageRowCache.hpp"
@@ -186,6 +189,52 @@ CFRef<CGColorSpaceRef> createDecodeColorSpace() {
     return CFRef<CGColorSpaceRef>(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
 }
 
+// A bitmap context premultiplies RGB before quantization. For sRGB layers
+// ImageIO can expose the original straight components, even under zero alpha.
+bool readStraightPNG(CGImageSourceRef source, CGImageRef image, ImageBuffer& out) {
+    const auto type = CGImageSourceGetType(source);
+    const auto space = CGImageGetColorSpace(image);
+    const auto name = space ? CGColorSpaceGetName(space) : nullptr;
+    if (!type || !CFEqual(type, CFSTR("public.png")) || !name || !CFEqual(name, kCGColorSpaceSRGB) ||
+        CGImageGetAlphaInfo(image) != kCGImageAlphaLast || CGImageGetDecode(image))
+        return false;
+
+    const auto bits = CGImageGetBitsPerComponent(image);
+    const auto order = CGImageGetByteOrderInfo(image);
+    const bool little = order == kCGImageByteOrder16Little;
+    const bool rgba8 = bits == 8 && (order == kCGImageByteOrderDefault || order == kCGImageByteOrder32Big);
+    const bool rgba16 = bits == 16 && (little || order == kCGImageByteOrder16Big);
+    if ((!rgba8 && !rgba16) || CGImageGetBitsPerPixel(image) != bits * 4) return false;
+
+    const auto provider = CGImageGetDataProvider(image);
+    if (!provider) return false;
+    CFRef<CFDataRef> data(CGDataProviderCopyData(provider));
+    if (!data.get()) return false;
+    const auto stride = CGImageGetBytesPerRow(image);
+    const auto width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+    const auto rowBytes = width * (bits / 2);
+    const auto size = static_cast<std::size_t>(CFDataGetLength(data.get()));
+    if (stride < rowBytes || size < rowBytes || (size - rowBytes) / stride < height - 1) return false;
+
+    out.width = static_cast<std::uint32_t>(width);
+    out.height = static_cast<std::uint32_t>(height);
+    out.colorEncoding = ColorEncoding::SRGB;
+    out.sourceBitsPerChannel = static_cast<std::uint16_t>(bits);
+    out.pixels.resize(out.sampleCount());
+    const auto bytes = CFDataGetBytePtr(data.get());
+    for (std::size_t y = 0; y < height; ++y) {
+        const auto src = bytes + stride * y;
+        auto dst = out.pixels.data() + width * 4 * y;
+        if (bits == 8) {
+            for (std::size_t i = 0; i < width * 4; ++i) dst[i] = src[i] / 255.F;
+        } else {
+            for (std::size_t i = 0; i < width * 4; ++i)
+                dst[i] = (src[2 * i + little] * 256 + src[2 * i + !little]) / 65535.F;
+        }
+    }
+    return true;
+}
+
 // ImageIO may ask for overlapping or out-of-order ranges. Never propagate
 // a C++ exception through a Core Graphics callback.
 struct DirectPixels {
@@ -268,9 +317,16 @@ static ImageReadResult readImpl(const std::filesystem::path& path, const ImageRe
         return readError("ImageDecodeFailed", "Decoded image has invalid dimensions");
     }
 
+    ImageReadResult result;
+    result.backend = ImageReadBackend::ImageIO;
     const auto rowBytes = width * 8;
     std::vector<std::uint8_t> rgba;
     try {
+        if (options.straightPNG && !rawInput && !proxyDecode && sourceGeometry.orientation == 1 &&
+            readStraightPNG(source.get(), image.get(), result.image)) {
+            result.ok = true;
+            return result;
+        }
         rgba.assign(rowBytes * height, 0);
     } catch (const std::bad_alloc&) {
         return readError("ImageAllocationFailed", "Could not allocate the decoded image buffer");
@@ -290,9 +346,7 @@ static ImageReadResult readImpl(const std::filesystem::path& path, const ImageRe
     CGContextDrawImage(context.get(), CGRectMake(0, 0, static_cast<CGFloat>(width), static_cast<CGFloat>(height)),
                        image.get());
 
-    ImageReadResult result;
     result.ok = true;
-    result.backend = ImageReadBackend::ImageIO;
     if (rawInput && !proxyDecode) {
         result.usedFallback = true;
         result.fallbackErrorCode = std::move(rawFallbackErrorCode);
@@ -344,13 +398,14 @@ ImageWriteResult encode(const ImageBuffer& image, const std::filesystem::path& p
 
     const bool write16 = shouldWrite16Bit(path, options);
     const bool flattenToBlack = isJpegPath(path);
-    DirectPixels pixels{{image, options.colorSpace, flattenToBlack, write16}};
     const auto ext = lowercaseExtension(path);
+    const bool straight = options.straightPNG && ext == ".png";
+    DirectPixels pixels{{image, options.colorSpace, flattenToBlack, write16, straight}};
     const bool stream = (ext == ".tiff" || ext == ".tif") && pixels.source.size() >= (64U << 20);
     const CGDataProviderDirectCallbacks callbacks{0, nullptr, nullptr, DirectPixels::get, nullptr};
     // Keep the provider and its borrowed source alive until the destination is finalized.
     std::vector<std::uint8_t> rgba;
-    if (!stream) rgba = encodedPixels(image, options.colorSpace, flattenToBlack, write16);
+    if (!stream) rgba = encodedPixels(image, options.colorSpace, flattenToBlack, write16, straight);
     CFRef<CGDataProviderRef> provider(stream
         ? CGDataProviderCreateDirect(&pixels, pixels.source.size(), &callbacks)
         : CGDataProviderCreateWithData(nullptr, rgba.data(), rgba.size(), nullptr));
@@ -363,7 +418,8 @@ ImageWriteResult encode(const ImageBuffer& image, const std::filesystem::path& p
     const auto bytesPerRow = static_cast<std::size_t>(image.width) * (write16 ? 8 : 4);
     const auto byteOrder = write16 ? kCGBitmapByteOrder16Big : kCGBitmapByteOrder32Big;
 
-    const auto alphaInfo = flattenToBlack ? kCGImageAlphaNoneSkipLast : kCGImageAlphaPremultipliedLast;
+    const auto alphaInfo = flattenToBlack ? kCGImageAlphaNoneSkipLast :
+                           straight ? kCGImageAlphaLast : kCGImageAlphaPremultipliedLast;
     CFRef<CGImageRef> cgImage(CGImageCreate(image.width, image.height, bitsPerComponent, bitsPerPixel, bytesPerRow,
                                             colorSpace.get(), static_cast<CGBitmapInfo>(alphaInfo) | byteOrder,
                                             provider.get(), nullptr, false, kCGRenderingIntentDefault));
@@ -410,6 +466,7 @@ ImageWriteResult writeRows(const ImageBuffer& prototype, const std::filesystem::
 
     const bool write16 = shouldWrite16Bit(path, options);
     const bool flattenToBlack = isJpegPath(path);
+    const bool straight = options.straightPNG && lowercaseExtension(path) == ".png";
     const std::size_t bytesPerPixel = write16 ? 8 : 4;
     const auto width = static_cast<std::uintmax_t>(prototype.width);
     const auto height = static_cast<std::uintmax_t>(prototype.height);
@@ -438,7 +495,8 @@ ImageWriteResult writeRows(const ImageBuffer& prototype, const std::filesystem::
     const bool produced = producer([&](std::uint32_t row, const float* samples, std::size_t count) {
         if (row != expectedRow || row >= prototype.height || !samples || count != rowSamples) return false;
         auto* dest = inMemory ? backing.data() + row * rowBytes : encodedRow.data();
-        encodePixels(samples, prototype.width, dest, prototype.colorEncoding, options.colorSpace, flattenToBlack, write16);
+        encodePixels(samples, prototype.width, dest, prototype.colorEncoding, options.colorSpace, flattenToBlack, write16,
+                     straight);
         if (!inMemory && !output.write(reinterpret_cast<const char*>(dest), static_cast<std::streamsize>(rowBytes)))
             return false;
         ++expectedRow;
@@ -459,7 +517,8 @@ ImageWriteResult writeRows(const ImageBuffer& prototype, const std::filesystem::
     const auto bitsPerPixel = write16 ? 64 : 32;
     const auto bytesPerRow = static_cast<std::size_t>(prototype.width) * bytesPerPixel;
     const auto byteOrder = write16 ? kCGBitmapByteOrder16Big : kCGBitmapByteOrder32Big;
-    const auto alphaInfo = flattenToBlack ? kCGImageAlphaNoneSkipLast : kCGImageAlphaPremultipliedLast;
+    const auto alphaInfo = flattenToBlack ? kCGImageAlphaNoneSkipLast :
+                           straight ? kCGImageAlphaLast : kCGImageAlphaPremultipliedLast;
     CFRef<CGImageRef> cgImage(CGImageCreate(prototype.width, prototype.height, bitsPerComponent, bitsPerPixel,
                                             bytesPerRow, colorSpace.get(),
                                             static_cast<CGBitmapInfo>(alphaInfo) | byteOrder,
@@ -490,9 +549,14 @@ ImageWriteResult writeRows(const ImageBuffer& prototype, const std::filesystem::
 }
 
 ImageReadResult read(const std::filesystem::path& path, const ImageReadOptions& options) {
+#ifdef PHOTONSTACK_APPLE_LIBRAW
+    if (isRawPath(path))
+        return readLibRaw(path, options);
+#endif
     return readImpl(path, options, nullptr);
 }
 
+#ifndef PHOTONSTACK_APPLE_LIBRAW
 bool tryReadRawBands(const std::filesystem::path& path, const ImageReadOptions& options, const RawBands& bands) {
     // Automatic statistics need the complete frame. Never bypass ImageIO
     // validation, or publish partial Core Image output on decoder fallback.
@@ -500,6 +564,7 @@ bool tryReadRawBands(const std::filesystem::path& path, const ImageReadOptions& 
            isValidRawDecodeOptions(options.raw) && options.raw.blackLevelMode != RawBlackLevelMode::Auto &&
            options.raw.whiteBalanceMode != RawWhiteBalanceMode::Auto && readImpl(path, options, &bands).ok;
 }
+#endif
 } // namespace photonstack::raster
 #elif !defined(PHOTONSTACK_SYSTEM_RASTER)
 namespace photonstack::raster {
@@ -515,7 +580,7 @@ ImageWriteResult writeRows(const ImageBuffer&, const std::filesystem::path&, con
 } // namespace photonstack::raster
 #endif
 
-#if !defined(__APPLE__) || defined(PHOTONSTACK_CPU_ONLY)
+#if !defined(__APPLE__) || defined(PHOTONSTACK_CPU_ONLY) || defined(PHOTONSTACK_APPLE_LIBRAW)
 bool photonstack::raster::tryReadRawBands(const std::filesystem::path&, const ImageReadOptions&, const RawBands&) {
     return false;
 }

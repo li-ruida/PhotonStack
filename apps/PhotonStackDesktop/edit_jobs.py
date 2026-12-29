@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 from journal import check_leaf
-from project_files import hash_file, source_version
+from project_files import hash_file, source_version, stamp
 
 FITS = (".fits", ".fit", ".fts")
 TIFF = (".tiff", ".tif")
@@ -264,6 +264,21 @@ def publish(staged, output):
             os.link(staged, output)
     except FileExistsError as error:
         raise ValueError("目标已存在，请另选新文件名。") from error
+
+
+def publish_verified(staged, output, parent, original_parent, inspected, versions):
+    """Check the inspected generation, sources and destination before claiming a new name."""
+    output_digest, generation = hash_file(staged)
+    for path, version in versions:
+        if source_version(path) != version:
+            raise ValueError(f"处理期间原图发生变化，请重新选择    {path}")
+    final = check_leaf(staged)
+    if final.st_nlink != 1 or inspected != generation or stamp(final)[1] != generation:
+        raise ValueError("发布前处理结果已变化。")
+    if not os.path.samestat(original_parent, output.parent.stat()):
+        raise ValueError("处理期间目标文件夹已更换。")
+    publish(staged, parent / output.name)
+    return output_digest
 
 
 def submit(worker, source, output, operation, values, approved_sha=None, *, expected_version=None,

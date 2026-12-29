@@ -12,6 +12,13 @@ def source(p,wcs=True):
 def annotate(p,folder='out',options=(),ok=True):return run('sky-annotate','--input',p/'source.fits','--catalog-dir',CATALOG,'--output-dir',p/folder,*options,ok=ok)
 
 class Annotation(unittest.TestCase):
+    def test_bundled_catalog_from_unrelated_directory(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            result=run('sky-annotate','--input',source(p),'--output-dir',p/'out','--query','M31')
+            self.assertEqual([o['id'] for o in result['objects']],['NGC0224'])
+            self.assertEqual(result['catalogRevision'],(CATALOG/'REVISION').read_text().strip())
+
     def test_geometry_svg_and_portable_replay(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d);f=source(p);original=f.read_bytes();r=annotate(p)

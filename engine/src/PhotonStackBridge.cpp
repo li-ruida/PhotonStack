@@ -14,6 +14,8 @@
 #include <string_view>
 #include <vector>
 
+#include "Platform/Paths.hpp"
+#include "Preview/CurveSource.hpp"
 #include "photonstack/Curves.hpp"
 #include "photonstack/FitsCodec.hpp"
 #include "photonstack/FileDigest.hpp"
@@ -164,6 +166,10 @@ PhotonStackImageReadBackend bridgeImageReadBackend(photonstack::ImageReadBackend
         return PHOTONSTACK_IMAGE_READ_BACKEND_APPLE_RAW;
     case photonstack::ImageReadBackend::Fits:
         return PHOTONSTACK_IMAGE_READ_BACKEND_FITS;
+    case photonstack::ImageReadBackend::SystemRaster:
+        return PHOTONSTACK_IMAGE_READ_BACKEND_SYSTEM_RASTER;
+    case photonstack::ImageReadBackend::LibRaw:
+        return PHOTONSTACK_IMAGE_READ_BACKEND_LIBRAW;
     case photonstack::ImageReadBackend::Unknown:
     default:
         return PHOTONSTACK_IMAGE_READ_BACKEND_UNKNOWN;
@@ -201,70 +207,7 @@ struct CurvePreviewSourceKey {
     bool operator==(const CurvePreviewSourceKey&) const = default;
 };
 
-struct CurvePreviewDecodedSource {
-    std::uint64_t cacheGeneration = 0;
-    photonstack::ImageBuffer display;
-    std::optional<photonstack::ImageBuffer> scientific;
-    photonstack::ImageReadBackend backend = photonstack::ImageReadBackend::Unknown;
-    bool usedFallback = false;
-    std::string fallbackErrorCode;
-    std::string fallbackMessage;
-};
-
-struct CurvePreviewResizedSource {
-    std::shared_ptr<const CurvePreviewDecodedSource> decodedOwner;
-    std::optional<photonstack::ImageBuffer> resizedDisplay;
-    std::optional<photonstack::ImageBuffer> resizedScientific;
-
-    const photonstack::ImageBuffer& display() const {
-        return resizedDisplay.has_value() ? *resizedDisplay : decodedOwner->display;
-    }
-
-    const photonstack::ImageBuffer* scientific() const {
-        if (resizedScientific.has_value()) {
-            return &*resizedScientific;
-        }
-        if (decodedOwner && decodedOwner->scientific.has_value()) {
-            return &*decodedOwner->scientific;
-        }
-        return nullptr;
-    }
-};
-
-struct CurvePreviewResizeCacheEntry {
-    CurvePreviewSourceKey key;
-    std::uint32_t width = 0;
-    std::shared_ptr<const CurvePreviewResizedSource> source;
-};
-
-std::mutex curvePreviewCacheMutex;
-std::uint64_t curvePreviewCacheGeneration = 0;
-std::optional<CurvePreviewSourceKey> curvePreviewDecodedKey;
-std::shared_ptr<const CurvePreviewDecodedSource> curvePreviewDecodedSource;
-std::vector<CurvePreviewResizeCacheEntry> curvePreviewResizeCache;
-
-constexpr std::size_t kMaximumCachedCurvePreviewDecodedBytes = 1024ULL * 1024ULL * 1024ULL;
-constexpr std::size_t kMaximumCachedCurvePreviewResizeBytes = 128ULL * 1024ULL * 1024ULL;
-constexpr std::size_t kMaximumCurvePreviewResizeEntries = 2;
-
-std::size_t imageStorageBytes(const photonstack::ImageBuffer& image) {
-    if (image.pixels.size() > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
-        return std::numeric_limits<std::size_t>::max();
-    }
-    return image.pixels.size() * sizeof(float);
-}
-
-std::size_t sourceStorageBytes(
-    const photonstack::ImageBuffer& display,
-    const std::optional<photonstack::ImageBuffer>& scientific
-) {
-    const auto displayBytes = imageStorageBytes(display);
-    const auto scientificBytes = scientific.has_value() ? imageStorageBytes(*scientific) : 0;
-    if (displayBytes > std::numeric_limits<std::size_t>::max() - scientificBytes) {
-        return std::numeric_limits<std::size_t>::max();
-    }
-    return displayBytes + scientificBytes;
-}
+photonstack::preview::CurveCache<CurvePreviewSourceKey> curveCache;
 
 CurvePreviewSourceKey curvePreviewSourceKey(
     const std::filesystem::path& inputPath,
@@ -284,7 +227,7 @@ CurvePreviewSourceKey curvePreviewSourceKey(
     const auto version = photonstack::regularFileVersion(inputPath);
     if (!version) throw std::runtime_error("Cannot identify curve preview input");
     return {
-        .inputPath = normalizedPath.string(),
+        .inputPath = photonstack::platform::utf8Path(normalizedPath),
         .version = *version,
         .whiteBalanceMode = request.rawWhiteBalanceMode,
         .manualWhiteBalanceTemperature = std::bit_cast<std::uint32_t>(request.rawManualWhiteBalanceTemperature),
@@ -297,139 +240,6 @@ CurvePreviewSourceKey curvePreviewSourceKey(
         .maximumDecodePixelSize = request.retainDecodedSource != 0 ? request.width : 0,
         .needsScientificSource = needsScientificSource,
     };
-}
-
-std::shared_ptr<const CurvePreviewDecodedSource> loadCurvePreviewDecodedSource(
-    const std::filesystem::path& inputPath,
-    const PhotonStackCurvePreviewRequest& request,
-    const CurvePreviewSourceKey& key,
-    std::string& errorMessage
-) {
-    std::unique_lock lock(curvePreviewCacheMutex);
-    if (curvePreviewDecodedKey.has_value() && *curvePreviewDecodedKey == key && curvePreviewDecodedSource) {
-        return curvePreviewDecodedSource;
-    }
-
-    const auto generation = ++curvePreviewCacheGeneration;
-    lock.unlock();
-    const photonstack::ImageCodec codec;
-    auto readOptions = bridgeCurvePreviewReadOptions(request);
-    readOptions.maximumDecodePixelSize = key.maximumDecodePixelSize;
-    auto readResult = codec.read(inputPath, readOptions);
-    if (!readResult.ok) {
-        errorMessage = readResult.message.empty() ? readResult.errorCode : readResult.message;
-        return nullptr;
-    }
-
-    auto decoded = std::make_shared<CurvePreviewDecodedSource>();
-    decoded->cacheGeneration = generation;
-    decoded->display = std::move(readResult.image);
-    decoded->backend = readResult.backend;
-    decoded->usedFallback = readResult.usedFallback;
-    decoded->fallbackErrorCode = std::move(readResult.fallbackErrorCode);
-    decoded->fallbackMessage = std::move(readResult.fallbackMessage);
-
-    if (key.needsScientificSource) {
-        photonstack::ImageReadOptions scientificOptions;
-        scientificOptions.fits.mode = photonstack::FitsDecodeMode::Scientific;
-        scientificOptions.fits.debayer = true;
-        auto scientificRead = codec.read(inputPath, scientificOptions);
-        if (!scientificRead.ok) {
-            errorMessage = scientificRead.message.empty() ? scientificRead.errorCode : scientificRead.message;
-            return nullptr;
-        }
-        decoded->scientific = std::move(scientificRead.image);
-    }
-
-    if (photonstack::regularFileVersion(inputPath) != key.version) {
-        errorMessage = "Curve preview input changed during decoding";
-        return nullptr;
-    }
-    lock.lock();
-    if (generation != curvePreviewCacheGeneration) return decoded;
-    curvePreviewResizeCache.clear();
-    if (sourceStorageBytes(decoded->display, decoded->scientific) <= kMaximumCachedCurvePreviewDecodedBytes) {
-        curvePreviewDecodedKey = key;
-        curvePreviewDecodedSource = decoded;
-    } else {
-        curvePreviewDecodedKey.reset();
-        curvePreviewDecodedSource.reset();
-    }
-    return decoded;
-}
-
-std::shared_ptr<const CurvePreviewResizedSource> loadCurvePreviewResizedSource(
-    const CurvePreviewSourceKey& key,
-    const std::shared_ptr<const CurvePreviewDecodedSource>& decoded,
-    std::uint32_t width,
-    std::string& errorMessage
-) {
-    std::unique_lock lock(curvePreviewCacheMutex);
-    const auto cached = std::find_if(
-        curvePreviewResizeCache.begin(),
-        curvePreviewResizeCache.end(),
-        [&](const CurvePreviewResizeCacheEntry& entry) { return entry.key == key && entry.width == width && decoded->cacheGeneration == curvePreviewCacheGeneration; }
-    );
-    if (cached != curvePreviewResizeCache.end()) {
-        const auto result = cached->source;
-        if (std::next(cached) != curvePreviewResizeCache.end()) {
-            auto entry = std::move(*cached);
-            curvePreviewResizeCache.erase(cached);
-            curvePreviewResizeCache.push_back(std::move(entry));
-        }
-        return result;
-    }
-
-    lock.unlock();
-    auto resized = std::make_shared<CurvePreviewResizedSource>();
-    if (width == decoded->display.width) {
-        resized->decodedOwner = decoded;
-    } else {
-        const photonstack::ImageResizer resizer;
-        auto displayResize = resizer.resizeToWidth(decoded->display, width);
-        if (!displayResize.ok) {
-            errorMessage = displayResize.message.empty() ? displayResize.errorCode : displayResize.message;
-            return nullptr;
-        }
-        resized->resizedDisplay = std::move(displayResize.image);
-        if (decoded->scientific.has_value()) {
-            auto scientificResize = resizer.resizeToWidth(*decoded->scientific, width);
-            if (!scientificResize.ok) {
-                errorMessage = scientificResize.message.empty() ? scientificResize.errorCode : scientificResize.message;
-                return nullptr;
-            }
-            resized->resizedScientific = std::move(scientificResize.image);
-        }
-    }
-
-    const auto resizedBytes = resized->resizedDisplay.has_value()
-        ? sourceStorageBytes(*resized->resizedDisplay, resized->resizedScientific)
-        : sourceStorageBytes(decoded->display, decoded->scientific);
-    lock.lock();
-    if (decoded->cacheGeneration == curvePreviewCacheGeneration && resizedBytes <= kMaximumCachedCurvePreviewResizeBytes) {
-        curvePreviewResizeCache.push_back({.key = key, .width = width, .source = resized});
-        if (curvePreviewResizeCache.size() > kMaximumCurvePreviewResizeEntries) {
-            curvePreviewResizeCache.erase(curvePreviewResizeCache.begin());
-        }
-    }
-    return resized;
-}
-
-void releaseCurvePreviewCache(const CurvePreviewSourceKey& key) {
-    std::scoped_lock lock(curvePreviewCacheMutex);
-    if (!curvePreviewDecodedKey.has_value() || *curvePreviewDecodedKey != key || !curvePreviewDecodedSource) {
-        return;
-    }
-    curvePreviewDecodedKey.reset();
-    curvePreviewDecodedSource.reset();
-    curvePreviewResizeCache.erase(
-        std::remove_if(
-            curvePreviewResizeCache.begin(),
-            curvePreviewResizeCache.end(),
-            [&](const CurvePreviewResizeCacheEntry& entry) { return entry.key == key; }
-        ),
-        curvePreviewResizeCache.end()
-    );
 }
 
 void writeError(char* errorBuffer, size_t errorBufferSize, std::string_view message) {
@@ -479,11 +289,7 @@ extern "C" PhotonStackCurvePreviewRequest photonstack_default_curve_preview_requ
 }
 
 extern "C" void photonstack_clear_curve_preview_cache(void) {
-    std::scoped_lock lock(curvePreviewCacheMutex);
-    ++curvePreviewCacheGeneration;
-    curvePreviewDecodedKey.reset();
-    curvePreviewDecodedSource.reset();
-    curvePreviewResizeCache.clear();
+    curveCache.clear();
 }
 
 extern "C" PhotonStackMosaicRunResult photonstack_mosaic_paths(
@@ -525,7 +331,7 @@ extern "C" PhotonStackMosaicRunResult photonstack_mosaic_paths(
                 writeError(errorBuffer, errorBufferSize, "input path must not be empty");
                 return bridgeResult;
             }
-            inputPaths.emplace_back(inputs[index]);
+            inputPaths.push_back(photonstack::platform::nativePath(inputs[index]));
         }
 
         photonstack::MosaicOptions options;
@@ -550,7 +356,7 @@ extern "C" PhotonStackMosaicRunResult photonstack_mosaic_paths(
         }
 
         const photonstack::ImageCodec codec;
-        const auto write = codec.write(mosaic.image, output);
+        const auto write = codec.write(mosaic.image, photonstack::platform::nativePath(output));
         if (!write.ok) {
             writeError(errorBuffer, errorBufferSize, write.message.empty() ? write.errorCode : write.message);
             return bridgeResult;
@@ -607,29 +413,15 @@ static PhotonStackCurvePreviewRunResult renderCurvePreview(
     }
 
     try {
-        const std::filesystem::path inputPath(input);
-        const std::filesystem::path outputPath(output ? output : "");
+        const auto inputPath = photonstack::platform::nativePath(input);
+        const auto outputPath = photonstack::platform::nativePath(output ? output : "");
         const bool needsScientificSource = photonstack::isFitsPath(inputPath) && photonstack::isFitsPath(outputPath);
         const auto sourceKey = curvePreviewSourceKey(inputPath, request, needsScientificSource);
-        std::string loadError;
-        const auto decodedSource = loadCurvePreviewDecodedSource(inputPath, request, sourceKey, loadError);
-        if (!decodedSource) {
-            writeError(errorBuffer, errorBufferSize, loadError);
-            return bridgeResult;
-        }
-        const auto resizedSource = loadCurvePreviewResizedSource(
-            sourceKey,
-            decodedSource,
-            request.width,
-            loadError
-        );
-        if (!resizedSource) {
-            writeError(errorBuffer, errorBufferSize, loadError);
-            return bridgeResult;
-        }
-
-        const auto& displaySource = resizedSource->display();
-        photonstack::ImageBuffer outputImage;
+        auto options = bridgeCurvePreviewReadOptions(request);
+        options.maximumDecodePixelSize = sourceKey.maximumDecodePixelSize;
+        const auto source = curveCache.load(sourceKey, inputPath, options, request.width);
+        const auto& displaySource = source->display;
+        std::optional<photonstack::ImageBuffer> adjusted;
         if (request.curvePointCount > 0) {
             photonstack::CurvesOptions curveOptions;
             curveOptions.preferMetal = true;
@@ -649,17 +441,15 @@ static PhotonStackCurvePreviewRunResult renderCurvePreview(
                 writeError(errorBuffer, errorBufferSize, curveResult.message.empty() ? curveResult.errorCode : curveResult.message);
                 return bridgeResult;
             }
-            outputImage = std::move(curveResult.image);
-        } else {
-            outputImage = displaySource;
+            adjusted = std::move(curveResult.image);
         }
 
-        if (const auto* scientificSource = resizedSource->scientific()) {
+        if (const auto& scientificSource = source->scientific) {
             const photonstack::ScientificDisplayBridge bridge;
             auto bridgeCorrection = bridge.applyCorrections(
                 *scientificSource,
                 displaySource,
-                outputImage
+                adjusted ? *adjusted : displaySource
             );
             if (!bridgeCorrection.ok) {
                 writeError(
@@ -669,17 +459,15 @@ static PhotonStackCurvePreviewRunResult renderCurvePreview(
                 );
                 return bridgeResult;
             }
-            outputImage = std::move(bridgeCorrection.image);
+            adjusted = std::move(bridgeCorrection.image);
         }
 
         if (photonstack::regularFileVersion(inputPath) != sourceKey.version)
             throw std::runtime_error("Curve preview input changed while rendering");
-#ifdef __APPLE__
+        const auto& outputImage = adjusted ? *adjusted : displaySource;
         if (rgba) {
             *rgba = photonstack::displayRGBA8(outputImage);
-        } else
-#endif
-        {
+        } else {
             const auto written = photonstack::ImageCodec{}.write(outputImage, outputPath);
             if (!written.ok) {
                 writeError(errorBuffer, errorBufferSize, written.message.empty() ? written.errorCode : written.message);
@@ -690,15 +478,12 @@ static PhotonStackCurvePreviewRunResult renderCurvePreview(
         bridgeResult.ok = 1;
         bridgeResult.width = outputImage.width;
         bridgeResult.height = outputImage.height;
-        bridgeResult.decodedWidth = decodedSource->display.width;
-        bridgeResult.decodedHeight = decodedSource->display.height;
-        bridgeResult.backend = bridgeImageReadBackend(decodedSource->backend);
-        bridgeResult.usedFallback = decodedSource->usedFallback ? 1 : 0;
-        writeError(fallbackErrorCodeBuffer, fallbackErrorCodeBufferSize, decodedSource->fallbackErrorCode);
-        writeError(fallbackErrorMessageBuffer, fallbackErrorMessageBufferSize, decodedSource->fallbackMessage);
-        if (request.retainDecodedSource == 0) {
-            releaseCurvePreviewCache(sourceKey);
-        }
+        bridgeResult.decodedWidth = source->decodedWidth;
+        bridgeResult.decodedHeight = source->decodedHeight;
+        bridgeResult.backend = bridgeImageReadBackend(source->backend);
+        bridgeResult.usedFallback = source->usedFallback ? 1 : 0;
+        writeError(fallbackErrorCodeBuffer, fallbackErrorCodeBufferSize, source->fallbackErrorCode);
+        writeError(fallbackErrorMessageBuffer, fallbackErrorMessageBufferSize, source->fallbackMessage);
     } catch (const std::bad_alloc&) {
         writeError(errorBuffer, errorBufferSize, "curve preview bridge could not allocate its working set");
     } catch (const std::length_error&) {
@@ -726,7 +511,6 @@ extern "C" PhotonStackCurvePreviewRunResult photonstack_curve_preview_path(
                               fallbackErrorMessageBuffer, fallbackErrorMessageBufferSize, errorBuffer, errorBufferSize);
 }
 
-#ifdef __APPLE__
 extern "C" PhotonStackCurvePreviewRunResult photonstack_curve_preview_pixels(
     const char* input, PhotonStackCurvePreviewRequest request, PhotonStackPreviewPixels* pixels,
     char* errorBuffer, size_t errorBufferSize) {
@@ -744,9 +528,7 @@ extern "C" PhotonStackCurvePreviewRunResult photonstack_curve_preview_pixels(
 extern "C" void photonstack_free_preview_pixels(void* storage) {
     delete static_cast<std::vector<std::uint8_t>*>(storage);
 }
-#endif
 
-#ifdef __APPLE__
 #include "TonePreview.hpp"
 #include "photonstack/BackgroundExtractor.hpp"
 #include "photonstack/FrameNormalizer.hpp"
@@ -763,7 +545,7 @@ struct PhotonStackToneSession {
     photonstack::detail::ToneRange range;
     photonstack::ImageBuffer grid;
 
-    void prepare(const char* input, bool developing, bool stretch, const photonstack::AstroDevelopOptions& options) {
+    void prepare(const std::filesystem::path& input, bool developing, bool stretch, const photonstack::AstroDevelopOptions& options) {
         using namespace photonstack;
         auto signature = options;
         // Selective star exposure uses mapped peak brightness during preparation.
@@ -840,7 +622,8 @@ extern "C" PhotonStackCurvePreviewRunResult photonstack_tone_preview_pixels(
             .toneCurve = r.asinhCurve ? AstroToneCurve::Asinh : AstroToneCurve::Rational,
             .whitePoint = r.whitePoint, .linearDisplayColor = bool(r.linearDisplayColor)
         };
-        session->prepare(input, r.develop, !r.develop && !r.correctBackground && !r.normalize, options);
+        const auto path = platform::nativePath(input);
+        session->prepare(path, r.develop, !r.develop && !r.correctBackground && !r.normalize, options);
         ImageBuffer display;
         if (r.develop) {
             auto result = session->prepared;
@@ -868,7 +651,7 @@ extern "C" PhotonStackCurvePreviewRunResult photonstack_tone_preview_pixels(
             display = std::move(result.image);
         }
         auto storage = std::make_unique<std::vector<uint8_t>>(displayRGBA8(display));
-        if (regularFileVersion(input) != session->version)
+        if (regularFileVersion(path) != session->version)
             throw std::runtime_error("Tone preview input changed while rendering");
         pixels->data = storage->data();
         pixels->storage = storage.release();
@@ -879,4 +662,3 @@ extern "C" PhotonStackCurvePreviewRunResult photonstack_tone_preview_pixels(
         return {};
     }
 }
-#endif

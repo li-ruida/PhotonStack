@@ -27,7 +27,8 @@ function(photonstack_analysis_identity target)
   endif()
 
   set(unused
-    ArtifactTrailRemover AstroDevelop AstrometricValidation BackgroundDenoiser
+    ArtifactTrailRemover ArtifactTrailGeometry ArtifactTrailEvidence ArtifactTrailRepair
+    Preview/FitsThumbnail Preview/CurveSource AstroDevelop AstrometricValidation BackgroundDenoiser
     BackgroundExtractor BackgroundPolynomial BackgroundRBF BackgroundSamples BackgroundSurface
     CfaDrizzle ChannelAlignment ChannelComposer ChromaticBeaconDetector CloudRemoval ColorAdjuster
     ComaReducer CoverageCrop Curves Deconvolution DeepSkyDrizzle DeepSkyFinish DeepSkyNoiseReference

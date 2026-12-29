@@ -24,6 +24,12 @@ to the CPU at runtime. Inspect the per-stage backend in `performance.json` to
 identify actual device use. Clients that enable progress events should select
 the record with `type` equal to `complete`. Older workers may reject discovery.
 
+If the worker advertises `stdin-v1`, a controller can launch a supported job
+with `PHOTONSTACK_WORKER_CONTROL=stdin-v1` and a private stdin pipe.
+Write and flush the single byte `P` to pause at the next checkpoint or `R`
+to resume. Closing the pipe also releases a paused worker. On Windows a
+console or an ordinary input file cannot serve as the control pipe.
+
 The shared C entry point `photonstack_describe_task_v1` in
 `photonstack/ProcessingTask.h` classifies a command and its relevant options
 before scheduling. It owns work class, checkpoint pause eligibility and output
@@ -143,7 +149,8 @@ That shared-core approach helps:
 
 ## Scope Notes
 
-- The current public repository is macOS-first.
+- The native Mac app and the [portable deep-sky desktop](build.md#portable-deep-sky-desktop)
+  share the worker's recipe format, including UTF-8 paths and LF or CRLF lines.
 - The [Linux and Windows CPU worker](build.md#linux-and-windows-cpu-worker)
   reads FITS, TIFF, PNG, JPEG and camera RAW, and writes FITS, TIFF, PNG and
   JPEG. Decode reports use `libraw` or `system-raster` for the new adapters.

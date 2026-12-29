@@ -21,14 +21,14 @@ with tempfile.TemporaryDirectory() as cwd:
     assert "cpu" in data["compiledBackends"] and "zlib" in data["xisfDecompression"]
     assert "fits" in data["imageWrite"] and "fits" in data["imageRead"]
     assert "raw" not in data["imageWrite"]
+    assert data["workerControl"] == "stdin-v1"
     if sys.platform == "darwin":
-        assert "metal" in data["compiledBackends"] and data["workerControl"] == "stdin-v1"
+        assert "metal" in data["compiledBackends"]
         assert "raw" in data["imageRead"] and "tiff" in data["imageWrite"]
     else:
         assert data["compiledBackends"] == ["cpu"]
         assert set(data["imageRead"]) == {"fits", "png", "tiff", "jpeg", "raw"}
         assert set(data["imageWrite"]) == {"fits", "png", "tiff", "jpeg"}
-        assert data["workerControl"] == (None if sys.platform == "win32" else "stdin-v1")
     events = [json.loads(line) for line in query("capabilities", "--json", progress="1").splitlines()]
     assert [e for e in events if e["type"] == "complete"] == [data]
     query("capabilities", "--json", "--output", "unused", valid=False)

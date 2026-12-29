@@ -272,7 +272,11 @@ DeepSkyRecipe DeepSkyRecipe::parse(const std::string& text, const std::filesyste
     if (text.size() > 4 * 1024 * 1024 || text.find('\0') != std::string::npos) throw std::invalid_argument("Recipe exceeds size limit or contains NUL");
     std::istringstream stream(text);
     std::string line;
-    if (!std::getline(stream, line) || line != "PHOTONSTACK_DEEP_SKY_RECIPE 1") throw std::invalid_argument("Unsupported deep-sky recipe version");
+    // The worker reads bytes on all platforms. Accept both LF and CRLF,
+    // while keeping the format identifier and quoted data strict.
+    if (!std::getline(stream, line) ||
+        (line != "PHOTONSTACK_DEEP_SKY_RECIPE 1" && line != "PHOTONSTACK_DEEP_SKY_RECIPE 1\r"))
+        throw std::invalid_argument("Unsupported deep-sky recipe version");
     DeepSkyRecipe recipe;
     // An omitted decode field in an old recipe keeps its original algorithm.
     recipe.options.stack.fitsDemosaic = FitsDemosaic::Malvar;

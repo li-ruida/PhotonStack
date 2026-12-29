@@ -1,18 +1,21 @@
 # Architecture
 
-PhotonStack is a macOS-first astrophotography application with a shared C++
-processing engine and a command-line interface.
+PhotonStack shares a C++20 processing engine and a versioned command-line
+worker across macOS and Windows. The native macOS workspace and the portable
+deep-sky desktop have different presentation and document layers.
 
 ## Repository layout
 
 ```text
 apps/
-  PhotonStackCLI/       C++ command-line executable
+  PhotonStackCLI/       C++ command dispatch, protocol and host processes
+  PhotonStackDesktop/   Portable deep-sky workspace and Python worker client
   PhotonStackMac/       SwiftUI macOS application entry point
 core/                   C++20 recipe dependency policy with a C interface
 engine/
   include/photonstack/  Public C++ engine headers
-  src/                  C++20 engine implementation and Apple RAW decoder
+  src/                  C++20 processing and C ABI adapter
+  src/Preview/          Display sampling and immutable preview grids
   src/Platform/         Native paths, source handles, digests, raster and GPU adapters
 packages/
   PhotonStackAppCore/   Project, settings, and workspace models
@@ -25,26 +28,51 @@ tools/scripts/          Build, test, formatting, and packaging helpers
 ## Runtime structure
 
 ```text
-SwiftUI workspace (PhotonStackUI)
-        |
-        +-- AppCore: project, recipes, settings and reports
-        |
-        +-- Processing services
-                |                        |
-          native engine bridge     bounded CLI process transport
-                |                        |
-                |                    C++ CLI
-                +------------+-----------+
-                             |
-                       C++20 engine
-                             |
-          Apple imaging frameworks / FITS codec
+SwiftUI workspace + AppCore                Portable deep-sky workspace
+        |                                             |
+Processing services                            Python worker client
+        |              \                              |
+        |               +------- C++ CLI worker ------+
+        |                        |           |
+        +---- C ABI adapter -----+           |
+                    |                        |
+                    +----- C++20 engine -----+
+                                |
+                     Workflow + platform adapters
 ```
 
 The macOS app keeps project state, UI behavior, and file-panel integration in
 Swift packages. Image-processing operations are implemented by the shared C++
 engine and exposed to the app through the repository's bridge and CLI-facing
 services. The CLI links the same engine directly.
+
+The portable desktop reads capabilities and the complete recipe schema from
+the selected worker. The client transports quoted strings, absolute paths,
+JSON progress and checkpoint requests. Validation, frame decisions, cache
+identity and all pixel calculations stay in the worker. A saved recipe can
+move between hosts after relinking paths. It carries no Swift document or
+edit history. See [build and packaging](build.md#portable-deep-sky-desktop).
+
+CMake builds the C ABI as `photonstack_bridge` over `photonstack_engine`.
+The engine depends on `photonstack_workflow` and cannot include the bridge.
+SwiftPM compiles the same implementation directory in its Clang target.
+`tools/scripts/check-engine-boundaries.py` compares the expanded source lists
+and checks dependency direction. CLI commands share argument and output
+helpers. Detection, mask geometry and repair have separate implementations.
+
+### Preview accuracy
+
+Curve previews retain one immutable working grid, keyed by file version,
+dimensions, decode options and scientific-source requirements. A changed
+source invalidates reuse. A late decode cannot repopulate a cleared cache.
+One-off file exports leave the preview cache alone.
+
+For small display previews of eligible single-plane 16-bit FITS, the decoder
+scans the entire plane for its exact normalization range. It reconstructs only
+the source pixels needed by the bilinear resizer. The original channel order,
+Bayer offsets and interpolation arithmetic apply. Scientific reads, unusual
+scaling, masked pixels and unsupported dimensions use the full path. The
+portable preview tests compare Float32 storage and rendered RGBA bytes.
 
 ## Workflow and project compatibility
 

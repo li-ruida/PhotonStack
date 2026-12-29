@@ -42,3 +42,18 @@ else()
 endif()
 add_test(NAME photonstack_execution_plan_tests COMMAND photonstack_execution_plan_tests)
 set_tests_properties(photonstack_execution_plan_tests PROPERTIES LABELS cpu-worker)
+
+if(NOT PHOTONSTACK_PORTABLE_ONLY)
+  add_executable(photonstack_preview_tests PreviewTests.cpp)
+  target_include_directories(photonstack_preview_tests PRIVATE ../../engine/src)
+  target_link_libraries(photonstack_preview_tests PRIVATE photonstack_bridge)
+  add_test(NAME photonstack_preview_tests COMMAND photonstack_preview_tests)
+  set_tests_properties(photonstack_preview_tests PROPERTIES LABELS cpu-worker)
+
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME photonstack_desktop_worker COMMAND "${Python3_EXECUTABLE}"
+      "${PROJECT_SOURCE_DIR}/tests/desktop/test_worker.py" "$<TARGET_FILE:photonstack>")
+    set_tests_properties(photonstack_desktop_worker PROPERTIES LABELS cpu-worker TIMEOUT 90)
+  endif()
+endif()

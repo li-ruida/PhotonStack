@@ -1,6 +1,7 @@
 # Build and Packaging
 
-PhotonStack currently targets macOS first.
+The macOS app and the Windows desktop run the same C++ engine and CLI.
+The Windows build uses MSYS2 UCRT64 and the macOS app uses SwiftPM and Xcode.
 
 For source-content provenance the engine uses CommonCrypto on Apple systems,
 Windows CNG on Windows and OpenSSL Crypto on Linux. The Linux portable build
@@ -12,7 +13,7 @@ Install the following on macOS:
 
 - Xcode with the macOS SDK
 - Homebrew
-- CMake 3.20 or later
+- CMake 3.25 or later for presets (3.20 for manual configuration)
 
 `clang-format` is required only when running the formatting helper.
 
@@ -57,31 +58,90 @@ worker uses host libraries and requires their shared libraries at runtime.
 On Debian or Ubuntu with a C++20 compiler, install the development packages.
 
 ```bash
-sudo apt-get install build-essential cmake ninja-build python3 libssl-dev libxml2-dev zlib1g-dev libpng-dev libjpeg-dev libtiff-dev liblcms2-dev libraw-dev
+sudo apt-get install build-essential cmake ninja-build python3 libssl-dev libxml2-dev zlib1g-dev libpng-dev libjpeg-dev libtiff-dev liblcms2-dev libraw-dev liblz4-dev libzstd-dev
 ```
 
-On Windows, use an MSYS2 UCRT64 shell and a filesystem with ACL support.
-Keep the UCRT64 bin directory on PATH for both building and testing.
+On Windows 10 version 1903 or newer, use an x64 MSYS2 UCRT64 shell and a
+filesystem with ACL support. Keep the UCRT64 bin directory on PATH for
+both building and testing. The worker manifest selects UTF-8 for filenames.
 
 ```bash
-pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,python,openssl,libxml2,zlib,libpng,libjpeg-turbo,libtiff,lcms2,libraw}
+pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,python,openssl,libxml2,zlib,libpng,libjpeg-turbo,libtiff,lcms2,libraw,lz4,zstd}
 ```
 
 Run these commands from the repository root on either host.
 
 ```bash
-cmake -S . -B build/worker -G Ninja -DCMAKE_BUILD_TYPE=Release -DPHOTONSTACK_ENABLE_IPO=OFF
-cmake --build build/worker --parallel 4 --target photonstack photonstack_imaging_tests photonstack_raster_tests
-PYTHONUTF8=1 ctest --test-dir build/worker --output-on-failure --no-tests=error -L cpu-worker
+cmake --preset worker
+cmake --build --preset worker --parallel 4
+ctest --preset worker
 build/worker/apps/PhotonStackCLI/photonstack capabilities --json
 ```
 
-The five worker checks cover the FITS and display buffers, raster codecs,
-profile and alpha handling, a generated Bayer DNG, capability reporting and
-a six-frame analysis-cache replay with Unicode paths. Python 3 runs the
-three CLI checks. Windows builds include a UTF-8 process manifest. The Windows
-worker reports no stdin controls and does not launch external solvers or
-plugins. See [image backend limits](architecture.md#image-backends).
+The preset builds the production CLI, imaging, raster, preview and execution
+plan tests. The CLI tests exercise synthetic DNG conversion, XISF exchange, capability
+reporting and analysis-cache replay under Unicode paths. CPU workers accept
+`stdin-v1` pause/resume requests on a pipe. See [image backend limits](architecture.md#image-backends).
+
+## Portable deep-sky desktop
+
+Use Python 3.12 with Tk to run the shared desktop against a local worker.
+On macOS, after the debug build above, run
+
+```bash
+python3.12 apps/PhotonStackDesktop/PhotonStack.pyw --worker build/debug/apps/PhotonStackCLI/photonstack
+python3.12 tests/desktop/test_workspace.py build/debug/apps/PhotonStackCLI/photonstack
+```
+
+The first command starts the desktop. Add `--smoke-test` for discovery
+and widget creation only. The second exercises the Tk event loop with
+temporary FITS inputs and no interactive dialogs.
+
+The desktop supports light and calibration files, thumbnail
+review, recipe exchange, preflight, analysis, stacking and processing from
+a linear master. Review parameters before running a recipe from another
+computer. Reselect files if the paths changed. Selecting a new light list
+clears its previous reference, per-frame weights and selection overrides.
+The worker verifies cached analysis before reuse. Each processing run writes
+to a new directory. Preflight creates no outputs.
+
+The macOS SwiftUI app retains its full project, layers and editing interface.
+The portable desktop currently covers the deep-sky workflow. Other engine
+operations remain available through the [CLI](cli.md).
+
+### Windows desktop ZIP
+
+After building the worker above, open PowerShell in the project directory.
+Use an x64 Python 3.12 installation with Tk. Replace the UCRT64 path if needed.
+
+```powershell
+py -3.12 -m venv build\worker\packaging
+build\worker\packaging\Scripts\python.exe -m pip install "pyinstaller>=6.12,<7"
+build\worker\packaging\Scripts\python.exe tools\scripts\package-windows.py --ucrt64 C:\msys64\ucrt64
+```
+
+Extract `build/worker/PhotonStack-windows-x64.zip` and open
+`PhotonStack/PhotonStackDesktop.exe`. Keep the folder intact. The worker
+`photonstack.exe`, image libraries and `Resources/OpenNGC` travel with the
+desktop. The target system does not need MSYS2 or a Python installation.
+`--source-desktop` instead packages the Python scripts for machines with Python
+and Tk. This variant starts from `PhotonStack.pyw`.
+
+The packager walks the worker's DLL imports recursively with UCRT64 objdump.
+It records package versions and SHA-256 digests in `runtime.json` and collects
+available license files. On Windows it extracts the ZIP under a Unicode path,
+runs from a separate directory with only system folders on PATH, checks the
+CLI including RAW conversion, stack replay, plugin execution and the bundled
+catalog, and launches the desktop smoke test. The frozen build also exercises
+a synthetic plate solver. A cross-build with `--source-desktop` only checks
+packaging. Run the Windows CI job for native coverage.
+
+On Windows, a plugin or local solver must name an absolute executable
+`.exe` path. Pass the script path to its interpreter as a separate plugin
+argument. The launcher supplies literal arguments and runs the child with a
+timeout inside a Windows job. Local plate solving requires a separately
+installed solve-field compatible executable and index files. If symlinks are
+unavailable, allow temporary disk space for copies of the selected indices.
 
 ### Image library distribution
 
@@ -98,8 +158,9 @@ These are test versions. Use maintained system packages.
 This software is based in part on the work of the Independent JPEG Group.
 Before distributing DLLs or shared objects, record their exact builds,
 transitive dependencies, required notices and corresponding sources.
-LibRaw offers LGPL 2.1 or CDDL 1.0 terms. A future binary package must
-document the selected license and meet its distribution obligations.
+The ZIP is for local validation. Before publishing a binary, also review the
+Python, Tcl/Tk and PyInstaller notices, choose the applicable LibRaw license
+(LGPL 2.1 or CDDL 1.0) and meet all redistribution requirements.
 
 ## Portable engine checks
 
@@ -222,5 +283,5 @@ PHOTONSTACK_PROGRESS=1 build/debug/apps/PhotonStackCLI/photonstack run workflow.
 ## Notes
 
 - `build/` and `.build/` are local build outputs and are intentionally ignored by Git.
-- The repository is macOS-first; some workflows depend on Apple imaging support.
+- Apple imaging and Metal are available only in the macOS app and worker.
 - For the current public repository, `README.md` stays intentionally short and this document is the main build reference.

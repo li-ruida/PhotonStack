@@ -224,6 +224,10 @@ public enum EngineCurvePreview {
             return "apple-raw"
         case PHOTONSTACK_IMAGE_READ_BACKEND_FITS:
             return "fits"
+        case PHOTONSTACK_IMAGE_READ_BACKEND_SYSTEM_RASTER:
+            return "system-raster"
+        case PHOTONSTACK_IMAGE_READ_BACKEND_LIBRAW:
+            return "libraw"
         case PHOTONSTACK_IMAGE_READ_BACKEND_UNKNOWN:
             fallthrough
         default:

@@ -4,12 +4,12 @@
 #include "photonstack/FitsCodec.hpp"
 #include "photonstack/ImageResizer.hpp"
 #include "photonstack/SkyAnnotation.hpp"
+#if defined(__APPLE__) || defined(_WIN32)
+#include "Platform/Executable.hpp"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <iostream>
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
 namespace {
 using namespace photonstack;
 using namespace photonstack::cli;
@@ -107,15 +107,14 @@ Recipe readRecipe(const fs::path& path) {
     return r;
 }
 fs::path defaultCatalog() {
+#if defined(__APPLE__) || defined(_WIN32)
+    auto root = platform::executablePath().parent_path();
 #ifdef __APPLE__
-    std::uint32_t n = 0;
-    _NSGetExecutablePath(nullptr, &n);
-    std::vector<char> path(n);
-    if (_NSGetExecutablePath(path.data(), &n) == 0) {
-        auto dir = fs::weakly_canonical(path.data()).parent_path().parent_path() / "Resources/OpenNGC";
-        if (fs::is_directory(dir))
-            return dir;
-    }
+    root = root.parent_path(); // Contents/MacOS -> Contents
+#endif
+    const auto catalog = root / "Resources/OpenNGC";
+    if (fs::is_directory(catalog))
+        return catalog;
 #endif
 #ifdef PHOTONSTACK_CATALOG_DIR
     return PHOTONSTACK_CATALOG_DIR;

@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import os
 import signal
+import shutil
 import struct
 import subprocess
 import sys
@@ -59,6 +60,22 @@ if mode=='noheld':xs=s['X'];ys=s['Y']
 table('solution-indx.xyls',{'X':xs,'Y':ys})
 '''
 
+def setUpModule():
+    if os.name != 'nt':
+        return
+    # Windows launches only explicit .exe files. Freeze the same deterministic
+    # solver used by the POSIX fixture, then exercise the real process adapter.
+    global windows_tools
+    temp = tempfile.TemporaryDirectory(prefix='Solver tools ')
+    unittest.addModuleCleanup(temp.cleanup)
+    base = Path(temp.name)
+    (base/'solver.py').write_text(FIXTURE)
+    subprocess.run([sys.executable, '-m', 'PyInstaller', '--onedir', '--noupx', '--log-level', 'WARN',
+                    'solver.py'], cwd=base, check=True)
+    windows_tools = base/'dist'/'solver'
+    for name in ['wrong','unsolved','noheld']:
+        shutil.copy2(windows_tools/'solver.exe', windows_tools/(name+'.exe'))
+
 def setup(p):
     n=256;values=[-10.]*n*n
     for j in range(8):
@@ -68,6 +85,8 @@ def setup(p):
                 for xx in range(int(x)-6,int(x)+7):values[yy*n+xx]+=amp*math.exp(-((xx-x)**2+(yy-y)**2)/(2*1.25**2))
     source=p/'source.fits';write(source,values,n,n,{'CTYPE1':"'BROKEN'",'DATE-OBS':"'2026-09-09'",'EXPTIME':180,'FILTER':"'Ha'"})
     index=p/'index.fits';index.write_bytes(b'fixture index, not a real sky catalog')
+    if os.name == 'nt':
+        return source,index
     for name in ['solver','wrong','unsolved','noheld']:
         f=p/name;f.write_text('#!'+sys.executable+'\n'+FIXTURE);f.chmod(0o755)
     sleeper = p/'sleep'
@@ -76,7 +95,8 @@ def setup(p):
     return source,index
 
 def command(p,out='out',solver='solver',extra=()):
-    return [str(CLI),'plate-solve','--input',str(p/'source.fits'),'--solver',str(p/solver),'--index',str(p/'index.fits'),'--index-frame','ICRS','--output-dir',str(p/out),*extra]
+    tool=windows_tools/(solver+'.exe') if os.name=='nt' else p/solver
+    return [str(CLI),'plate-solve','--input',str(p/'source.fits'),'--solver',str(tool),'--index',str(p/'index.fits'),'--index-frame','ICRS','--output-dir',str(p/out),*extra]
 
 class PlateSolve(unittest.TestCase):
     def test_validation_preservation_replay(self):

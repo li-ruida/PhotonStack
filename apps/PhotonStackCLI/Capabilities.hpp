@@ -1,5 +1,6 @@
 #pragma once
 
+#include "WorkerControl.hpp"
 #include "photonstack/DeepSkyRecipe.hpp"
 #include "photonstack/Version.hpp"
 #include <ostream>
@@ -33,11 +34,8 @@ inline void writeCapabilities(std::ostream& out) {
     out << R"(,"zstd")";
 #endif
     out << R"(],"workerControl":)";
-#if defined(__unix__) || defined(__APPLE__)
-    out << R"("stdin-v1")";
-#else
-    out << "null";
-#endif
+    if (runtime::WorkerControl::protocol.empty()) out << "null";
+    else out << '"' << runtime::WorkerControl::protocol << '"';
     out << "}\n";
 }
 } // namespace photonstack::cli

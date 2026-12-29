@@ -1,4 +1,7 @@
 #include "Platform/Paths.hpp"
+#include "Preview/FitsThumbnail.hpp"
+#include "StraightAlphaSampling.hpp"
+#include <memory>
 #include "photonstack/ScientificFitsExport.hpp"
 #include "Platform/Accelerator.hpp"
 #include <bit>
@@ -1171,10 +1174,122 @@ ImageReadResult FitsCodec::read(const std::filesystem::path& path, const FitsDec
     return read(path, options, nullptr);
 }
 
+// Apply the same phase shift to full-frame interpolation and preview sampling.
+static ImageReadResult bayerColors(const FitsHeader& header, const ImageBuffer& image, std::array<int, 4>& colors) {
+    auto pattern = header.values.at("BAYERPAT");
+    std::transform(pattern.begin(), pattern.end(), pattern.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    if (pattern != "RGGB" && pattern != "GRBG" && pattern != "GBRG" && pattern != "BGGR") {
+        return readError("BayerPatternUnsupported", "Unsupported FITS BAYERPAT: " + pattern);
+    }
+    const auto xOffset = integerValue(header, "XBAYROFF");
+    const auto yOffset = integerValue(header, "YBAYROFF");
+    if ((header.values.contains("XBAYROFF") && !xOffset) || (header.values.contains("YBAYROFF") && !yOffset)) {
+        return readError("ImageHeaderInvalid", "FITS Bayer offsets must be integers");
+    }
+    if (image.width < 2 || image.height < 2) {
+        return readError("ImageTooSmall", "Bayer images must be at least 2 by 2 pixels");
+    }
+    // FITS offsets shift the four CFA phases once for the entire exposure.
+    // The interpolation stencil reads these phases repeatedly for each pixel.
+    const unsigned originX = static_cast<unsigned>(xOffset.value_or(0)) & 1U;
+    const unsigned originY = static_cast<unsigned>(yOffset.value_or(0)) & 1U;
+    for (unsigned phase = 0; phase < colors.size(); ++phase) {
+        const char color = pattern[phase ^ (2 * originY + originX)];
+        colors[phase] = color == 'R' ? 0 : color == 'G' ? 1 : 2;
+    }
+    ImageReadResult check;
+    check.ok = true;
+    return check;
+}
+
+// Keep the original 16-bit plane until the display range is known. For a
+// small preview, only reconstruct the four source pixels under each output
+// sample. A 2x2 tile lets the normal resizer handle all weights and rounding.
+static ImageReadResult thumbnail16(std::istream& file, const FitsHeader& header, ImageReadResult result,
+                                   std::uint32_t width, int zero, bool bayer) {
+    const auto w = result.image.width, h = result.image.height;
+    std::array<int, 4> colors{};
+    if (bayer) {
+        auto check = bayerColors(header, result.image, colors);
+        if (!check.ok) return check;
+    }
+    const auto count = result.image.pixelCount();
+    auto bytes = std::make_unique_for_overwrite<unsigned char[]>(count * 2);
+    file.read(reinterpret_cast<char*>(bytes.get()), std::streamsize(count * 2));
+    if (std::size_t(file.gcount()) != count * 2)
+        return readError("InputReadFailed", "Failed while reading the FITS data section");
+
+    std::int16_t low = INT16_MAX, high = INT16_MIN;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto value = readSigned16(bytes.get() + i * 2);
+        low = std::min(low, value);
+        high = std::max(high, value);
+    }
+    const SampleRange range{float(low + zero), float(high + zero), true};
+    const auto sample = [&](int x, int y) {
+        return normalizeForDisplay(float(readSigned16(bytes.get() + 2 * (std::size_t(y) * w + x)) + zero), range);
+    };
+    const auto height = std::max(1u, std::uint32_t(std::round(double(h) * width / w)));
+    result.image.width = width;
+    result.image.height = height;
+    result.image.pixels.resize(result.image.sampleCount());
+    const float scaleX = float(w) / width, scaleY = float(h) / height;
+
+    detail::parallelRanges(height, std::max(1u, 4096 / width), [&](std::size_t first, std::size_t last) {
+        ImageBuffer tile;
+        tile.width = tile.height = 2;
+        tile.pixels.assign(16, 1.F);
+        for (auto y = first; y < last; ++y) {
+            const float sy = (float(y) + .5F) * scaleY - .5F;
+            const int top = int(sy);
+            for (unsigned x = 0; x < width; ++x) {
+                const float sx = (float(x) + .5F) * scaleX - .5F;
+                const int left = int(sx);
+                for (int k = 0; k < 4; ++k) {
+                    const int cx = left + k % 2, cy = std::min(top + k / 2, int(h) - 1);
+                    auto* rgb = tile.pixels.data() + 4 * k;
+                    if (!bayer) {
+                        std::fill_n(rgb, 3, sample(cx, cy));
+                        continue;
+                    }
+                    // In this path every photosite is finite. The measured
+                    // channel stays exact. Accumulate the others in row order.
+                    double sums[3]{};
+                    unsigned n[3]{};
+                    for (int j = std::max(0, cy - 1); j <= std::min(cy + 1, int(h) - 1); ++j)
+                        for (int i = std::max(0, cx - 1); i <= std::min(cx + 1, int(w) - 1); ++i) {
+                            const int c = colors[2 * (j & 1) + (i & 1)];
+                            sums[c] += sample(i, j);
+                            ++n[c];
+                        }
+                    for (int c = 0; c < 3; ++c) rgb[c] = float(sums[c] / n[c]);
+                    rgb[colors[2 * (cy & 1) + (cx & 1)]] = sample(cx, cy);
+                }
+                auto* out = result.image.pixels.data() + 4 * (y * width + x);
+                detail::sampleBilinearPixel(tile, sx - left, sy - top, true, out);
+            }
+        }
+    });
+    result.ok = true;
+    return result;
+}
+
+// These optional collaborators belong to a single decode. Keep verified
+// reads, calibration, registration capture and display sampling explicit.
+struct FitsReadContext {
+    const CalibrationOptions* calibration = nullptr;
+    const ImageBuffer* sensorPattern = nullptr;
+    detail::GuardReplay* replay = nullptr;
+    detail::DenseCFA* layout = nullptr;
+    std::istream* source = nullptr;
+    DigestingFileReader* verified = nullptr;
+    preview::FitsThumbnail* thumbnail = nullptr;
+};
+
 static ImageReadResult readFits(const std::filesystem::path& path, const FitsDecodeOptions& options,
-                                const CalibrationOptions* calibration, const ImageBuffer* sensorPattern,
-                                detail::GuardReplay* replay, detail::DenseCFA* layout = nullptr,
-                                std::istream* source = nullptr, DigestingFileReader* verified = nullptr) {
+                                FitsReadContext context) {
+    const auto [calibration, sensorPattern, replay, layout, source, verified, thumbnail] = context;
     if (layout) *layout = {};
     const detail::StageScope timer(detail::Stage::FitsDecode);
     if (sensorPattern && (options.mode != FitsDecodeMode::Scientific ||
@@ -1273,6 +1388,18 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
     result.image.format = directMono ? PixelFormat::Float32Gray : PixelFormat::Float32RGBA;
     result.image.colorEncoding = displayDomain ? ColorEncoding::SRGB : ColorEncoding::Linear;
     result.image.sourceBitsPerChannel = bitsPerChannelForBitpix(description->bitpix);
+    if (thumbnail) {
+        thumbnail->sourceWidth = description->width;
+        thumbnail->sourceHeight = description->height;
+        if (options.debayer && options.demosaic == FitsDemosaic::Bilinear && !options.maskNonFinitePixels &&
+            options.cfaInterpolationGains == std::array<float, 3>{1, 1, 1} && !calibration && !sensorPattern &&
+            thumbnail->width > 0 && thumbnail->width <= description->width / 3 &&
+            description->width <= (1U << 22) && description->height <= (1U << 22) &&
+            normalize && description->channels == 1 && description->bitpix == 16 &&
+            !blank && *bscale == 1 && (*bzero == 0 || *bzero == 32768) && dataBytes <= (128U << 20)) {
+            return thumbnail16(file, header, std::move(result), thumbnail->width, int(*bzero), directCFA);
+        }
+    }
     std::size_t outputSamples = 0;
     if (!checkedMultiply(pixelCount, static_cast<std::size_t>(result.image.channels), outputSamples)) {
         return readError("ImageHeaderInvalid", "FITS image dimensions exceed supported memory limits");
@@ -1378,20 +1505,9 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
         for (float gain : options.cfaInterpolationGains)
             if (!std::isfinite(gain) || gain <= 0 || gain > 20)
                 return readError("ArgumentInvalid", "CFA interpolation gains must be finite, positive and at most 20");
-        auto pattern = header.values.at("BAYERPAT");
-        std::transform(pattern.begin(), pattern.end(), pattern.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-        if (pattern != "RGGB" && pattern != "GRBG" && pattern != "GBRG" && pattern != "BGGR") {
-            return readError("BayerPatternUnsupported", "Unsupported FITS BAYERPAT: " + pattern);
-        }
-        const auto xOffset = integerValue(header, "XBAYROFF");
-        const auto yOffset = integerValue(header, "YBAYROFF");
-        if ((header.values.contains("XBAYROFF") && !xOffset) || (header.values.contains("YBAYROFF") && !yOffset)) {
-            return readError("ImageHeaderInvalid", "FITS Bayer offsets must be integers");
-        }
-        if (result.image.width < 2 || result.image.height < 2) {
-            return readError("ImageTooSmall", "Bayer images must be at least 2 by 2 pixels");
-        }
+        std::array<int, 4> colors;
+        auto check = bayerColors(header, result.image, colors);
+        if (!check.ok) return check;
         // Preserve the sensor samples separately so interpolation never feeds on
         // already interpolated pixels. Coordinates follow the stored FITS rows.
         if (!directCFA) {
@@ -1405,15 +1521,6 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
                                     ? result.image.pixels[pixel * 4]
                                     : std::numeric_limits<float>::quiet_NaN();
             }
-        }
-        // FITS offsets shift the four CFA phases once for the entire exposure.
-        // The interpolation stencil reads these phases repeatedly for each pixel.
-        const unsigned originX = static_cast<unsigned>(xOffset.value_or(0)) & 1U;
-        const unsigned originY = static_cast<unsigned>(yOffset.value_or(0)) & 1U;
-        std::array<int, 4> colors;
-        for (unsigned phase = 0; phase < colors.size(); ++phase) {
-            const char color = pattern[phase ^ (2 * originY + originX)];
-            colors[phase] = color == 'R' ? 0 : color == 'G' ? 1 : 2;
         }
         const auto colorAt = [&](unsigned x, unsigned y) {
             return colors[2 * (y & 1U) + (x & 1U)];
@@ -1595,9 +1702,14 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
     return result;
 }
 
+ImageReadResult preview::readFitsThumbnail(const std::filesystem::path& path, FitsThumbnail& thumbnail,
+                                            const FitsDecodeOptions& options) {
+    return readFits(path, options, {.thumbnail = &thumbnail});
+}
+
 ImageReadResult FitsCodec::read(const std::filesystem::path& path, const FitsDecodeOptions& options,
                                const CalibrationOptions* calibration, const ImageBuffer* sensorPattern) const {
-    return readFits(path, options, calibration, sensorPattern, nullptr);
+    return readFits(path, options, {.calibration = calibration, .sensorPattern = sensorPattern});
 }
 
 namespace {
@@ -1632,14 +1744,15 @@ ImageReadResult detail::measureFitsWithDigest(const std::filesystem::path& path,
     DigestingFitsBuffer buffer(reader);
     std::istream stream(&buffer);
     stream.exceptions(std::ios::badbit);
-    auto result = readFits(path, options, calibration, nullptr, capture, layout, &stream, &reader);
+    auto result = readFits(path, options, {.calibration = calibration, .replay = capture, .layout = layout,
+                                          .source = &stream, .verified = &reader});
     digest = reader.finish();
     return result;
 }
 
 ImageReadResult detail::readRegistrationFits(const std::filesystem::path& path, const FitsDecodeOptions& options,
                                               DenseCFA& layout) {
-    return readFits(path, options, nullptr, nullptr, nullptr, &layout);
+    return readFits(path, options, {.layout = &layout});
 }
 
 ImageReadResult detail::readAnalysisFits(const std::filesystem::path& path, const FitsDecodeOptions& options,
@@ -1652,18 +1765,18 @@ ImageReadResult detail::readAnalysisFits(const std::filesystem::path& path, cons
             result = measureFitsWithDigest(path, options, nullptr, &replay, digest, layout);
         } catch (const std::runtime_error&) {
             replay.discard();
-            return readFits(path, options, nullptr, nullptr, nullptr, layout);
+            return readFits(path, options, {.layout = layout});
         }
     } else {
-        result = readFits(path, options, nullptr, nullptr,
-                          options.mode == FitsDecodeMode::Scientific ? &replay : nullptr, layout);
+        result = readFits(path, options, {.replay = options.mode == FitsDecodeMode::Scientific ? &replay : nullptr,
+                                         .layout = layout});
     }
     if (result.ok && replay.use_ != GuardReplay::Use::unused) return result;
     const bool retry = replay.replayedLastRead();
     replay.discard();
     // A failed replay may have edited earlier apertures in its private image.
     // Start again with a fresh source decode before using the complete guard.
-    if (retry) return readFits(path, options, nullptr, nullptr, nullptr, layout);
+    if (retry) return readFits(path, options, {.layout = layout});
     return result;
 }
 

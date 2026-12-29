@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 cli = str(Path(sys.argv[1]).resolve())
 
@@ -38,6 +39,41 @@ def invoke(recipe, output, *extra, backend="cpu", allowance=None, storage=None):
     return report, events
 
 
+def control_run(recipe, output, action):
+    # Queue pause before launch, so even this tiny fixture cannot pass the first
+    # checkpoint. Keep the pipe open on resume to verify idle reads never block.
+    env = dict(os.environ, PHOTONSTACK_WORKER_CONTROL="stdin-v1", PHOTONSTACK_PROGRESS="1")
+    env.pop("PHOTONSTACK_RAW_REVIEW", None)
+    if action == "disabled":
+        del env["PHOTONSTACK_WORKER_CONTROL"]
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
+        writer.write(b"P")
+        with tempfile.TemporaryFile() as log:
+            process = subprocess.Popen([cli, "deep-sky", "--recipe", recipe, "--output-dir", output,
+                                        "--compute-backend", "cpu", "--analyze-only"],
+                                       env=env, stdin=reader, stdout=log, stderr=subprocess.PIPE)
+            try:
+                if action != "disabled":
+                    deadline = time.monotonic() + 10
+                    while not os.fstat(log.fileno()).st_size and process.poll() is None:
+                        assert time.monotonic() < deadline, "Missing worker start event"
+                        time.sleep(0.01)
+                    time.sleep(0.1)
+                    assert process.poll() is None and not output.exists(), "Worker bypassed pause"
+                    if action == "disconnect":
+                        writer.close()
+                    else:
+                        writer.write(b"P" * 70 + b"R")
+                _, errors = process.communicate(timeout=15)
+                assert process.returncode == 0, errors
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate()
+    return json.loads((output / "report.json").read_text())
+
+
 def plan(output):
     return json.loads((output / "performance.json").read_text())["executionPlan"]
 
@@ -57,6 +93,13 @@ with tempfile.TemporaryDirectory(prefix="PhotonStack 缓存契约 空格 ") as t
                 'selection.apply "off"\nselection.sample-side "32"\ndevelop.stellar-balance "off"\n')
     recipe.write_text(settings + ''.join(f'input {json.dumps(str(p), ensure_ascii=False)}\n' for p in inputs))
     analysis, _ = invoke(recipe, root / "分析", "--analyze-only")
+    for action in ("resume", "disconnect", "disabled"):
+        controlled = control_run(recipe, root / action, action)
+        assert controlled["success"] and controlled["frames"] == analysis["frames"]
+    preview = root / "中文 预览.png"
+    result = json.loads(subprocess.check_output(
+        [cli, "preview", "--input", inputs[0], "--output", preview, "--width", "24"]))
+    assert result["decodeBackend"] == "fits" and Path(result["output"]) == preview and preview.is_file()
     io = json.loads((root / "分析" / "performance.json").read_text())["io"]
     assert io["hashedBytes"] == io["fusedHashBytes"] == sum(path.stat().st_size for path in inputs)
     assert plan(root / "分析")["task"] == "analyze" and plan(root / "分析")["combinePreference"] is None

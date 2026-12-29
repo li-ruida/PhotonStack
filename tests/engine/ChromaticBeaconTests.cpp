@@ -1,3 +1,4 @@
+#include "../../engine/src/ArtifactTrailGeometry.hpp"
 #include "../../engine/src/ChromaticBeaconDetector.hpp"
 #include "photonstack/ArtifactTrailRemover.hpp"
 #include "photonstack/ImageCodec.hpp"
@@ -135,6 +136,58 @@ int reviewRegions(const char* sourcePath, const char* resultPath, const char* re
     std::cout << "],\"passed\":" << (allPassed ? "true" : "false") << "}\n";
     return allPassed ? 0 : 1;
 }
+void checkMaskGeometry() {
+    using namespace photonstack::detail::artifacts;
+    ImageBuffer image;
+    image.width = 81;
+    image.height = 53;
+    ArtifactTrail trail;
+    trail.x1 = 0;
+    trail.y1 = 0;
+    trail.x2 = 80;
+    trail.y2 = 52;
+    {
+        ImageBuffer wide;
+        wide.width = 16777218;
+        wide.height = 16777220;
+        ArtifactTrail edge;
+        edge.x1 = edge.y1 = edge.x2 = edge.y2 = 20000000;
+        const auto bounds = trailBounds(edge, wide, 1, 1, TrailExtent::Mask);
+        require(bounds.minX == 16777216 && bounds.maxX == 16777216 &&
+                bounds.minY == 16777220 && bounds.maxY == 16777219, "rounded mask bounds");
+    }
+    // Include repeated points, corners, a crossing with an exact tie, and
+    // segments that leave and re-enter the image from opposite sides.
+    const std::vector<std::vector<ArtifactTrailPathPoint>> paths = {
+        {}, {{3, 5}}, {{40, -10}, {40, 23}, {40, 23}, {40, 95}},
+        {{0, 0}, {80, 52}, {0, 52}, {80, 0}},
+        {{-25, 5.25F}, {103, 4.5F}, {40.75F, -5}, {32, 38}, {33, 37.875F}},
+        {{-20, -20}, {-18, -7}}, {{127, 12}, {127, 25}}};
+    for (const auto& path : paths) {
+        trail.path = path;
+        for (float radius : {1.0F, 4.25F, 9.5F}) {
+            std::vector<TrailDistance> actual(image.pixelCount());
+            std::size_t next = 0;
+            visitMaskCandidates(trail, image, radius, [&](int x, int y, const TrailDistance& d) {
+                require(x >= 0 && y >= 0 && x < int(image.width) && y < int(image.height), "mask inside image");
+                const auto p = std::size_t(y) * image.width + x;
+                require(p >= next, "mask is visited exactly once in row order");
+                next = p + 1;
+                actual[p] = d;
+            });
+            for (std::size_t p = 0; p < actual.size(); ++p) {
+                const auto expected = distanceToPath(float(p % image.width), float(p / image.width), trail);
+                const auto& d = actual[p];
+                require((d.distance <= radius) == (expected.distance <= radius), "mask matches exhaustive search");
+                if (expected.distance <= radius)
+                    require(d.distance == expected.distance && d.signedDistance == expected.signedDistance &&
+                                d.unitX == expected.unitX && d.unitY == expected.unitY,
+                            "nearest segment and normal match exhaustive search");
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 5 && std::string(argv[1]) == "--regions")
         return reviewRegions(argv[2], argv[3], argv[4]);
@@ -157,6 +210,7 @@ int main(int argc, char** argv) {
         std::cout << "real fixture chains=" << trails.size() << '\n';
         return 0;
     }
+    checkMaskGeometry();
     auto clean = sky();
     stars(clean);
     require(detail::detectChromaticBeaconChains(clean).empty(), "rotating stars and a bright city are protected");

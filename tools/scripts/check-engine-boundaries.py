@@ -40,8 +40,11 @@ def check(manifest):
     files = [p for base in ("src", "include", "bridge") for p in (ENGINE / base).rglob("*")
              if p.suffix in {".cpp", ".mm", ".cc", ".c", ".h", ".hpp"} and "vendor" not in p.parts]
     disk = {p.relative_to(ENGINE).as_posix() for p in files if p.suffix not in {".h", ".hpp"}}
+    # Compare actual compilation units, even for SwiftPM directory entries.
+    plan = json.loads(subprocess.check_output(["swift", "package", "describe", "--type", "json"], cwd=ROOT))
+    bridge = next(t for t in plan["targets"] if t["name"] == "PhotonStackEngineBridge")
     for build, sources in [("CMake", manifest.read_text().splitlines()),
-                           ("SwiftPM", targets["PhotonStackEngineBridge"]["sources"])]:
+                           ("SwiftPM", bridge["sources"])]:
         names = Counter((ENGINE / s).resolve().relative_to(ENGINE).as_posix() for s in sources)
         for name in sorted(disk | names.keys()):
             if names[name] != int(name in disk):
@@ -52,6 +55,8 @@ def check(manifest):
         for header in INCLUDE.findall(path.read_text()):
             parts = Path(header).parts
             sdk = parts[0]
+            if parts[-1] == "PhotonStackBridge.h" and name not in {"src/PhotonStackBridge.cpp", "bridge/include/PhotonStackEngineBridge.h"}:
+                errors.append(f"{name}: processing must not depend on the C adapter")
             if {"apps", "packages", "tests"} & set(parts) or sdk in {"SwiftUI", "QtCore", "QtWidgets"}:
                 errors.append(f"{name}: engine cannot depend on {header}")
             if parts[-1] in {"AppleRawDecoder.hpp", "MetalCompute.hpp"} and "Platform" not in path.parts and name not in ADAPTERS:

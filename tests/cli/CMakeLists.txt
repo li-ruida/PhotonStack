@@ -50,6 +50,9 @@ if(Python3_Interpreter_FOUND)
     "${CMAKE_CURRENT_SOURCE_DIR}/test_analysis_identity.py" "${CMAKE_COMMAND}")
   add_test(NAME photonstack_raw_worker COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_raw_worker.py" "$<TARGET_FILE:photonstack>")
+  add_test(NAME photonstack_image_commands COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_image_commands.py" "$<TARGET_FILE:photonstack>")
+  set_tests_properties(photonstack_image_commands PROPERTIES LABELS cpu-worker)
   add_test(NAME photonstack_capabilities COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_capabilities.py" "$<TARGET_FILE:photonstack>")
   add_test(NAME photonstack_master_registration COMMAND "${Python3_EXECUTABLE}"
@@ -115,5 +118,5 @@ add_test(NAME photonstack_workflow_schema COMMAND ${CMAKE_COMMAND}
 
 if(Python3_Interpreter_FOUND)
   set_tests_properties(photonstack_capabilities photonstack_deep_sky_analysis_cache_cli_tests
-    photonstack_raw_worker PROPERTIES LABELS cpu-worker)
+    photonstack_raw_worker photonstack_xisf_exchange_cli PROPERTIES LABELS cpu-worker)
 endif()

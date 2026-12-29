@@ -25,6 +25,17 @@
         "CMAKE_BUILD_TYPE": "Release",
         "PHOTONSTACK_BUILD_TESTS": "ON"
       }
+    },
+    {
+      "name": "worker",
+      "displayName": "Windows UCRT64 / Linux CPU worker",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/worker",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "PHOTONSTACK_BUILD_TESTS": "ON",
+        "PHOTONSTACK_ENABLE_IPO": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -35,6 +46,14 @@
     {
       "name": "release",
       "configurePreset": "release"
+    },
+    {
+      "name": "worker",
+      "configurePreset": "worker",
+      "targets": [
+        "photonstack", "photonstack_imaging_tests", "photonstack_raster_tests",
+        "photonstack_execution_plan_tests", "photonstack_preview_tests"
+      ]
     }
   ],
   "testPresets": [
@@ -51,6 +70,14 @@
       "output": {
         "outputOnFailure": true
       }
+    },
+    {
+      "name": "worker",
+      "configurePreset": "worker",
+      "environment": { "PYTHONUTF8": "1" },
+      "filter": { "include": { "label": "cpu-worker" } },
+      "execution": { "noTestsAction": "error" },
+      "output": { "outputOnFailure": true }
     }
   ]
 }

@@ -11,10 +11,13 @@ def fits(path):
     samples[10]=float('nan');samples[1024+10]=float('nan');samples[2048+10]=float('nan');samples[3072+10]=0
     data=struct.pack('>4096f',*samples);path.write_bytes(header.ljust(2880).encode()+data.ljust((len(data)+2879)//2880*2880,b'\0'))
 
-def definition(path,exe,script,timeout=10):
-    text='PhotonStack-ImagePlugin-1\n'
-    for key,value in [('id','qa.gain'),('name','Gain fixture'),('executable',str(exe)),('sha256',hashlib.sha256(exe.read_bytes()).hexdigest()),('domain','linear-fits'),('grid','preserve'),('units','preserve'),('timeout',str(timeout)),('argument',str(script)),('argument','{input}'),('argument','{output}')]:text+=key+' '+json.dumps(value)+'\n'
-    path.write_text(text)
+def definition(path, exe, script, timeout=10, args=()):
+    fields = [('id', 'qa.gain'), ('name', 'Gain fixture'), ('executable', str(exe)),
+              ('sha256', hashlib.sha256(exe.read_bytes()).hexdigest()), ('domain', 'linear-fits'),
+              ('grid', 'preserve'), ('units', 'preserve'), ('timeout', str(timeout))]
+    fields.extend(('argument', value) for value in (str(script), '{input}', '{output}', *args))
+    text = ''.join(key+' '+json.dumps(value, ensure_ascii=False)+'\n' for key, value in fields)
+    path.write_text('PhotonStack-ImagePlugin-1\n' + text, encoding='utf-8')
 
 def run(args,ok=True):
     p=subprocess.run([CLI,*map(str,args)],capture_output=True,text=True)
@@ -23,6 +26,39 @@ def run(args,ok=True):
     return p
 
 class Plugins(unittest.TestCase):
+    def test_literal_arguments_and_unicode_paths(self):
+        with tempfile.TemporaryDirectory(prefix='插件 test ') as d:
+            root=Path(d);src=root/'星野.fits';fits(src)
+            args=['','literal "quotes"',r'a\\"b','tail\\','& %PATH% | 1','中文']
+            script=root/'plugin 1.py'
+            script.write_text('import sys,shutil\nassert sys.argv[3:] == '+repr(args)+'\n'
+                              'shutil.copyfile(sys.argv[1],sys.argv[2])\n',encoding='utf-8')
+            config=root/'tool.psplugin';definition(config,Path(sys.executable).resolve(),script,args=args)
+            run(['plugin-run','--definition',config,'--input',src,'--output-dir',root/'out'])
+            self.assertEqual(src.read_bytes(),(root/'out/result.fits').read_bytes())
+
+    @unittest.skipUnless(os.name=='nt','Windows job termination')
+    def test_timeout_terminates_descendant(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);src=root/'source.fits';fits(src)
+            script=root/'timeout.py'
+            script.write_text('import subprocess,sys,time\nfrom pathlib import Path\n'
+                              'child=subprocess.Popen([sys.executable,"-c","import time; time.sleep(20)"])\n'
+                              'Path(__file__).with_suffix(".pid").write_text(str(child.pid))\ntime.sleep(20)\n')
+            config=root/'tool.psplugin';definition(config,Path(sys.executable).resolve(),script,2)
+            result=run(['plugin-run','--definition',config,'--input',src,'--output-dir',root/'out'],False)
+            self.assertIn('timed out',result.stderr)
+            import ctypes
+            kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+            kernel.OpenProcess.restype=ctypes.c_void_p
+            handle=kernel.OpenProcess(0x100000,False,int(script.with_suffix('.pid').read_text()))
+            if handle:
+                try:self.assertEqual(kernel.WaitForSingleObject(ctypes.c_void_p(handle),1000),0)
+                finally:kernel.CloseHandle(ctypes.c_void_p(handle))
+            else:self.assertEqual(ctypes.get_last_error(),87)  # Process already gone
+            self.assertFalse((root/'out').exists())
+            self.assertFalse(list(root.glob('.photonstack-stage-*')))
+
     def test_execution_is_explicit_and_provenance_is_bound(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);source=root/'source.fits';fits(source);original=source.read_bytes()

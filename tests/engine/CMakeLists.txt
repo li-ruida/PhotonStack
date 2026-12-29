@@ -4,7 +4,7 @@ add_executable(photonstack_engine_tests
 
 target_link_libraries(photonstack_engine_tests
   PRIVATE
-    photonstack_engine
+    photonstack_bridge
 )
 
 target_compile_features(photonstack_engine_tests PRIVATE cxx_std_20)

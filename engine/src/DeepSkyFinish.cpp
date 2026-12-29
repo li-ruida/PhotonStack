@@ -4,6 +4,7 @@
 #include "WideFieldRestoration.hpp"
 #include "photonstack/BackgroundDenoiser.hpp"
 #include "photonstack/NonlocalDenoiser.hpp"
+#include "photonstack/ParallelRanges.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -31,7 +32,7 @@ ImageBuffer denoiseMap(const ImageBuffer& image, double noise, double amount) {
             summed[std::size_t(y + 1) * (w + 1) + x + 1] = row + summed[std::size_t(y) * (w + 1) + x + 1];
         }
     }
-    for (std::uint32_t y = 0; y < h; ++y)
+    detail::parallelRows(w, h, [&](unsigned y) noexcept {
         for (std::uint32_t x = 0; x < w; ++x) {
             const auto x0 = x > 2 ? x - 2 : 0, y0 = y > 2 ? y - 2 : 0;
             const auto x1 = std::min(w, x + 3), y1 = std::min(h, y + 3);
@@ -39,18 +40,30 @@ ImageBuffer denoiseMap(const ImageBuffer& image, double noise, double amount) {
                 summed[std::size_t(y1) * (w + 1) + x0] + summed[std::size_t(y0) * (w + 1) + x0];
             residual[std::size_t(y) * w + x] = float(std::max(0.0, luma(std::size_t(y) * w + x) - sum / ((x1 - x0) * (y1 - y0))));
         }
+    });
+    // A rectangular maximum is separable. Reuse the integral image storage
+    // for the horizontal maximum after every residual has been computed.
+    detail::parallelRows(w, h, [&](unsigned y) noexcept {
+        const auto offset = std::size_t(y) * w;
+        for (unsigned x = 0; x < w; ++x) {
+            float peak = 0;
+            for (unsigned xx = x > 3 ? x - 3 : 0; xx < std::min(w, x + 4); ++xx)
+                peak = std::max(peak, residual[offset + xx]);
+            summed[offset + x] = peak;
+        }
+    });
     ImageBuffer blend;
     blend.width = w; blend.height = h; blend.channels = 1; blend.format = PixelFormat::Float32Gray;
     blend.pixels.resize(blend.sampleCount());
     const double start = std::max(1.e-6, 5 * noise), span = std::max(1.e-6, 12.5 * noise);
-    for (std::uint32_t y = 0; y < h; ++y)
+    detail::parallelRows(w, h, [&](unsigned y) noexcept {
         for (std::uint32_t x = 0; x < w; ++x) {
             double peak = 0;
             for (std::uint32_t yy = y > 3 ? y - 3 : 0; yy < std::min(h, y + 4); ++yy)
-                for (std::uint32_t xx = x > 3 ? x - 3 : 0; xx < std::min(w, x + 4); ++xx)
-                    peak = std::max(peak, double(residual[std::size_t(yy) * w + xx]));
+                peak = std::max(peak, summed[std::size_t(yy) * w + x]);
             blend.pixels[std::size_t(y) * w + x] = float(amount * (1 - std::clamp((peak - start) / span, 0.0, 1.0)));
         }
+    });
     return blend;
 }
 } // namespace

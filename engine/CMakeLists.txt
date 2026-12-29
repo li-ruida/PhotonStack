@@ -77,6 +77,7 @@ add_library(photonstack_engine STATIC
   src/ChannelComposer.cpp
   src/ChannelAlignment.cpp
   src/ArtifactTrailRemover.cpp
+  src/ArtifactTrailRepair.cpp
   src/ChromaticBeaconDetector.cpp
   src/BackgroundExtractor.cpp
   src/BackgroundDenoiser.cpp
@@ -127,7 +128,6 @@ add_library(photonstack_engine STATIC
   src/MosaicBackgroundMatch.cpp
   src/NonlocalDenoiser.cpp
   src/MultiscaleDenoiser.cpp
-  src/PhotonStackBridge.cpp
   src/PsfHomogenizer.cpp
   src/Sharpen.cpp
   src/TileProcessor.cpp
@@ -193,8 +193,18 @@ endif()
 include(AnalysisIdentity.cmake)
 photonstack_analysis_identity(photonstack_engine)
 
+# The C ABI is an adapter over the engine. Native processing clients need
+# neither the process-wide preview cache nor any C/Swift entry points.
+add_library(photonstack_bridge STATIC src/PhotonStackBridge.cpp)
+target_link_libraries(photonstack_bridge PUBLIC photonstack_engine)
+if(MSVC)
+  target_compile_options(photonstack_bridge PRIVATE /W4 /utf-8)
+else()
+  target_compile_options(photonstack_bridge PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 # Compare evaluated build inputs, including target_sources and conditional lists.
 if(APPLE AND PHOTONSTACK_BUILD_TESTS)
   file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/engine-sources-$<CONFIG>.txt"
-    CONTENT "$<JOIN:$<TARGET_PROPERTY:photonstack_engine,SOURCES>,\n>\n")
+    CONTENT "$<JOIN:$<TARGET_PROPERTY:photonstack_engine,SOURCES>,\n>\n$<JOIN:$<TARGET_PROPERTY:photonstack_bridge,SOURCES>,\n>\n")
 endif()

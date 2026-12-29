@@ -1,5 +1,6 @@
 """Independent XISF/FITS byte fixtures; no production reader used as the oracle."""
 import ctypes
+from ctypes.util import find_library
 import hashlib
 import json
 import math
@@ -15,14 +16,29 @@ import zlib
 CLI=Path(sys.argv.pop(1)).resolve()
 FORMATS={'UInt8':('B',8,0),'UInt16':('H',16,32768),'UInt32':('I',32,2147483648),'Float32':('f',-32,0),'Float64':('d',-64,0)}
 
+def compression_library(codec):
+    if sys.platform == 'win32':
+        # The native worker tests use the Python and DLLs from MSYS2 UCRT64.
+        return ctypes.CDLL(str(Path(sys.executable).parent / f'lib{codec}.dll'))
+    if sys.platform == 'darwin':
+        for prefix in ('/opt/homebrew/lib','/usr/local/lib'):
+            path=Path(prefix)/f'lib{codec}.dylib'
+            if path.exists():
+                return ctypes.CDLL(str(path))
+    path=find_library(codec)
+    if not path:
+        raise RuntimeError(f'Missing test encoder for {codec}')
+    return ctypes.CDLL(path)
+
 def codec_compress(codec,data):
     if codec=='zlib':return zlib.compress(data)
+    lib=compression_library(codec)
     if codec=='lz4':
-        lib=ctypes.CDLL('/opt/homebrew/lib/liblz4.dylib');lib.LZ4_compressBound.argtypes=[ctypes.c_int];lib.LZ4_compressBound.restype=ctypes.c_int
+        lib.LZ4_compressBound.argtypes=[ctypes.c_int];lib.LZ4_compressBound.restype=ctypes.c_int
         capacity=lib.LZ4_compressBound(len(data));out=ctypes.create_string_buffer(capacity)
         lib.LZ4_compress_default.argtypes=[ctypes.c_char_p,ctypes.c_void_p,ctypes.c_int,ctypes.c_int];lib.LZ4_compress_default.restype=ctypes.c_int
         n=lib.LZ4_compress_default(data,out,len(data),capacity);assert n>0;return out.raw[:n]
-    lib=ctypes.CDLL('/opt/homebrew/lib/libzstd.dylib');lib.ZSTD_compressBound.argtypes=[ctypes.c_size_t];lib.ZSTD_compressBound.restype=ctypes.c_size_t
+    lib.ZSTD_compressBound.argtypes=[ctypes.c_size_t];lib.ZSTD_compressBound.restype=ctypes.c_size_t
     capacity=lib.ZSTD_compressBound(len(data));out=ctypes.create_string_buffer(capacity)
     lib.ZSTD_compress.argtypes=[ctypes.c_void_p,ctypes.c_size_t,ctypes.c_char_p,ctypes.c_size_t,ctypes.c_int];lib.ZSTD_compress.restype=ctypes.c_size_t
     n=lib.ZSTD_compress(out,capacity,data,len(data),3);assert 0<n<=capacity;return out.raw[:n]
@@ -112,7 +128,7 @@ class Xisf(unittest.TestCase):
     def test_compression_shuffle_subblocks_and_checksums(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
-            codecs=['zlib']+[c for c in ['lz4','zstd'] if Path('/opt/homebrew/lib/lib'+c+'.dylib').exists()]
+            codecs=json.loads(subprocess.check_output([CLI,'capabilities','--json']))['xisfDecompression']
             for codec in codecs:
                 for shuffle in [False,True]:
                     for sub in [False,True]:

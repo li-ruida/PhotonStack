@@ -111,7 +111,23 @@ int runPlateSolve(const std::vector<std::string>& args){
     try {
         FitsNumericTable table{{"X",{}},{"Y",{}},{"FLUX",{}}};for(const auto& s:stars)if(!s.heldOut){table["X"].push_back(s.x+1);table["Y"].push_back(s.y+1);table["FLUX"].push_back(s.flux);}
         writeFitsNumericTable(output/"sources.xyls",table);
-        fs::create_directory(output/"indices");for(std::size_t i=0;i<r.indices.size();++i)fs::create_symlink(r.indices[i].first,output/"indices"/("index-"+std::to_string(i)+".fits"));
+        fs::create_directory(output/"indices");
+        for (std::size_t i = 0; i < r.indices.size(); ++i) {
+            const auto& [source, digest] = r.indices[i];
+            const auto staged = output / "indices" / ("index-" + std::to_string(i) + ".fits");
+#ifdef _WIN32
+            // Creating symlinks can require Developer Mode. A private copy
+            // also works across volumes and keeps the original independent.
+            std::error_code ec;
+            fs::create_symlink(source, staged, ec);
+            if (ec) {
+                fs::copy_file(source, staged);
+                if (fileSHA256(staged) != digest) throw std::runtime_error("Astrometry index copy changed");
+            }
+#else
+            fs::create_symlink(source, staged);
+#endif
+        }
         {std::ofstream cfg(output/"astrometry.cfg");cfg<<"add_path indices\nautoindex\ncpulimit "<<r.timeout<<'\n';if(!cfg)throw std::runtime_error("Cannot save solver configuration");}
         std::vector<std::string> command{"--no-plots","--no-verify","--no-remove-lines","--uniformize","0","--sort-column","FLUX","--x-column","X","--y-column","Y",
             "--width",std::to_string(input.image.width),"--height",std::to_string(input.image.height),"--cpulimit",std::to_string(r.timeout),"--tweak-order","2",

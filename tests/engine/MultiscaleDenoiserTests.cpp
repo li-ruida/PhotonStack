@@ -1,6 +1,8 @@
 #include "photonstack/MultiscaleDenoiser.hpp"
 #include "photonstack/BackgroundExtractor.hpp"
+#include "photonstack/ParallelRanges.hpp"
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <random>
@@ -111,7 +113,40 @@ void independentNoiseReferenceTest() {
     invalidNoise=referenceNoise;invalidNoise.colorEncoding=ColorEncoding::SRGB;
     require(!MultiscaleDenoiser().apply(textured,weights,strong,&invalidNoise).ok);
 }
+void parallelDenoiseTest() {
+    // Exercise both clipped ends of a radius-64 support window and a
+    // multi-lane interior, including a partial row at the worker boundary.
+    std::mt19937 random(761);
+    for (const auto [w, h] : {std::pair{1u, 119u}, {256u, 1u}, {441u, 769u}}) {
+        ImageBuffer image;
+        image.width = w;
+        image.height = h;
+        image.channels = 3;
+        image.pixels.resize(image.sampleCount());
+        auto noise = image;
+        ImageBuffer blend;
+        blend.width = w;
+        blend.height = h;
+        blend.channels = 1;
+        blend.pixels.resize(image.pixelCount());
+        for (auto& v : image.pixels) v = float(int(random() % 7500) - 1320) / 8192;
+        for (auto& v : noise.pixels) v = float(int(random() % 300) - 150) / 101;
+        for (auto& v : blend.pixels) v = random() % 37 ? 0.85f : 0.f;
+        MultiscaleDenoiseOptions options{.luminance = .6, .chroma = .8, .scales = 6};
+        options.noiseReferenceScope = MultiscaleNoiseReferenceScope::LuminanceOnly;
+        const auto run = [&](unsigned lanes) {
+            detail::ScopedRangeWorkerLimit limit(lanes);
+            auto result = MultiscaleDenoiser().apply(image, blend, options, &noise);
+            require(result.ok && result.image.pixels.size() == image.sampleCount());
+            return std::move(result.image.pixels);
+        };
+        const auto serial = run(1);
+        const auto parallel = run(8);
+        require(std::memcmp(serial.data(), parallel.data(), serial.size() * sizeof(float)) == 0);
+    }
+}
 int main() {
+    parallelDenoiseTest();
     independentNoiseReferenceTest();
     ImageBuffer image; image.width=256; image.height=192; image.channels=4;
     image.pixels.resize(image.sampleCount());

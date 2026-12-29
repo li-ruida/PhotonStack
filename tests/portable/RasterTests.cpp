@@ -3,6 +3,7 @@
 #include "photonstack/FileDigest.hpp"
 #include "photonstack/ImageCodec.hpp"
 #include "photonstack/ImageInspector.hpp"
+#include "photonstack/IntegerExportRange.hpp"
 #include <cmath>
 #include <fstream>
 #include <stdexcept>
@@ -85,6 +86,23 @@ void checkStraightPNG(const fs::path& dir, ImageWriteBitDepth depth) {
     require(codec.encodedTIFFSHA256(input, {.bitDepth = depth}, original).ok &&
                 codec.encodedTIFFSHA256(input, options, requested).ok && original == requested,
             "PNG option changed TIFF export");
+
+    // At one alpha code a premultiplied middle gray rounds to an endpoint,
+    // while straight RGB retains its original code. Invisible pixels do not
+    // contribute to either endpoint, even if their RGB is still present.
+    const float colors[] = {0.F, 1.F, .3F, .7F, 1.F, 0.F, .3F};
+    for (unsigned p = 0; p < input.pixelCount(); ++p) {
+        const auto x = p % input.width;
+        for (unsigned c = 0; c < 3; ++c) input.pixels[p * 4 + c] = colors[x];
+        input.pixels[p * 4 + 3] = (x == 4 || x == 5 ? .25F : 1.F) / max;
+    }
+    const auto straight = measureIntegerExport(input, file, options);
+    const auto legacy = measureIntegerExport(input, file, {.bitDepth = depth});
+    const auto tiff = measureIntegerExport(input, "other.tiff", options);
+    require(straight.covered == 21 && straight.visible == 15 && straight.nearWhite == 3 && straight.nearBlack == 3,
+            "straight PNG preflight must compare RGB against full scale");
+    require(legacy.nearBlack == 9 && legacy.nearWhite == 6 && tiff.nearBlack == 9 && tiff.nearWhite == 6,
+            "associated RGB must still be compared against its quantized alpha");
 }
 
 void run(const fs::path& dir) {

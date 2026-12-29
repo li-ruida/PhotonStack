@@ -83,6 +83,10 @@ class FitsCodec {
     FitsSensorIdentity inspectSensor(const std::filesystem::path& path) const;
     ImageReadResult read(const std::filesystem::path& path) const;
     ImageReadResult read(const std::filesystem::path& path, const FitsDecodeOptions& options) const;
+    // On success the digest covers the entire source, including padding and
+    // extension HDUs, read from the same verified file as the decoded pixels.
+    ImageReadResult readWithDigest(const std::filesystem::path& path, const FitsDecodeOptions& options,
+                                   std::string& sha256) const;
     // Apply sensor-domain calibration before CFA interpolation, retaining the
     // source header's Bayer pattern and offsets in the same decode operation.
     ImageReadResult read(const std::filesystem::path& path, const FitsDecodeOptions& options,

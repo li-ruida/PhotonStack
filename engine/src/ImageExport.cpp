@@ -7,6 +7,7 @@
 
 #include <array>
 #include <stdexcept>
+#include <vector>
 
 namespace photonstack {
 namespace {
@@ -231,40 +232,62 @@ IntegerExportRange measureIntegerExport(const ImageBuffer& image, const std::fil
 
     const bool wide = effectiveImageWriteBitDepth(path, options) == ImageWriteBitDepth::Sixteen;
     const bool flatten = isJpegPath(path);
-    // Reuse the writer in small chunks. Avoid a second full-frame allocation
-    // or an approximation that ignores tiny alpha or the transfer function.
-    constexpr std::size_t chunk = 2048;
-    std::array<std::uint8_t, chunk * 8> bytes;
-    IntegerExportRange result;
-    result.total = image.pixelCount();
-    for (std::size_t start = 0; start < result.total; start += chunk) {
-        const auto count = std::min<std::size_t>(chunk, result.total - start);
-        const float* src = image.pixels.data() + 4 * start;
-        encodePixels(src, count, bytes.data(), image.colorEncoding, options.colorSpace, flatten, wide);
-        for (std::size_t i = 0; i < count; ++i, src += 4) {
-            if (!finiteUnitValue(src[3]) || !std::isfinite(src[0]) || !std::isfinite(src[1]) || !std::isfinite(src[2]))
-                continue;
-            ++result.covered;
-            result.partial += src[3] < 1;
-            const auto code = [&](unsigned channel) -> unsigned {
-                const auto j = i * 4 + channel;
-                return wide ? (bytes[2 * j] << 8) | bytes[2 * j + 1] : bytes[j];
-            };
-            const auto alpha = code(3);
-            bool clipped = false, black = true, white = true;
-            for (unsigned c = 0; c < 3; ++c) {
-                result.below[c] += src[c] < 0;
-                result.above[c] += src[c] > 1;
-                clipped |= src[c] < 0 || src[c] > 1;
-                // Premultiplied codes are compared to their own quantized
-                // alpha. JPEG is already flattened over black with alpha=1.
-                black &= code(c) * 255 <= alpha;
-                white &= code(c) * 255 >= 254 * alpha;
+    const bool straight = options.straightPNG && lowercaseExtension(path) == ".png";
+    // Measure the exact codes produced by the writer. Each worker needs
+    // only a small scratch buffer, and all reductions are integer counts.
+    constexpr std::size_t block = 65536, chunk = 2048;
+    const auto count = image.pixelCount();
+    auto measure = [&](std::size_t begin, std::size_t end) {
+        std::array<std::uint8_t, chunk * 8> bytes;
+        IntegerExportRange part;
+        for (auto start = begin; start < end; start += chunk) {
+            const auto size = std::min(chunk, end - start);
+            const float* src = image.pixels.data() + 4 * start;
+            encodePixels(src, size, bytes.data(), image.colorEncoding, options.colorSpace, flatten, wide, straight);
+            for (std::size_t i = 0; i < size; ++i, src += 4) {
+                if (!finiteUnitValue(src[3]) || !std::isfinite(src[0]) || !std::isfinite(src[1]) || !std::isfinite(src[2]))
+                    continue;
+                ++part.covered;
+                part.partial += src[3] < 1;
+                const auto code = [&](unsigned channel) -> unsigned {
+                    const auto j = i * 4 + channel;
+                    return wide ? (bytes[2 * j] << 8) | bytes[2 * j + 1] : bytes[j];
+                };
+                const auto alpha = code(3);
+                // Straight PNG retains its full color range even at tiny coverage.
+                const auto whiteCode = straight ? (wide ? 65535U : 255U) : alpha;
+                bool clipped = false, black = true, white = true;
+                for (unsigned c = 0; c < 3; ++c) {
+                    part.below[c] += src[c] < 0;
+                    part.above[c] += src[c] > 1;
+                    clipped |= src[c] < 0 || src[c] > 1;
+                    black &= code(c) * 255 <= whiteCode;
+                    white &= code(c) * 255 >= 254 * whiteCode;
+                }
+                part.clipped += clipped;
+                part.visible += alpha != 0;
+                part.nearBlack += black && alpha;
+                part.nearWhite += white && alpha;
             }
-            result.clipped += clipped;
-            result.visible += alpha != 0;
-            result.nearBlack += black && alpha;
-            result.nearWhite += white && alpha;
+        }
+        return part;
+    };
+    std::vector<IntegerExportRange> parts(1 + (count - 1) / block);
+    detail::parallelRanges(parts.size(), 1, [&](std::size_t first, std::size_t last) {
+        for (auto i = first; i < last; ++i) parts[i] = measure(i * block, std::min(count, (i + 1) * block));
+    });
+    IntegerExportRange result;
+    result.total = count;
+    for (const auto& part : parts) {
+        result.covered += part.covered;
+        result.partial += part.partial;
+        result.visible += part.visible;
+        result.clipped += part.clipped;
+        result.nearBlack += part.nearBlack;
+        result.nearWhite += part.nearWhite;
+        for (unsigned c = 0; c < 3; ++c) {
+            result.below[c] += part.below[c];
+            result.above[c] += part.above[c];
         }
     }
     return result;

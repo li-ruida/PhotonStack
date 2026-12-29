@@ -157,6 +157,49 @@ class Export(unittest.TestCase):
         self.scientific("--allow-clipping", report["sourceSHA"], "--output", self.raster, fail="FitsRangeUnsafe")
         self.assertFalse(self.raster.exists())
 
+    def test_checked_export_uses_the_measured_pixels(self):
+        # Exercise a partial final measurement block and the SHA of data past
+        # the image HDU. The original and checked conversions must agree.
+        width, height = 513, 259
+        pixel_count = width * height
+        values = [.25, .5, .75] * (pixel_count // 3)
+        extra = b"XTENSION= 'IMAGE   '".ljust(2880)
+        write_fixture(self.source, [values], dict(NAXIS1=width, NAXIS2=height), extra=extra)
+        before = self.source.read_bytes()
+        checked = ("--preflight-or-export", "--output", self.raster)
+        report = self.scientific(*checked)
+        expected = self.scientific("--preflight", "tiff")
+        self.assertEqual(report["sourceSHA"], hashlib.sha256(before).hexdigest())
+        self.assertEqual(report["range"], expected["range"])
+        self.assertEqual(report["range"]["visible"], pixel_count)
+        self.assertNotIn("preflight", report)
+        direct = self.raster.with_name("other.tiff")
+        self.assertEqual(self.scientific("--output", direct), dict(report, output=str(direct)))
+        self.assertEqual(self.raster.read_bytes(), direct.read_bytes())
+        self.raster.write_bytes(b"already occupied")
+        self.scientific(*checked, fail="FitsExportFailed")
+        self.assertEqual(self.raster.read_bytes(), b"already occupied")
+        self.assertEqual(self.source.read_bytes(), before)
+
+    def test_checked_export_stops_before_clipping(self):
+        checked = ("--preflight-or-export", "--output", self.raster)
+        write_fixture(self.source, [[2., 0., .5]], extra=b"XTENSION= 'IMAGE   '".ljust(2880))
+        pause = self.scientific(*checked)
+        self.assertEqual(pause, self.scientific("--preflight", "tiff"))
+        self.assertTrue(pause["range"]["needsConfirmation"])
+        self.assertFalse(self.raster.exists())
+        for extra in (("--preflight", "tiff"), ("--preflight-or-export",), ("--allow-clipping", pause["sourceSHA"])):
+            self.scientific(*checked, *extra, fail="ArgumentInvalid")
+        self.convert(*checked, fail="ArgumentInvalid")
+        self.scientific("--preflight-or-export", "--output", self.output, fail="ArgumentInvalid")
+        self.scientific("--preflight-or-export", fail="ArgumentMissing")
+        # Changing only the extension HDU invalidates the approval.
+        self.source.write_bytes(self.source.read_bytes()[:-1] + b"x")
+        self.scientific("--output", self.raster, "--allow-clipping", pause["sourceSHA"], fail="FitsSourceChanged")
+        write_fixture(self.source, [[float("nan")]])
+        self.assertEqual(self.scientific(*checked), self.scientific("--preflight", "tiff"))
+        self.assertFalse(self.raster.exists() or self.output.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

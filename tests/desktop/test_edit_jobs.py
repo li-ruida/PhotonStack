@@ -148,14 +148,21 @@ def exports(worker, root):
 
     output = root / "需确认.tiff"
     params = (worker, source, output, "export", {})
-    approval = rejected(*params, expected=jobs.ApprovalRequired)
+    checked = worker.capabilities.get("fitsCheckedExport") is True
+    with patch.object(worker, "query", wraps=worker.query) as query:
+        approval = rejected(*params, expected=jobs.ApprovalRequired)
+        assert query.call_count == 1
+        assert ("--preflight-or-export" if checked else "--preflight") in query.call_args.args
     assert not output.exists() and approval.report["range"]["clipped"] == 2
     assert approval.source_sha == copy.report["sourceSHA"]
     write_fixture(source, [[0, .5, 1]])
     rejected(*params, approved_sha=approval.source_sha)
     assert not output.exists()
     source.write_bytes(original)
-    result = jobs.submit(*params, approved_sha=approval.source_sha)
+    with patch.object(worker, "query", wraps=worker.query) as query:
+        result = jobs.submit(*params, approved_sha=approval.source_sha)
+        assert query.call_count == (1 if checked else 2)
+        assert "--allow-clipping" in query.call_args.args and approval.source_sha in query.call_args.args
     assert result.report["clippingApproved"] is True and result.values["bit-depth"] == "16"
     assert result.report["range"] == approval.report["range"]
     assert worker.query("inspect", output)["bitsPerChannel"] == 16
@@ -163,6 +170,27 @@ def exports(worker, root):
 
     normalized = root / "归一化.fits"
     write_fixture(normalized, [[.25, .5, .75]])
+    with patch.object(worker, "query", wraps=worker.query) as query:
+        direct = jobs.submit(worker, normalized, root / "安全.tiff", "export", {})
+        assert query.call_count == (1 if checked else 2)
+    with patch.dict(worker.capabilities, {"fitsCheckedExport": False}):
+        with patch.object(worker, "query", wraps=worker.query) as query:
+            fallback = jobs.submit(worker, normalized, root / "兼容.tiff", "export", {})
+            assert query.call_count == 2 and "--preflight" in query.call_args_list[0].args
+    assert direct.path.read_bytes() == fallback.path.read_bytes()
+    assert direct.report == dict(fallback.report, output=str(direct.path))
+    if checked:
+        query = worker.query
+
+        def wrong_range(*args, **kwargs):
+            report = query(*args, **kwargs)
+            report["range"]["covered"] += 1
+            return report
+
+        with patch.object(worker, "query", wrong_range):
+            invalid = root / "错误报告.tiff"
+            rejected(worker, normalized, invalid, "export", {})
+            assert not invalid.exists()
     formats = [(".png", "16"), (".jpg", "8")]
     if sys.platform == "darwin" and "heif" in worker.capabilities["imageWrite"] and os.access("/usr/bin/sips", os.X_OK):
         supported = subprocess.run(["/usr/bin/sips", "--formats"], capture_output=True, text=True)

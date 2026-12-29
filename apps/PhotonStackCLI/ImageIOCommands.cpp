@@ -191,7 +191,7 @@ int inspectImage(const std::string& path) {
 int convertImage(const Arguments& args, const std::string& commandName) {
     std::optional<std::filesystem::path> inputPath;
     std::optional<std::filesystem::path> outputPath;
-    bool original = false;
+    bool original = false, checkedExport = false;
     std::optional<std::string> preflight, approval;
     photonstack::ImageReadOptions readOptions;
     photonstack::ImageWriteOptions writeOptions;
@@ -205,6 +205,8 @@ int convertImage(const Arguments& args, const std::string& commandName) {
             outputPath = option.image();
         } else if (arg == "--fits-original") {
             original = true;
+        } else if (arg == "--preflight-or-export" && !checkedExport) {
+            checkedExport = true;
         } else if (arg == "--preflight" || arg == "--allow-clipping") {
             auto& value = arg == "--preflight" ? preflight : approval;
             if (value || i + 1 >= args.size() || args[i + 1].starts_with("--")) {
@@ -266,6 +268,10 @@ int convertImage(const Arguments& args, const std::string& commandName) {
         printError("ArgumentMissing", commandName + " requires --input <image>");
         return 1;
     }
+    if (checkedExport && (preflight || approval)) {
+        printError("ArgumentInvalid", "--preflight-or-export cannot be combined with --preflight or --allow-clipping");
+        return 1;
+    }
     if (preflight) {
         if (outputPath || approval || preflight->find_first_not_of("abcdefghijklmnopqrstuvwxyz") != std::string::npos) {
             printError("ArgumentInvalid", "--preflight takes a raster extension without --output or --allow-clipping");
@@ -284,7 +290,7 @@ int convertImage(const Arguments& args, const std::string& commandName) {
     const bool fitsOutput = photonstack::isFitsPath(*outputPath);
     const bool fitsInput = photonstack::isFitsPath(*inputPath);
     const bool scientific = fitsInput && readOptions.fits.mode == photonstack::FitsDecodeMode::Scientific;
-    if ((preflight || approval) && (!scientific || fitsOutput)) {
+    if ((preflight || approval || checkedExport) && (!scientific || fitsOutput)) {
         printError("ArgumentInvalid", "Clipping checks require --fits-values scientific, a FITS source and integer raster format");
         return 1;
     }
@@ -318,18 +324,24 @@ int convertImage(const Arguments& args, const std::string& commandName) {
     readOptions.fits.preferGray = scientific && fitsOutput;
 
     const photonstack::ImageCodec codec;
-    const auto readResult = codec.read(*inputPath, readOptions);
+    std::string sha;
+    const auto readResult = scientific && !fitsOutput && version
+        ? photonstack::FitsCodec{}.readWithDigest(*inputPath, readOptions.fits, sha)
+        : codec.read(*inputPath, readOptions);
     checkResult(readResult);
 
+    bool reportOnly = preflight.has_value();
     std::ostringstream diagnostics;
     if (scientific && !fitsOutput) {
         const auto range = photonstack::measureIntegerExport(readResult.image, *outputPath, writeOptions);
-        const auto sha = photonstack::fileSHA256(*inputPath);
-        if (!version || version != photonstack::regularFileVersion(*inputPath) || (approval && *approval != sha)) {
+        if (sha.empty() || !version || version != photonstack::regularFileVersion(*inputPath) || (approval && *approval != sha)) {
             printError("FitsSourceChanged", "Source changed. Run --preflight again before exporting");
             return 1;
         }
-        if (!preflight && (!range.visible || (range.needsConfirmation() && !approval))) {
+        // A safe export can use this verified decode. An unsafe one only
+        // returns the original preflight report for a separate confirmation.
+        if (checkedExport && range.needsConfirmation()) reportOnly = true;
+        if (!reportOnly && (!range.visible || (range.needsConfirmation() && !approval))) {
             printError("FitsRangeUnsafe", !range.visible ? "No visible pixels remain at this bit depth" :
                 std::to_string(range.clipped) + "/" + std::to_string(range.covered) +
                 " covered pixels clip, " + std::to_string(range.nearWhite) + " near white, " +
@@ -340,21 +352,25 @@ int convertImage(const Arguments& args, const std::string& commandName) {
                     << "  \"range\":" << photonstack::cli::rangeJSON(range) << ",\n"
                     << "  \"clippingApproved\":" << (approval ? "true" : "false") << ",\n";
     }
-    if (!preflight) {
+    if (!reportOnly) {
         photonstack::ImageWriteResult writeResult;
-        if (scientific && fitsOutput) {
+        if (scientific && (fitsOutput || checkedExport)) {
             try {
                 photonstack::cli::NewOutputFile publication(*outputPath);
-                const auto exported = photonstack::writeSameGridFits(readResult.image, *inputPath, publication.file(),
-                                                                     readOptions.fits.debayer);
-                writeResult = exported.result;
+                if (fitsOutput) {
+                    const auto exported = photonstack::writeSameGridFits(readResult.image, *inputPath, publication.file(),
+                                                                         readOptions.fits.debayer);
+                    writeResult = exported.result;
+                    diagnostics << "  \"fitsTransfer\":\"same-grid\",\"wcs\":\"" << exported.wcs
+                                << "\",\"unit\":\"" << jsonEscape(exported.unit)
+                                << "\",\"planes\":" << exported.channels << ",\"primaryOnly\":true,\n";
+                } else {
+                    writeResult = codec.write(readResult.image, publication.file(), writeOptions);
+                }
                 if (writeResult.ok) {
                     if (!version || version != photonstack::regularFileVersion(*inputPath))
                         throw std::runtime_error("FITS source changed during conversion");
                     publication.publish();
-                    diagnostics << "  \"fitsTransfer\":\"same-grid\",\"wcs\":\"" << exported.wcs
-                                << "\",\"unit\":\"" << jsonEscape(exported.unit)
-                                << "\",\"planes\":" << exported.channels << ",\"primaryOnly\":true,\n";
                 }
             } catch (const std::exception& error) {
                 printError("FitsExportFailed", error.what());
@@ -422,7 +438,7 @@ int convertImage(const Arguments& args, const std::string& commandName) {
               << "  \"rawBlackValue\": " << readOptions.raw.manualBlackLevel << ",\n"
               << "  \"rawDemosaic\": \"" << rawDemosaicName(readOptions.raw.demosaicQuality) << "\",\n"
               << "  \"rawLinear\": " << (readOptions.raw.linearOutput ? "true" : "false") << ",\n"
-              << (preflight ? "  \"preflight\":true\n" : "  \"output\":\"" + jsonEscape(outputPath->string()) + "\"\n")
+              << (reportOnly ? "  \"preflight\":true\n" : "  \"output\":\"" + jsonEscape(outputPath->string()) + "\"\n")
               << "}\n";
     return 0;
 }

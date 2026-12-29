@@ -174,12 +174,13 @@ def _query(worker, command, *arguments):
     return report
 
 
-def _preflight(worker, args, suffix, approved_sha):
-    report = _query(worker, "convert", *args, "--preflight", suffix[1:])
+def _check_range(report, approved_sha, *, preflight):
     # Mirror FITSIntegerPreflight in the Swift client. Only the engine measures pixels.
     r = report.get("range")
     sha = report.get("sourceSHA")
-    if (report.get("preflight") is not True or report.get("fitsTransfer") != "direct"
+    if (report.get("preflight", False) is not preflight or preflight and "output" in report
+            or report.get("clippingApproved") is not (not preflight and approved_sha is not None)
+            or report.get("fitsTransfer") != "direct" or report.get("fitsValues") != "scientific"
             or not isinstance(r, dict) or not isinstance(sha, str) or not re.fullmatch("[0-9a-fA-F]{64}", sha)
             or report.get("bitDepth") not in ("8", "16")):
         raise ValueError("FITS 预检报告无效。")
@@ -196,8 +197,9 @@ def _preflight(worker, args, suffix, approved_sha):
     if approved_sha is not None and approved_sha != sha:
         raise ValueError("原片已变化，请重新确认导出范围。")
     if r["needsConfirmation"] and approved_sha is None:
+        if not preflight:
+            raise ValueError("引擎未在写出前确认截断。")
         raise ApprovalRequired(report)
-    return report
 
 
 def _export_options(options, fits_input, suffix):
@@ -322,18 +324,30 @@ def submit(worker, source, output, operation, values, approved_sha=None, *, expe
         input_digest = content_digest(source, before)
     if fits_input and operation not in ("fits-original", "export"):
         _check_linear(worker, source)
-    preflight = _preflight(worker, args, suffix, approved_sha) if scientific else None
+    # A newer worker measures the very pixels it writes. Older workers still
+    # need a separate read-only preflight before either export or approval.
+    checked = scientific and worker.capabilities.get("fitsCheckedExport") is True
+    preflight = None
+    if scientific and not checked:
+        preflight = _query(worker, "convert", *args, "--preflight", suffix[1:])
+        _check_range(preflight, approved_sha, preflight=True)
     if approved_sha is not None:
         args.extend(("--allow-clipping", approved_sha))
+    elif checked:
+        args.append("--preflight-or-export")
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".photonstack-edit-") as folder:
         staged = Path(folder) / ("image" + suffix)
         report = _query(worker, command, *args, "--output", staged)
+        if scientific:
+            paused = checked and approved_sha is None and report.get("preflight") is True
+            if paused and (os.path.lexists(staged) or source_version(source) != before):
+                raise ValueError("预检期间图像发生变化，请重新选择。")
+            _check_range(report, approved_sha, preflight=paused)
         if report.get("output") != str(staged) or not check_leaf(staged).st_size:
             raise ValueError("引擎未写入预期文件。")
         if original and (report.get("fitsTransfer") != "original" or hash_file(staged)[0] != report.get("sourceSHA")):
             raise ValueError("FITS 原样导出校验失败。")
-        if preflight and (report.get("sourceSHA") != preflight["sourceSHA"] or report.get("range") != preflight["range"]
-                          or report.get("clippingApproved") is not (approved_sha is not None)):
+        if preflight and (report["sourceSHA"] != preflight["sourceSHA"] or report["range"] != preflight["range"]):
             raise ValueError("导出结果与预检不一致。")
         if source_version(source) != before:
             raise ValueError("处理期间原片发生变化，请重新打开。")

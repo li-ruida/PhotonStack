@@ -68,6 +68,7 @@ void printUsage() {
                  "[--raw-linear on|off]\n"
               << "  photonstack convert --input <image.fits> --output <new.fits> --fits-original\n"
               << "  photonstack convert --input <image.fits> --fits-values scientific --preflight tiff|png|jpeg|heif [--bit-depth auto|8|16] [--color-space srgb|linear-srgb]\n"
+              << "  photonstack convert --input <image.fits> --fits-values scientific --preflight-or-export --output <new.tiff|new.png|new.jpg|new.heic>\n"
               << "    Scientific integer conversion requires --allow-clipping <sourceSHA> when preflight reports clipping or a nearly blank image.\n"
               << "    Scientific FITS re-encoding retains supported same-grid celestial WCS and BUNIT only. Use --fits-original to keep all HDUs and headers.\n"
               << "  photonstack run <workflow-file>\n"

@@ -1786,19 +1786,35 @@ private:
         return std::streamsize(n);
     }
 };
-} // namespace
-
-ImageReadResult detail::measureFitsWithDigest(const std::filesystem::path& path, const FitsDecodeOptions& options,
-                                              const CalibrationOptions* calibration, GuardReplay* capture,
-                                              std::string& digest, DenseCFA* layout) {
+ImageReadResult readVerifiedFits(const std::filesystem::path& path, const FitsDecodeOptions& options,
+                                 FitsReadContext context, std::string& digest, bool hashRejected) {
     DigestingFileReader reader(path, true);
     DigestingFitsBuffer buffer(reader);
     std::istream stream(&buffer);
     stream.exceptions(std::ios::badbit);
-    auto result = readFits(path, options, {.calibration = calibration, .replay = capture, .layout = layout,
-                                          .source = &stream, .verified = &reader});
-    digest = reader.finish();
+    context.source = &stream;
+    context.verified = &reader;
+    auto result = readFits(path, options, context);
+    if (result.ok || hashRejected) digest = reader.finish();
     return result;
+}
+} // namespace
+
+ImageReadResult FitsCodec::readWithDigest(const std::filesystem::path& path, const FitsDecodeOptions& options,
+                                         std::string& sha256) const {
+    sha256.clear();
+    try {
+        return readVerifiedFits(path, options, {}, sha256, false);
+    } catch (const std::runtime_error& error) {
+        return readError("InputReadFailed", error.what());
+    }
+}
+
+ImageReadResult detail::measureFitsWithDigest(const std::filesystem::path& path, const FitsDecodeOptions& options,
+                                              const CalibrationOptions* calibration, GuardReplay* capture,
+                                              std::string& digest, DenseCFA* layout) {
+    return readVerifiedFits(path, options, {.calibration = calibration, .replay = capture, .layout = layout},
+                            digest, true);
 }
 
 ImageReadResult detail::readRegistrationFits(const std::filesystem::path& path, const FitsDecodeOptions& options,

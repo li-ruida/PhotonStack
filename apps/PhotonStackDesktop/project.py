@@ -28,6 +28,20 @@ def _protected_name(value):
     return normalize("NFC", asset_identity(str(value))).casefold()
 
 
+def _saved_decisions(settings):
+    """Match by file identity, retaining Swift's exact key for unambiguous records."""
+    choices, keys = {}, {}
+    for path, choice in settings.get("overrides", {}).items():
+        identity = asset_identity(path)
+        if choice not in ("auto", "keep", "reject") or choices.get(identity, choice) != choice:
+            raise ValueError("工程包含无效或冲突的筛选标记")
+        # Swift can name /var/... where Python resolves /private/var/....
+        # Collapse equivalent duplicate keys rather than choosing by JSON order.
+        keys[identity] = identity if identity in keys else path
+        choices[identity] = choice
+    return choices, keys
+
+
 def paths_in_list(value):
     # The worker quotes each path separately inside the outer recipe string.
     parse = json.JSONDecoder(strict=False).raw_decode
@@ -230,12 +244,7 @@ class Project:
                                        for a in self.data["assets"] if a.get("role") == role)
         # Projects attach decisions to identities. Only recipes use a positional
         # vector, which can become stale after reordering or clearing decisions.
-        overrides = {}
-        for path, v in saved.get("overrides", {}).items():
-            key = asset_identity(path)
-            if v not in ("auto", "keep", "reject") or overrides.get(key, v) != v:
-                raise ValueError("工程包含无效或冲突的筛选标记")
-            overrides[key] = v
+        overrides, _ = _saved_decisions(saved)
         decisions = [overrides.get(asset_identity(p), "auto") for p in self.inputs]
         values["selection.overrides"] = ",".join(decisions) if any(v != "auto" for v in decisions) else ""
         self._sequence_settings(values)
@@ -376,8 +385,12 @@ class Project:
         if self.uses_mosaic:
             panels.update(asset_identity(p) for a in members
                           for p in (a.get("mosaicFolder") or {}).get("frames", []))
-        overrides = {p: v for p, v in saved.get("overrides", {}).items() if asset_identity(p) in panels}
-        overrides.update({asset_identity(p): v for p, v in zip(paths, decisions) if v != "auto"})
+        prior, keys = _saved_decisions(saved)
+        overrides = {keys[k]: v for k, v in prior.items() if k in panels}
+        for path, choice in zip(paths, decisions):
+            if choice != "auto":
+                identity = asset_identity(path)
+                overrides[keys.get(identity, identity)] = choice
         saved.update(version=1, stackDefaultsVersion=2, colorTransferDefaultsVersion=2,
                      values={**saved.get("values", {}), **values},
                      overrides=overrides)

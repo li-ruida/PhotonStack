@@ -80,6 +80,41 @@ class MosaicProject(unittest.TestCase):
         for key, value in self.data["deepSkySettings"]["values"].items():
             self.assertEqual(saved.data["deepSkySettings"]["values"][key], value)
 
+    def test_native_visible_decision_keeps_its_spelling_until_relink(self):
+        original = self.files[0]
+        # Swift's identity for Darwin's temporary directory omits /private.
+        # Windows also admits distinct native and portable separator spellings.
+        if original.as_posix().startswith("/private/var/"):
+            alias = Path(original.as_posix().removeprefix("/private"))
+        elif str(original) != original.as_posix():
+            alias = original
+        else:
+            alternate = self.root / "别名"
+            alternate.symlink_to(self.root, target_is_directory=True)
+            alias = alternate / original.name
+        self.assets[0]["originalURL"] = alias.as_uri()
+        self.data["deepSkySettings"] = dict(values={}, overrides={str(alias): "reject"})
+        values = self.project.settings(self.defaults)
+        self.assertEqual(values["selection.overrides"], "reject,auto")
+        values["selection.overrides"] = "keep,auto"
+        self.project.save(self.package, values)
+        saved = Project.open(self.package)
+        self.assertEqual(saved.data["deepSkySettings"]["overrides"], {str(alias): "keep"})
+        moved = self.root / "新路径.fit"
+        moved.write_bytes(original.read_bytes())
+        saved.relink(0, moved)
+        saved.save(self.package, saved.settings(self.defaults))
+        self.assertEqual(Project.open(self.package).data["deepSkySettings"]["overrides"], {str(moved): "keep"})
+
+    def test_conflicting_aliases_do_not_publish_a_version(self):
+        path = self.files[0]
+        self.data["deepSkySettings"] = dict(values={}, overrides={path.as_uri(): "reject", path.as_posix(): "keep"})
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            self.project.settings(self.defaults)
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            self.project.save(self.package, self.defaults)
+        self.assertFalse(self.package.exists())
+
     def test_light_report_replacement_retains_latest_panel_evidence(self):
         for panel in self.project.mosaic_panels:
             panel["recoverySHA256"] = "0"*64

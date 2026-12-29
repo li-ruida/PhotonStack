@@ -79,6 +79,13 @@ def main(root):
     write(inputs[0], [3*x - 2*y for y in range(88) for x in range(96)], 96, 88)
     stitch("cylinder", "manual", "average", inputs[:1], "--projection", "cylindrical-precise")
     check_projection(root / "cylinder.fits")
+    # Partial coverage from projection changes the pyramid weights. Testing
+    # either operation alone misses contraction differences in the overlap.
+    for i, path in enumerate(inputs):
+        write(path, [-180+(1-i)*400+k/2048 for k in range(96*88)], 96, 88)
+    result = stitch("projected-bands", "manual", "multiband", inputs,
+                    "--overlap-pixels", "24", "--projection", "cylindrical-precise")
+    assert (result["width"], result["height"]) == (168, 88)
     print("mosaics=" + digest.hexdigest())
 
 

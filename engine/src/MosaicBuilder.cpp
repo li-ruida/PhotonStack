@@ -1059,7 +1059,9 @@ float sampleCoverage(const ImageBuffer& image, float x, float y) {
                     image.channels;
                 const float alpha = image.pixels[offset + 3];
                 if (std::isfinite(alpha)) {
-                    coverage += std::clamp(alpha, 0.0F, 1.0F) * weight;
+                    // At a pyramid edge even one coverage ULP changes the
+                    // weights used to reconstruct the finer color levels.
+                    coverage = std::fma(std::clamp(alpha, 0.0F, 1.0F), weight, coverage);
                 }
             } else {
                 coverage += weight;

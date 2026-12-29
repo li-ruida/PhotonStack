@@ -123,7 +123,12 @@ def run(worker, inputs, reference_index, selected, destination, mode="distortion
         if paths[i].is_file():
             if reference.samefile(paths[i]):
                 raise ValueError(f"第 {i + 1} 张与参考帧是同一文件，请取消勾选。")
-            identity[i] = source_version(paths[i])
+            try:
+                identity[i] = source_version(paths[i])
+            except OSError:
+                # Let the worker report individual read failures. An unverified
+                # input must still fail validation if it becomes readable later.
+                continue
 
     destination = Path(destination)
     folder = destination.parent.resolve(strict=True) / destination.name
@@ -153,7 +158,7 @@ def run(worker, inputs, reference_index, selected, destination, mode="distortion
     # A missing or unreadable moving frame can still be an ordinary partial failure.
     successful = {item["index"] for item in results if item["ok"]}
     for i in successful | {ref}:
-        if identity.get(i) != source_version(paths[i]):
+        if i not in identity or identity[i] != source_version(paths[i]):
             raise ValueError(f"配准期间第 {i + 1} 张原片发生变化，请重新处理。")
     failed = sum(not item["ok"] for item in results)
     report = dict(type="partial" if failed else "complete", command="register-batch", mode=mode, fitsValues="scientific",

@@ -14,6 +14,7 @@ jobs:
     runs-on: macos-latest
     outputs:
       fits: ${{ steps.parity.outputs.fits }}
+      edits: ${{ steps.parity.outputs.edits }}
 
     steps:
       - name: Checkout
@@ -31,9 +32,11 @@ jobs:
       - name: Test
         run: ctest --preset debug
 
-      - name: Record macOS FITS results
+      - name: Record macOS stacking and edit results
         id: parity
-        run: python3 tests/portable/test_worker_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
+        run: |
+          python3 tests/portable/test_worker_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
+          python3 tests/portable/test_edit_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
 
       - name: Swift workspace, storage and CLI integration
         shell: bash
@@ -79,6 +82,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     outputs:
       windows_fits: ${{ steps.windows_parity.outputs.fits }}
+      windows_edits: ${{ steps.windows_parity.outputs.edits }}
     strategy:
       fail-fast: false
       matrix:
@@ -131,7 +135,7 @@ jobs:
           python -m pip install 'pyinstaller>=6.12,<7'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tools/scripts/package-windows.py --ucrt64 (Get-Content build/worker/ucrt64.txt)
-      - name: Record FITS results from the relocated Windows package
+      - name: Record stacking and edits from the relocated Windows package
         if: runner.os == 'Windows'
         id: windows_parity
         shell: pwsh
@@ -139,9 +143,11 @@ jobs:
           $dest = Join-Path $env:RUNNER_TEMP "PhotonStack FITS"
           Expand-Archive build/worker/PhotonStack-windows-x64.zip -DestinationPath $dest
           python tests/portable/test_worker_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/portable/test_edit_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
 
   fits-parity:
-    name: Compare macOS and Windows FITS files
+    name: Compare macOS and Windows FITS and TIFF results
     needs: [macos-build-test, cpu-worker]
     runs-on: ubuntu-latest
     steps:
@@ -149,6 +155,14 @@ jobs:
         env:
           MACOS: ${{ needs.macos-build-test.outputs.fits }}
           WINDOWS: ${{ needs.cpu-worker.outputs.windows_fits }}
+        run: |
+          echo "macOS $MACOS"
+          echo "Windows $WINDOWS"
+          test -n "$MACOS" && test "$MACOS" = "$WINDOWS"
+      - name: Require identical edited FITS files and full-depth TIFF samples
+        env:
+          MACOS: ${{ needs.macos-build-test.outputs.edits }}
+          WINDOWS: ${{ needs.cpu-worker.outputs.windows_edits }}
         run: |
           echo "macOS $MACOS"
           echo "Windows $WINDOWS"

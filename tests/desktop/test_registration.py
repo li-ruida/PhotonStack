@@ -83,6 +83,42 @@ class Registration(unittest.TestCase):
             self.assertGreater(len(covered), len(reference) * .9)
             self.assertLess(max(abs(reference[i] - planes[0][i]) for i in covered), 1e-6)
 
+    def test_unreadable_moving_frame_does_not_abort_other_frames(self):
+        unreadable = self.root / "不可读.fit"
+        unreadable.write_bytes(b"not a FITS image")
+        version = jobs.source_version
+
+        def deny_one(path):
+            if path == unreadable:
+                raise PermissionError(path)
+            return version(path)
+
+        folder = self.root / "partial"
+        with patch.object(jobs, "source_version", deny_one):
+            report = jobs.run(self.worker, self.inputs + [unreadable], 1, {0, 4}, folder, "translation")
+            with self.assertRaises(PermissionError):
+                jobs.run(self.worker, [unreadable, self.inputs[0]], 0, {1}, self.root / "bad-ref")
+        self.assertEqual(report["type"], "partial")
+        self.assertEqual([(row["index"], row["ok"]) for row in report["items"]], [(1, True), (0, True), (4, False)])
+        self.assertTrue(report["items"][-1]["errorCode"])
+        self.assertEqual(json.loads((folder / "registration.json").read_bytes()), report)
+        self.assertFalse((self.root / "bad-ref").exists())
+
+    def test_missing_initial_version_cannot_validate_a_later_success(self):
+        version = jobs.source_version
+        denied = {self.inputs[0]}
+
+        def deny_once(path):
+            if path in denied:
+                denied.remove(path)
+                raise PermissionError(path)
+            return version(path)
+
+        folder = self.root / "reappeared"
+        with patch.object(jobs, "source_version", deny_once), self.assertRaisesRegex(ValueError, "原片发生变化"):
+            jobs.run(self.worker, self.inputs, 1, {0}, folder, "translation")
+        self.assertFalse((folder / "registration.json").exists())
+
     def test_modes_formats_and_command_line_splitting(self):
         for mode, fmt in (("similarity", "png"), ("affine", "tiff"), ("distortion", "fits")):
             folder = self.root / fmt

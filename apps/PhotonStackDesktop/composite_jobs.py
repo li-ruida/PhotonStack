@@ -9,12 +9,14 @@ import re
 import tempfile
 from unicodedata import normalize
 
-from edit_jobs import content_digest, options_for, publish_verified
+from edit_jobs import options_for
 from edit_replay import Recipe, Step
 from journal import check_leaf, unique_keys
 import layer_sources
+import mask_recipe
 from layer_sources import Source
-from project_files import asset_identity, local_path, native, reference, source_version, stamp
+from project_files import (asset_identity, content_digest, local_path, native, publish_verified, reference,
+                           source_version, stamp)
 from worker import invoke_streamed
 
 
@@ -27,6 +29,7 @@ class Layer:
     invert: bool = False
     density: float = 1
     feather: float = 0
+    plan: mask_recipe.Plan | None = None
 
 
 def _style(layer):
@@ -35,7 +38,9 @@ def _style(layer):
     if type(layer.invert) is not bool or any(type(v) not in (float, int) or not 0 <= v <= limit for v, limit in
                                            ((layer.opacity, 1), (layer.density, 1), (layer.feather, .1))):
         raise ValueError("图层不透明度和蒙版浓度应在 0 到 1 之间，羽化应在 0 到 0.1 之间。")
-    if layer.mask is None and (layer.invert or layer.density != 1 or layer.feather != 0):
+    if layer.plan is not None:
+        layer.plan.validate(layer.mask is not None)
+    elif layer.mask is None and (layer.invert or layer.density != 1 or layer.feather != 0):
         raise ValueError("设置反相、浓度或羽化前，请先选择蒙版。")
     return dict(blend=layer.blend, opacity=layer.opacity, invert=layer.invert, density=layer.density, feather=layer.feather)
 
@@ -71,9 +76,10 @@ def composite_rows(params):
         if not isinstance(rows, list) or not rows:
             raise ValueError("图层合成记录为空。")
         for row in rows:
-            if not isinstance(row, dict) or row.keys() != {"source", "mask", "blend", "opacity", "invert", "density", "feather"}:
+            if not isinstance(row, dict) or row.keys() - {"plan"} != {"source", "mask", "blend", "opacity", "invert", "density", "feather"}:
                 raise ValueError("图层合成记录字段不完整。")
-            _style(Layer(**row))
+            plan = mask_recipe.Plan.recorded(row["plan"]) if "plan" in row else None
+            _style(Layer(**dict(row, plan=plan)))
             for key in ("source", "mask"):
                 source = row[key]
                 if key == "mask" and source is None:
@@ -111,7 +117,8 @@ def previous(project, params):
         return replace(source, label=source.label + ("  ·  全尺寸重放" if recipe else ""), logical_path=key,
                        digest=row["sha256"], input_digest=row["inputSHA256"], recipe=recipe)
 
-    return [Layer(**dict(row, source=restore(row["source"]), mask=restore(row["mask"]) if row["mask"] else None))
+    return [Layer(**dict(row, source=restore(row["source"]), mask=restore(row["mask"]) if row["mask"] else None,
+                         plan=mask_recipe.Plan.recorded(row["plan"]) if "plan" in row else None))
             for row in composite_rows(params)]
 
 
@@ -146,7 +153,7 @@ def _verify(worker, report, staged, count):
     return stamp(leaf)[1]
 
 
-def run(worker, layers, destination, on_progress=lambda event: None):
+def run(worker, layers, destination, on_progress=lambda event: None, *, on_mask=None):
     layers = list(layers)
     if not layers:
         raise ValueError("请先添加至少一个可见图层。")
@@ -176,7 +183,7 @@ def run(worker, layers, destination, on_progress=lambda event: None):
                 versions[source.path] = source_version(source.path)
             work = folder / str(len(cache))
             work.mkdir()
-            path, actual = layer_sources.resolve(source, worker, work)
+            path, actual = layer_sources.resolve(source, worker, work, version=versions[source.path])
             root = actual
             if recipe:
                 if path.parent != work or check_leaf(path).st_nlink != 1:
@@ -201,17 +208,41 @@ def run(worker, layers, destination, on_progress=lambda event: None):
         folder = Path(temp)
         staged = folder / ("composite" + suffix)
         args = ["layer-compose", "--output", staged]
+        generated = {}
         for layer, row in zip(layers, rows):
             path, row["source"] = resolve(layer.source)
             args.extend(("--layer", path, "--blend", layer.blend, "--opacity", str(layer.opacity)))
-            row["mask"] = None
+            mask = row["mask"] = None
             if layer.mask is not None:
                 mask, row["mask"] = resolve(layer.mask)
+            if layer.plan is not None:
+                plan = replace(layer.plan, pixels=None)
+                key = (path if plan.base != "file" else None, mask, plan)
+                if key not in generated:
+                    work = folder / f"mask-{len(generated)}"
+                    work.mkdir()
+                    rendered = mask_recipe.render(worker, plan, path, mask, work)
+                    if rendered != mask:
+                        versions[rendered] = source_version(rendered)
+                    generated[key] = rendered
+                mask = generated[key]
+                args.append("--mask-digest")
+            if mask is not None:
+                if on_mask:
+                    on_mask(path, mask)
                 args.extend(("--mask", mask, "--invert", "on" if layer.invert else "off",
                              "--density", str(layer.density), "--feather", str(layer.feather)))
-        params = {"compositeInputsV1": json.dumps(rows, ensure_ascii=False, separators=(",", ":"), allow_nan=False)}
         report = invoke_streamed(worker, args, on_progress)
         inspected = _verify(worker, report, staged, len(layers))
+        planned = [(layer.plan, row) for layer, row in zip(layers, rows) if layer.plan]
+        digests = report.get("maskDigests", [])
+        if not isinstance(digests, list) or len(digests) != len(planned):
+            raise ValueError("生成的蒙版数量与像素摘要不一致。")
+        for (plan, row), digest in zip(planned, digests):
+            if not isinstance(digest, str) or plan.pixels is not None and digest != plan.pixels:
+                raise ValueError("蒙版像素与预览或保存记录不一致，已停止合成。")
+            row["plan"] = replace(plan, pixels=digest).record()
+        params = {"compositeInputsV1": json.dumps(rows, ensure_ascii=False, separators=(",", ":"), allow_nan=False)}
         params["compositeOutputSHA256"] = publish_verified(staged, output, parent, original_parent, inspected,
                                                           versions.items())
     report["output"] = str(output)

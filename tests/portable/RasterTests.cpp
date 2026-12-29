@@ -1,9 +1,11 @@
 #include "Platform/Paths.hpp"
+#include "StarMaskDisplay.hpp"
 #include "Platform/RasterBackend.hpp"
 #include "photonstack/FileDigest.hpp"
 #include "photonstack/ImageCodec.hpp"
 #include "photonstack/ImageInspector.hpp"
 #include "photonstack/IntegerExportRange.hpp"
+#include <bit>
 #include <cmath>
 #include <fstream>
 #include <stdexcept>
@@ -105,7 +107,35 @@ void checkStraightPNG(const fs::path& dir, ImageWriteBitDepth depth) {
             "associated RGB must still be compared against its quantized alpha");
 }
 
+// Frozen oracle from a real RGBA16 linear TIFF decoded through ImageIO on
+// macOS 26.6.2. Exercise all 65,536 code values at 14 coverage levels.
+void checkStarMaskDisplay() {
+    constexpr unsigned alpha[] = {65535, 65534, 65000, 57442, 32768, 24555, 14500, 4014, 256, 100, 22, 5, 1, 0};
+    ImageBuffer image;
+    image.width = 4096;
+    image.height = 16 * std::size(alpha);
+    image.colorEncoding = ColorEncoding::Linear;
+    image.pixels.resize(image.sampleCount());
+    for (unsigned i = 0; i < image.pixelCount(); ++i) {
+        auto* p = image.pixels.data() + 4 * i;
+        p[0] = p[2] = float(i % 65536) / 65535.F;
+        p[1] = float((i % 65536) ^ 4095) / 65535.F;
+        p[3] = float(alpha[i / 65536]) / 65535.F;
+    }
+    detail::star_mask_display::apply(image);
+    std::vector<unsigned char> bytes;
+    bytes.reserve(image.pixels.size() * sizeof(float));
+    for (float x : image.pixels) {
+        const auto bits = std::bit_cast<std::uint32_t>(x);
+        for (unsigned shift = 0; shift < 32; shift += 8)
+            bytes.push_back(static_cast<unsigned char>(bits >> shift));
+    }
+    require(bytesSHA256(bytes) == "cc838ed687b542b72fac49b0b26bfaff71b60b3be6f0a2f91504d116610f1c07",
+            "native star mask detection input differs at a color or coverage boundary");
+}
+
 void run(const fs::path& dir) {
+    checkStarMaskDisplay();
     checkStraightPNG(dir, ImageWriteBitDepth::Eight);
     checkStraightPNG(dir, ImageWriteBitDepth::Sixteen);
     // Independently rounded sRGB values at two 16-bit code boundaries.

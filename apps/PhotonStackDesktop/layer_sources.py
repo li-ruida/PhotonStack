@@ -6,11 +6,11 @@ from functools import cached_property
 from pathlib import Path
 import re
 
-import edit_jobs
 import edit_replay
+import mask_recipe
 import relink
-from journal import identifier
-from project_files import asset_identity, hash_file, native, reference
+from journal import check_leaf, identifier
+from project_files import DEVELOPED_IMAGES, asset_identity, content_digest, hash_file, native, reference
 
 
 @dataclass(frozen=True)
@@ -26,7 +26,7 @@ class Source:
 def _source(path, key, digest=None, recipe=None):
     if path is None:
         raise ValueError("图层原图位于其他平台，请先重新链接。")
-    if path.suffix.lower() not in edit_jobs.FITS + edit_jobs.TIFF + edit_jobs.JPEG + edit_jobs.HEIF + (".png",):
+    if path.suffix.lower() not in DEVELOPED_IMAGES:
         raise ValueError("请使用已解码的 FITS、TIFF、PNG、JPEG 或 HEIF 图像。")
     if digest is not None and (not isinstance(digest, str) or not re.fullmatch("[0-9a-fA-F]{64}", digest)):
         raise ValueError("图层原图的内容摘要无效。")
@@ -115,8 +115,6 @@ class Resolver:
         if mask:
             if item["kind"] != "mask":
                 raise ValueError("指定的产物不是蒙版。")
-            if item.get("operationKind") or "brushStrokes" in params:
-                raise ValueError("此蒙版需要按原图尺寸重新生成，请手动选择全尺寸蒙版。")
         elif item["kind"] not in ("stackMaster", "editedImage", "starLayer", "meteorLayer"):
             raise ValueError("不能用序列的代表帧或蒙版代替图层原图。")
         preview = params.get("previewPath", "").strip()
@@ -223,16 +221,41 @@ class Resolver:
         digest = self.evidence.get(asset_identity(url))
         return _source(native(url), key, digest)
 
+    def native_mask(self, layer):
+        """Resolve a weight map or the verified reference size for a star generator."""
+        try:
+            if self.project.data is not self.data:
+                raise ValueError("工程已更改，请重新载入图层。")
+            item, url = self._artifact(layer["maskArtifactID"], mask=True)
+            index = self.history.producers.get(asset_identity(url))
+            if index == -1:
+                raise ValueError("多个步骤写入同一蒙版，无法确认星点参数。")
+            node = self.history.nodes[index] if index is not None else None
+            if (node and node["kind"] != "starMask" or item.get("operationKind") not in (None, "starMask")):
+                raise ValueError("无法确认该蒙版的生成方式，请手动选择蒙版。")
+            source = _archive(self.project, item, url)
+            params = item.get("parameters", {})
+            if node or item.get("operationKind") == "starMask":
+                defaults = node.get("parameters", {}) if node else {}
+                return source, mask_recipe.native_stars({**defaults, **params})
+            # Ordinary manually-painted masks already contain their strokes.
+            # Only a regenerated star mask needs the cumulative history.
+            if "brushStrokes" in params and params.get("source") != "manualBrush":
+                raise ValueError("无法确认蒙版是否已包含笔画，请手动选择。")
+            return source, None
+        except (TypeError, KeyError, AttributeError, IndexError, OSError, RuntimeError) as error:
+            raise ValueError("蒙版来源不完整，无法确认原始尺寸。") from error
+
     def native_source(self, layer, mask=False) -> Source:
         """Read only graph metadata. All image hashing and replay are deferred to resolve."""
         try:
             if self.project.data is not self.data:
                 raise ValueError("工程已更改，请重新载入图层。")
             if mask:
-                item, url = self._artifact(layer.get("maskArtifactID"), mask=True)
-                if asset_identity(url) in self.history.producers:
+                source, plan = self.native_mask(layer)
+                if plan:
                     raise ValueError("不能把步骤生成的蒙版预览当作全尺寸蒙版，请手动选择。")
-                return _archive(self.project, item, url)
+                return source
             if layer["kind"] == "mask":
                 raise ValueError("独立蒙版不能作为可见图层。")
             index = self._operation(layer)
@@ -247,7 +270,7 @@ def native_source(project, layer, *, mask=False) -> Source:
     return Resolver(project).native_source(layer, mask=mask)
 
 
-def resolve(source: Source, worker, folder) -> tuple[Path, str]:
+def resolve(source: Source, worker, folder, *, version=None) -> tuple[Path, str]:
     """Return the actual compositing input and SHA-256, never a preview substitute."""
     try:
         if source.recipe:
@@ -255,7 +278,13 @@ def resolve(source: Source, worker, folder) -> tuple[Path, str]:
             output = Path(folder).absolute() / ("render" + suffix)
             recorded = edit_replay.render(worker, source.recipe, source.path, output)
             return output, recorded["editOutputSHA256"]
-        digest = hash_file(source.path)[0]
+        # source_version already hashes the entire file on Windows. Keep
+        # the regular-file check even when that digest can be reused.
+        if version is not None:
+            check_leaf(source.path)
+            digest = content_digest(source.path, version)
+        else:
+            digest = hash_file(source.path)[0]
         if source.digest and source.digest != digest:
             raise ValueError(f"图层文件与工程记录的摘要不一致   {source.path.name}")
         return source.path, digest

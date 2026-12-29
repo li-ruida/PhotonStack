@@ -1,4 +1,5 @@
 #include "ImageCommands.hpp"
+#include "LayerImage.hpp"
 #include "CommandOutput.hpp"
 #include "OutputPath.hpp"
 #include "photonstack/FileDigest.hpp"
@@ -18,6 +19,7 @@ using Path = std::filesystem::path;
 struct Input {
     Path image, mask;
     LayerStyle style;
+    bool digestMask = false;
 };
 
 LayerBlend mode(const std::string& name) {
@@ -39,18 +41,12 @@ double fraction(const Option& option, double maximum = 1) {
     throw CommandError{"ArgumentInvalid", "Layer parameter outside the allowed range: " + token};
 }
 
-std::string extension(const Path& path) {
-    auto text = platform::utf8Path(path.extension());
-    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return std::tolower(c); });
-    return text;
-}
-
 std::vector<Input> parse(const Arguments& args, Path& output) {
     std::vector<Input> layers;
     std::set<std::string> seen;
     auto finishLayer = [&] {
         if (!layers.empty() && layers.back().mask.empty() &&
-            (seen.contains("--invert") || seen.contains("--density") || seen.contains("--feather")))
+            (seen.contains("--invert") || seen.contains("--density") || seen.contains("--feather") || seen.contains("--mask-digest")))
             throw CommandError{"ArgumentInvalid", "Mask adjustments require --mask on the same layer"};
         seen.clear();
     };
@@ -72,6 +68,7 @@ std::vector<Input> parse(const Arguments& args, Path& output) {
                 throw CommandError{"ArgumentInvalid", "Missing --layer or repeated option: " + flag};
             auto& input = layers.back();
             if (flag == "--mask") input.mask = path();
+            else if (flag == "--mask-digest") input.digestMask = true;
             else if (flag == "--blend") input.style.blend = mode(option.value());
             else if (flag == "--opacity") input.style.opacity = fraction(option);
             else if (flag == "--invert") input.style.invert = option.onOff();
@@ -81,12 +78,20 @@ std::vector<Input> parse(const Arguments& args, Path& output) {
         }
     }
     finishLayer();
-    if (layers.empty() || (extension(output) != ".fits" && extension(output) != ".png"))
+    if (layers.empty() || (layerImageExtension(output) != ".fits" && layerImageExtension(output) != ".png"))
         throw CommandError{"ArgumentMissing", "Expected --output <new.png|new.fits> and at least one --layer <image>"};
     return layers;
 }
 
-ImageBuffer read(const Path& path, bool mask) {
+} // namespace
+
+std::string layerImageExtension(const Path& path) {
+    auto text = platform::utf8Path(path.extension());
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return std::tolower(c); });
+    return text;
+}
+
+ImageBuffer readLayerImage(const Path& path, bool mask) {
     const bool fits = isFitsPath(path);
     ImageReadOptions options;
     options.straightPNG = true;
@@ -104,7 +109,7 @@ ImageBuffer read(const Path& path, bool mask) {
         if (mask) options.fits.mode = FitsDecodeMode::Scientific;
     } else {
         static const std::set<std::string> types{".png", ".jpg", ".jpeg", ".tif", ".tiff", ".heic", ".heif", ".hif"};
-        if (!types.contains(extension(path)))
+        if (!types.contains(layerImageExtension(path)))
             throw CommandError{"ImageFormatUnsupported", "Select a developed raster image or FITS master"};
     }
     auto decoded = ImageCodec{}.read(path, options);
@@ -114,8 +119,6 @@ ImageBuffer read(const Path& path, bool mask) {
     if (fits) decoded.image.colorEncoding = ColorEncoding::SRGB;
     return std::move(decoded.image);
 }
-
-} // namespace
 
 int composeLayers(const Arguments& args) {
     Path output;
@@ -131,12 +134,20 @@ int composeLayers(const Arguments& args) {
         }
     }
     LayerCompositor stack;
+    std::vector<std::string> maskDigests;
     for (std::size_t i = 0; i < inputs.size(); ++i) {
         printProgressEvent("layer-compose", "layer-compose", "composite", .9 * i / inputs.size(), i + 1, inputs.size());
         const auto& input = inputs[i];
-        const auto mask = input.mask.empty() ? ImageBuffer{} : read(input.mask, true);
+        const auto mask = input.mask.empty() ? ImageBuffer{} : readLayerImage(input.mask, true);
+        // Bind a generated mask to the precise decoded samples used here.
+        // Container metadata and PNG compression differ by platform.
+        if (input.digestMask) {
+            const auto* bytes = reinterpret_cast<const unsigned char*>(mask.pixels.data());
+            maskDigests.push_back(std::to_string(mask.width) + "x" + std::to_string(mask.height) + ":" +
+                                  bytesSHA256({bytes, mask.pixels.size() * sizeof(float)}));
+        }
         try {
-            stack.add(read(input.image, false), input.style, mask.empty() ? nullptr : &mask);
+            stack.add(readLayerImage(input.image, false), input.style, mask.empty() ? nullptr : &mask);
         } catch (const std::invalid_argument& e) {
             throw CommandError{"LayerInvalid", e.what()};
         }
@@ -159,7 +170,14 @@ int composeLayers(const Arguments& args) {
     std::cout << R"({"type":"complete","command":"layer-compose","domain":"display","output":")"
               << jsonEscape(platform::utf8Path(output)) << R"(","layers":)" << inputs.size()
               << R"(,"width":)" << result.width << R"(,"height":)" << result.height
-              << R"(,"bitsPerChannel":)" << (fits ? 32 : 16) << "}\n";
+              << R"(,"bitsPerChannel":)" << (fits ? 32 : 16);
+    if (!maskDigests.empty()) {
+        std::cout << R"(,"maskDigests":[)";
+        for (std::size_t i = 0; i < maskDigests.size(); ++i)
+            std::cout << (i ? "," : "") << '"' << maskDigests[i] << '"';
+        std::cout << ']';
+    }
+    std::cout << "}\n";
     return 0;
 }
 

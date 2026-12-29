@@ -1,4 +1,5 @@
 #include "ImageCommands.hpp"
+#include "photonstack/FitsCodec.hpp"
 #include "CommandOutput.hpp"
 #include "ImageCommandSupport.hpp"
 #include "photonstack/ComaReducer.hpp"
@@ -6,6 +7,7 @@
 #include "photonstack/StarMask.hpp"
 #include "photonstack/StarReducer.hpp"
 #include <iostream>
+#include <utility>
 
 namespace photonstack::cli {
 
@@ -98,6 +100,7 @@ int createStarMask(const Arguments& args) {
     std::optional<std::filesystem::path> outputPath;
     photonstack::StarMaskOptions options;
     options.detection.maxStars = 50000;
+    bool fitsDisplayInput = false;
 
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto& arg = args[i];
@@ -108,6 +111,8 @@ int createStarMask(const Arguments& args) {
             outputPath = option.image();
         } else if (arg == "--radius") {
             options.radius = option.integer();
+        } else if (arg == "--fits-display-input") {
+            fitsDisplayInput = true;
         } else if (arg == "--layered") {
             options.layered = true;
         } else if (arg == "--large-radius") {
@@ -145,16 +150,21 @@ int createStarMask(const Arguments& args) {
         return 1;
     }
 
+    if (fitsDisplayInput && !photonstack::isFitsPath(*inputPath)) {
+        printError("ArgumentInvalid", "--fits-display-input requires a linear FITS image");
+        return 1;
+    }
     photonstack::ImageReadOptions readOptions;
     readOptions.raw.linearOutput = false;
     readOptions.fits.maskNonFinitePixels = true;
     requireDistinctOutput(*outputPath, {inputPath});
     const photonstack::ImageCodec codec;
-    const auto readResult = codec.read(*inputPath, readOptions);
+    auto readResult = codec.read(*inputPath, readOptions);
     checkResult(readResult);
 
     const photonstack::StarMask starMask;
-    const auto maskResult = starMask.create(readResult.image, options);
+    const auto maskResult = fitsDisplayInput ? starMask.createFromDisplayFits(std::move(readResult.image), options)
+                                             : starMask.create(readResult.image, options);
     checkResult(maskResult);
 
     const auto writeResult = codec.write(maskResult.mask, *outputPath);

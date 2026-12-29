@@ -1,5 +1,6 @@
 """Exercise the Tk layer workflow, verified inputs and project round trips."""
 from copy import deepcopy
+from dataclasses import replace
 import json
 from pathlib import Path
 import runpy
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import time
 from tkinter import Tk, filedialog, messagebox
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_worker import Worker, digest
@@ -28,16 +30,16 @@ def main():
     docs, errors = app.documents, []
     root.report_callback_exception = lambda _kind, error, _trace: errors.append(error)
 
-    def wait():
+    def wait(window=None):
         deadline = time.monotonic() + 60
         while True:
             root.update()
             if errors:
                 raise errors[0]
-            if not docs.tool.busy:
+            if not (window or docs.tool).busy:
                 return
             if time.monotonic() > deadline:
-                raise TimeoutError(docs.tool.status.get())
+                raise TimeoutError((window or docs.tool).status.get())
             time.sleep(.01)
 
     with tempfile.TemporaryDirectory(prefix="星空合成 ") as temp, \
@@ -116,6 +118,7 @@ def main():
         assert list(map(digest, paths)) == originals and not errors
         moved = base.rename(folder / "移动后.fits")
         restored.relink(0, moved)
+        relinked = deepcopy(restored.data["layers"])
         docs.start(restored, restored.settings(worker.defaults), [])
         docs.composite()
         docs.tool.previous()
@@ -124,6 +127,49 @@ def main():
             docs.tool.run()
             wait()
         assert digest(folder / "重放.fits").hex() == params["compositeOutputSHA256"]
+        tool = docs.tool
+        tool.table.selection_set("1")
+        wait()
+        tool.clear_mask()
+        editor = tool.edit_mask()
+        wait(editor)
+        assert editor.image and editor.rendered.plan.base == "stars" and tool.busy
+        editor.base.set("全黑")
+        assert not editor.rendered and editor.apply_button.instate(["disabled"])
+        x, y, w, h = editor.frame()
+        editor.begin(SimpleNamespace(x=x-1, y=y))
+        assert not editor.drag
+        editor.begin(SimpleNamespace(x=x+w//4, y=y+h//4))
+        editor.end(SimpleNamespace(x=x+w//2, y=y+h//4))
+        assert len(editor.strokes) == 1
+        editor.undo()
+        assert not editor.strokes
+        editor.redo_stroke()
+        editor.preview()
+        wait(editor)
+        assert editor.rendered.plan.pixels.startswith("96x64:")
+        editor.apply_button.invoke()
+        assert not tool.busy and tool.rows[1].plan.base == "black" and tool.rows[1].mask is None
+        assert not tool.mask_controls[0].instate(["disabled"])
+        painted = folder / "画笔.fits"
+        with patch.object(filedialog, "asksaveasfilename", return_value=str(painted)):
+            tool.run()
+            wait()
+        tool.previous()
+        assert tool.rows[1].plan.strokes and tool.rows[1].plan.pixels
+        assert painted.exists() and not errors and restored.data["layers"] == relinked
+        tool.table.selection_set("1")
+        wait()
+        editor = tool.edit_mask()
+        wait(editor)
+        editor.undo()
+        editor.close()
+        assert len(tool.rows[1].plan.strokes) == 1 and not tool.busy
+        tool.rows[1].plan = replace(tool.rows[1].plan, pixels=None)
+        with patch.object(messagebox, "askyesno", return_value=False) as ask:
+            tool.run(True)
+            assert not tool.busy and ask.call_count == 1 and ask.call_args.kwargs["default"] == "no"
+            assert tool.edit_mask() is None and not tool.busy
         docs.tool.close()
         app.close()
     print("composite_window OK")

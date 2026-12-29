@@ -8,6 +8,8 @@ from tkinter import filedialog, messagebox, ttk
 
 import composite_jobs as jobs
 import layer_sources as sources
+from mask_recipe import Plan
+from mask_window import BASES, MaskWindow, pin
 from tool_window import ToolWindow
 
 MODES = {"正常": "normal", "滤色": "screen", "变亮": "lighten", "正片叠底": "multiply", "叠加": "overlay"}
@@ -25,6 +27,11 @@ class Row:
     invert: bool = False
     density: str = "1"
     feather: str = "0"
+    plan: Plan | None = None
+
+    @property
+    def masked(self):
+        return self.mask is not None or self.plan is not None
 
     @property
     def problem(self):
@@ -35,30 +42,33 @@ class Row:
             raise ValueError(f"{self.name}    {self.problem}")
         try:
             return jobs.Layer(self.source, MODES[self.mode], float(self.opacity), self.mask, self.invert,
-                              float(self.density), float(self.feather))
+                              float(self.density), float(self.feather), self.plan)
         except (ValueError, KeyError) as exc:
             raise ValueError(f"请检查「{self.name}」的混合模式、不透明度和蒙版参数。") from exc
 
 
 def native_row(resolver, item):
-    def resolve(mask):
-        try:
-            return resolver.native_source(item, mask=mask)
-        except ValueError as error:
-            # Never silently omit a layer or a mask that could not be resolved.
-            return str(error)
-
+    try:
+        source = resolver.native_source(item)
+    except ValueError as error:
+        source = str(error)
     params = item.get("parameters", {})
-    mask = resolve(True) if item.get("maskArtifactID") else None
+    mask = plan = None
+    if item.get("maskArtifactID"):
+        try:
+            mask, plan = resolver.native_mask(item)
+        except ValueError as error:
+            # A missing mask can't silently turn into a fully opaque layer.
+            mask = str(error)
     mode = item.get("blendMode", "normal")
     visible = item.get("isVisible", True)
     if (type(visible) is not bool or mode not in TITLES or not isinstance(params, dict)
             or mask and params.get("maskInverted", "false") not in ("true", "false")):
         raise ValueError("工程图层参数不受支持。请手动选择全尺寸图像。")
-    return Row(item.get("name") or "图层", resolve(False), mask, visible, TITLES[mode],
+    return Row(item.get("name") or "图层", source, mask, visible, TITLES[mode],
                str(item.get("opacity", 1)), bool(mask and params.get("maskInverted") == "true"),
                str(params.get("maskDensity", 1)) if mask else "1",
-               str(params.get("maskFeatherFraction", 0)) if mask else "0")
+               str(params.get("maskFeatherFraction", 0)) if mask else "0", plan)
 
 
 class CompositeWindow(ToolWindow):
@@ -125,7 +135,8 @@ class CompositeWindow(ToolWindow):
         actions.pack(fill="x", pady=4)
         ttk.Button(actions, text="选择蒙版…", command=lambda: self.replace_source(True)).pack(side="left")
         ttk.Button(actions, text="清除蒙版", command=self.clear_mask).pack(side="left", padx=5)
-        ttk.Label(actions, text="彩色蒙版使用绿色通道和透明度。").pack(side="left")
+        ttk.Button(actions, text="星点与画笔…", command=self.edit_mask).pack(side="left")
+        ttk.Label(panel, text="彩色蒙版使用绿色通道和透明度。").pack(anchor="w")
         ttk.Label(panel, textvariable=self.detail, wraplength=445, justify="left").pack(anchor="w", pady=5)
         preview = ttk.Frame(self, padding=(0, 0, 12, 0))
         preview.pack(fill="both", expand=True)
@@ -152,7 +163,7 @@ class CompositeWindow(ToolWindow):
             self.status.set("工程中没有可复用的合成记录。")
             return
         self.rows = [Row(l.source.label, l.source, l.mask, True, TITLES[l.blend], str(l.opacity),
-                         l.invert, str(l.density), str(l.feather)) for l in jobs.previous(self.project, params)]
+                         l.invert, str(l.density), str(l.feather), l.plan) for l in jobs.previous(self.project, params)]
         self.refresh()
         self.status.set("已载入上次输出的可见图层、顺序和参数。合成时会重新核验来源。")
 
@@ -176,7 +187,7 @@ class CompositeWindow(ToolWindow):
 
     def update_row(self, index):
         row = self.rows[index]
-        mask = "待确认" if row.problem else "已设置" if row.mask else "无"
+        mask = "待确认" if row.problem else BASES[row.plan.base] if row.plan else "已设置" if row.mask else "无"
         self.table.item(str(index), values=("是" if row.visible else "否", row.name, row.mode, row.opacity, mask),
                         tags=("issue",) if row.problem else ())
 
@@ -185,12 +196,21 @@ class CompositeWindow(ToolWindow):
         self.active = None
         row = self.rows[int(selected[0])] if selected else None
         for control in self.mask_controls:
-            control.state(["!disabled" if row and row.mask else "disabled"])
+            control.state(["!disabled" if row and row.masked else "disabled"])
         self.detail.set("")
         if row:
             for key, field in self.fields.items():
                 field.set(getattr(row, key))
-            self.detail.set(row.problem or str(row.source.path) + (f"\n蒙版    {row.mask.path}" if row.mask else ""))
+            if row.problem:
+                self.detail.set(row.problem)
+            else:
+                detail = str(row.source.path)
+                if row.plan:
+                    detail += f"\n{BASES[row.plan.base]}蒙版    ·    {len(row.plan.strokes)} 笔"
+                if row.mask:
+                    label = "半径参考图" if row.plan and row.plan.stars else "蒙版"
+                    detail += f"\n{label}    {row.mask.path}"
+                self.detail.set(detail)
             self.active = int(selected[0])
 
     def change(self, key):
@@ -225,19 +245,50 @@ class CompositeWindow(ToolWindow):
         if path:
             source = sources.file_source(path)
             row = self.rows[self.active]
-            self.rows[self.active] = replace(row, mask=source) if mask else replace(row, source=source, name=source.label)
+            if mask:
+                self.rows[self.active] = replace(row, mask=source, plan=None)
+            else:
+                plan = replace(row.plan, pixels=None) if row.plan else None
+                self.rows[self.active] = replace(row, source=source, name=source.label, plan=plan)
             self.refresh(self.active)
 
     def clear_mask(self):
         if self.active is not None:
-            self.rows[self.active] = replace(self.rows[self.active], mask=None, density="1", feather="0", invert=False)
+            self.rows[self.active] = replace(self.rows[self.active], mask=None, plan=None, density="1", feather="0", invert=False)
             self.refresh(self.active)
+
+    def confirm_brush(self, layers):
+        if not any(layer.plan and layer.plan.strokes and not layer.plan.pixels for layer in layers):
+            return True
+        return messagebox.askyesno(
+            "按共享画笔重绘蒙版", "共享画笔和 Mac 原生画笔的边缘覆盖率可能明显不同，尤其是大图粗笔画。"
+            "要保持原蒙版像素，请在 Mac 的图层蒙版菜单中导出蒙版，然后在这里选择该文件。"
+            "\n\n是否按共享画笔重新绘制？原生记录将保留。", default="no", parent=self)
+
+    def edit_mask(self):
+        if self.busy or self.active is None:
+            return
+        index = self.active
+        row = self.rows[index]
+
+        def apply(layer):
+            self.rows[index] = replace(row, source=layer.source, mask=layer.mask, plan=layer.plan)
+            self.refresh(index)
+            self.status.set("蒙版已应用到当前图层。保存合成时会重新核验像素。")
+
+        layer = row.layer()
+        if not self.confirm_brush([layer]):
+            return
+        self.mask_editor = MaskWindow(self, layer, apply)
+        return self.mask_editor
 
     def run(self, preview=False):
         visible = [row for row in self.rows if row.visible]
         layers = [row.layer() for row in visible]
         if not layers:
             raise ValueError("请添加至少一个可见图层。")
+        if not self.confirm_brush(layers):
+            return
         notes = []
         if any(layer.feather > 0 for layer in layers):
             notes.append("共享引擎按高斯权重羽化，边缘与 Mac 原生渲染可能不同。")
@@ -278,11 +329,9 @@ class CompositeWindow(ToolWindow):
             report, params, data = result
             # A successful preview pins the exact inputs until replaced explicitly.
             for row, record in zip(visible, jobs.composite_rows(params), strict=True):
-                for field in ("source", "mask"):
-                    source = record[field]
-                    if source:
-                        setattr(row, field, replace(getattr(row, field), digest=source["sha256"],
-                                                    input_digest=source["inputSHA256"]))
+                row.source, row.mask = pin(row.source, record["source"]), pin(row.mask, record["mask"])
+                if row.plan:
+                    row.plan = Plan.recorded(record["plan"])
             self.progress["value"] = 1
             label = "图层合成" if output else "合成预览"
             self.status.set(f'{label}    ·    {len(layers)} 层    ·    {report["width"]} × {report["height"]}'

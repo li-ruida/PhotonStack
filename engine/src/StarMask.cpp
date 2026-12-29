@@ -1,4 +1,5 @@
 #include "photonstack/StarMask.hpp"
+#include "StarMaskDisplay.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -27,12 +28,20 @@ void setMaskPixel(ImageBuffer& mask, std::uint32_t x, std::uint32_t y, float val
 
 } // namespace
 
+StarMaskResult StarMask::createFromDisplayFits(ImageBuffer image, const StarMaskOptions& options) const {
+    if (image.colorEncoding != ColorEncoding::Linear || image.channels != 4 || image.empty() ||
+        image.pixels.size() != image.sampleCount())
+        return maskError("ImageEncodingInvalid", "Expected a linear RGBA FITS display image");
+    detail::star_mask_display::apply(image);
+    return create(image, options);
+}
+
 StarMaskResult StarMask::create(const ImageBuffer& image, const StarMaskOptions& options) const {
     if (image.empty() || image.channels < 3 || image.pixels.size() != image.sampleCount()) {
         return maskError("ImageBufferInvalid", "Input image must be a non-empty RGB/RGBA float buffer");
     }
     if (options.radius == 0 || options.radius > 32 || options.largeRadius == 0 ||
-        (options.layered && options.largeRadius > 32) || !std::isfinite(options.largeStarPeak) ||
+        (options.layered && options.largeRadius > 64) || !std::isfinite(options.largeStarPeak) ||
         !std::isfinite(options.haloOpacity) || !std::isfinite(options.opacity) ||
         options.largeStarPeak < 0.0F || options.largeStarPeak > 1.0F || options.haloOpacity < 0.0F ||
         options.haloOpacity > 1.0F || options.opacity < 0.0F || options.opacity > 1.0F) {

@@ -17,6 +17,7 @@ set(PHOTONSTACK_PORTABLE_SOURCES
   src/FileDigest.cpp
   src/ImageCodec.cpp
   src/LayerCompositor.cpp
+  src/MaskBrush.cpp
   src/ImageExport.cpp
   src/ImageInspector.cpp
   src/RawCodec.cpp

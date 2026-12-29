@@ -195,8 +195,9 @@ void printUsage() {
               << "  photonstack star-layers split --input developed.tiff --starless starless.tiff --output-dir <new-directory>\n"
               << "  photonstack star-layers render --layers <directory> --output-dir <new-directory> "
                  "[--stars-ev 0] [--nebula-ev 0] [--nebula-gamma 1] [--stars-saturation 1] [--nebula-saturation 1]\n"
+              << "  photonstack mask-brush (--input <mask> --strokes <file> | --base black|white --width <n> --height <n> [--strokes <file>]) --output <new.png>\n"
               << "  photonstack layer-compose --output <new.png|new.fits> --layer <image> [--blend normal|screen|lighten|multiply|overlay] "
-                 "[--opacity 0..1] [--mask <image> [--invert on|off] [--density 0..1] [--feather 0..0.1]] [--layer ...] (display only)\n"
+                 "[--opacity 0..1] [--mask <image> [--mask-digest] [--invert on|off] [--density 0..1] [--feather 0..0.1]] [--layer ...] (display only)\n"
               << "  photonstack mosaic --output <image> [--overlap-pixels 0] [--projection planar|cylindrical|cylindrical-precise] "
                  "[--layout horizontal|grid] [--columns 2] [--alignment manual|auto|wcs] "
                  "[--blend average|feather|multiband] [--exposure-match on|off] [--background-match adaptive|constant] [--seam-diagnostics on|off] [--preview-width 1200] "
@@ -231,7 +232,7 @@ void printUsage() {
                  "[--opacity 1] [--min-confidence 0.35]\n"
               << "  photonstack meteors compose --base <stacked> --layer <png> --output <image> [--opacity 1]\n"
               << "  photonstack stars detect --input <image> [--sigma-threshold 3.0] [--min-peak 0.05] [--max-stars 50000] [--summary-only]\n"
-              << "  photonstack stars mask --input <image> --output <image> [--radius 2] [--large-radius 6] [--layered] [--sigma-threshold 3.0] [--min-peak 0.05] [--max-stars 50000]\n"
+              << "  photonstack stars mask --input <image> --output <image> [--fits-display-input] [--radius 2] [--large-radius 6] [--layered] [--sigma-threshold 3.0] [--min-peak 0.05] [--max-stars 50000]\n"
               << "  photonstack stars reduce --input <image> --output <image> [--amount 0.35] [--profile-aware] "
                  "[--edge-aware on|off]\n"
               << "  photonstack stars coma --input <image> --output <image> [--amount 0.80] [--radius 10] "
@@ -422,6 +423,7 @@ int runCommandImpl(const Arguments& args) {
         {"deconvolve", deconvolveImage},
         {"master", buildMasterFrame},
         {"layer-compose", composeLayers},
+        {"mask-brush", paintMask},
         {"mosaic", buildMosaic},
         {"register", registerImage},
         {"register-batch", registerBatch},

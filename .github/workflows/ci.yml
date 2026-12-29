@@ -17,6 +17,8 @@ jobs:
       edits: ${{ steps.parity.outputs.edits }}
       mosaics: ${{ steps.parity.outputs.mosaics }}
       composites: ${{ steps.parity.outputs.composites }}
+      brushes: ${{ steps.parity.outputs.brushes }}
+      star_masks: ${{ steps.parity.outputs.star_masks }}
 
     steps:
       - name: Checkout
@@ -41,6 +43,8 @@ jobs:
           python3 tests/portable/test_edit_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
           python3 tests/portable/test_mosaic_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
           python3 tests/portable/test_composite_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
+          python3 tests/portable/test_mask_brush.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
+          python3 tests/portable/test_star_mask_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
 
       - name: Swift workspace, storage and CLI integration
         shell: bash
@@ -89,6 +93,8 @@ jobs:
       windows_edits: ${{ steps.windows_parity.outputs.edits }}
       windows_mosaics: ${{ steps.windows_parity.outputs.mosaics }}
       windows_composites: ${{ steps.windows_parity.outputs.composites }}
+      windows_brushes: ${{ steps.windows_parity.outputs.brushes }}
+      windows_star_masks: ${{ steps.windows_parity.outputs.star_masks }}
     strategy:
       fail-fast: false
       matrix:
@@ -155,6 +161,10 @@ jobs:
           python tests/portable/test_mosaic_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tests/portable/test_composite_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/portable/test_mask_brush.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/portable/test_star_mask_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
 
   fits-parity:
     name: Compare macOS and Windows FITS and TIFF results
@@ -176,6 +186,18 @@ jobs:
         run: |
           echo "macOS $MACOS"
           echo "Windows $WINDOWS"
+          test -n "$MACOS" && test "$MACOS" = "$WINDOWS"
+      - name: Require identical rasterized mask strokes
+        env:
+          MACOS: ${{ needs.macos-build-test.outputs.brushes }}
+          WINDOWS: ${{ needs.cpu-worker.outputs.windows_brushes }}
+        run: |
+          test -n "$MACOS" && test "$MACOS" = "$WINDOWS"
+      - name: Require identical full-resolution star masks
+        env:
+          MACOS: ${{ needs.macos-build-test.outputs.star_masks }}
+          WINDOWS: ${{ needs.cpu-worker.outputs.windows_star_masks }}
+        run: |
           test -n "$MACOS" && test "$MACOS" = "$WINDOWS"
       - name: Require identical display composites, alpha and mask weights
         env:

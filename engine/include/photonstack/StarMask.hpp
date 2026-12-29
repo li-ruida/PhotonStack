@@ -29,6 +29,9 @@ struct StarMaskResult {
 
 class StarMask {
   public:
+    // Apply the native layer export's display conversion in memory. The
+    // source must be a linear FITS buffer decoded with display normalization.
+    StarMaskResult createFromDisplayFits(ImageBuffer image, const StarMaskOptions& options = {}) const;
     StarMaskResult create(const ImageBuffer& image, const StarMaskOptions& options = {}) const;
 };
 

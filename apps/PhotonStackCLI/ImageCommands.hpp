@@ -45,6 +45,9 @@ int adjustColor(const std::string& mode, const Arguments& args);
 // LayerCommands.cpp
 int composeLayers(const Arguments& args);
 
+// MaskBrushCommand.cpp
+int paintMask(const Arguments& args);
+
 // StackCommands.cpp
 int registerImage(const Arguments& args);
 int buildMosaic(const Arguments& args);

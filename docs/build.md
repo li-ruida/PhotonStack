@@ -147,6 +147,18 @@ the starting image. Missing source digests require confirmation. Use
 **套用到另一张** to deliberately change the starting image. Exports and
 old portable artifacts without source identities remain available as files.
 
+Use **处理工具 → 图层合成** to edit a copy of the visible layer stack.
+**星点与画笔** creates star masks and paints on a file, a star mask, or a
+black or white canvas. Preview before applying. **上次合成** restores
+the recorded layers and checks the regenerated mask pixels. Save the project
+to retain that recipe. Layer composites are display images.
+
+The shared brush and Core Graphics rasterize edges differently. To carry
+the original mask pixels across systems, use **图层蒙版 → 导出图层蒙版**
+in the SwiftUI layer row and **选择蒙版** in the shared workspace. The
+file contains the weight map before inversion, density and feathering.
+Apply these parameters once. Use a new file name for the exported mask.
+
 Batch registration starts with the chosen reference, the analysis reference
 or the first light. Check the reference before starting. FITS is the default.
 Each run keeps individual successes and errors in `registration.json` in a

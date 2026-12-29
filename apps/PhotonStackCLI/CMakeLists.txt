@@ -6,6 +6,7 @@ add_executable(photonstack
   CalibrationCommands.cpp
   DevelopmentCommands.cpp
   LayerCommands.cpp
+  MaskBrushCommand.cpp
   StackCommands.cpp
   ArtifactCommands.cpp
   StarCommands.cpp

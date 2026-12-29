@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as cwd:
     assert "fits" in data["imageWrite"] and "fits" in data["imageRead"]
     assert "raw" not in data["imageWrite"]
     assert data["workerControl"] == "stdin-v1"
-    assert data["fitsCheckedExport"] is True
+    assert data["fitsCheckedExport"] is True and data["maskBrush"] is True
     if sys.platform == "darwin":
         assert "metal" in data["compiledBackends"]
         assert "raw" in data["imageRead"] and "tiff" in data["imageWrite"]

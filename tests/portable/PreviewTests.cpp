@@ -2,10 +2,14 @@
 #include "Preview/FitsThumbnail.hpp"
 #include "photonstack/FitsCodec.hpp"
 #include "photonstack/ImageResizer.hpp"
+#include "photonstack/ParallelRanges.hpp"
 #include "photonstack/PhotonStackBridge.h"
 
+#include <bit>
+#include <cmath>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 
 namespace fs = std::filesystem;
@@ -73,6 +77,56 @@ void check(const fs::path& path, unsigned width, bool fast = true) {
         photonstack_free_preview_pixels(pixels.storage);
     }
 }
+
+void checkPlanes(const fs::path& path, unsigned channels) {
+    // An odd plane length splits both channel boundaries and the one-MiB input chunks.
+    constexpr std::size_t count = 1021 * 325;
+    std::ofstream file(path, std::ios::binary);
+    auto card = [&](std::string text) { text.resize(80, ' '); file << text; };
+    card("SIMPLE  = T"); card("BITPIX  = -32"); card("NAXIS   = 3");
+    card("NAXIS1  = 1021"); card("NAXIS2  = 325"); card("NAXIS3  = " + std::to_string(channels));
+    card("BZERO   = -0.0"); card("END");
+    file << std::string(2880 - std::size_t(file.tellp()), ' ');
+    PixelStorage expected(count * 4);
+    for (unsigned c = 0; c < channels; ++c) {
+        for (std::size_t i = 0; i < count; ++i) {
+            float v = c == 3 ? .75f : float(int(i % 31) - int(c) * 3);
+            if (c == 3 && i % 19 == 0) v = -1;
+            if (i % 113 == 0) v = -0.0f;
+            if (i % 151 == c) v = std::numeric_limits<float>::infinity();
+            if ((c == 0 && i < 32768) || i % 163 == c) v = std::numeric_limits<float>::quiet_NaN();
+            expected[4*i+c] = v;
+            const auto bits = std::bit_cast<std::uint32_t>(v);
+            file.put(char(bits >> 24)).put(char(bits >> 16)).put(char(bits >> 8)).put(char(bits));
+        }
+    }
+    file << std::string((2880 - count*channels*4 % 2880) % 2880, '\0');
+    file.close();
+    require(bool(file), "FITS plane fixture");
+    FitsDecodeOptions options{.mode = FitsDecodeMode::Scientific};
+    for (bool mask : {false, true}) {
+        options.maskNonFinitePixels = mask;
+        for (std::size_t i = 0; i < count; ++i) {
+            auto* p = expected.data() + i*4;
+            if (channels == 1) p[1] = p[2] = p[0];
+            if (channels < 4) p[3] = 1;
+            if (mask && (!(p[3] > 0) || !std::isfinite(p[3]) || !std::isfinite(p[0]) ||
+                         !std::isfinite(p[1]) || !std::isfinite(p[2])))
+                p[0] = p[1] = p[2] = p[3] = 0;
+        }
+        auto result = FitsCodec{}.read(path, options);
+        require(result.ok && result.image.channels == 4 && result.image.pixels.size() == expected.size() &&
+                !std::memcmp(expected.data(), result.image.pixels.data(), expected.size()*sizeof(float)),
+                "scientific channels and masks");
+    }
+    options.mode = FitsDecodeMode::DisplayNormalized;
+    const auto parallel = FitsCodec{}.read(path, options);
+    const detail::ScopedRangeWorkerLimit serial(1);
+    const auto single = FitsCodec{}.read(path, options);
+    require(parallel.ok && single.ok && single.image.pixels.size() == parallel.image.pixels.size() &&
+            !std::memcmp(single.image.pixels.data(), parallel.image.pixels.data(), single.image.pixels.size()*sizeof(float)),
+            "display range must be independent of worker count");
+}
 } // namespace
 
 int main() {
@@ -84,6 +138,7 @@ int main() {
         ~Cleanup() { std::error_code ignored; fs::remove_all(root, ignored); }
     } cleanup{root};
     auto path = root / platform::nativePath("\xe6\x98\x9f light.fit");
+    for (unsigned channels = 1; channels <= 4; ++channels) checkPlanes(path, channels);
     for (const auto* pattern : {"", "RGGB", "GRBG", "GBRG", "BGGR"}) {
         for (int zero : {0, 32768}) {
             for (int phase = 0; phase < 4; ++phase) {

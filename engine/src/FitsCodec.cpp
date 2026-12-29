@@ -480,6 +480,31 @@ void includeInRange(SampleRange& range, float value) {
     range.hasFiniteValue = true;
 }
 
+// Compute contiguous ranges independently, then fold them in source order.
+// The first of equal extrema (including signed zero) retains its exact bits.
+void includeChunk(SampleRange& total, std::span<const float> samples) {
+    std::array<SampleRange, 8> ranges{};
+    const auto blocks = std::clamp<std::size_t>(samples.size() / 32768, 1, ranges.size());
+    if (blocks == 1 || detail::rangeWorkerLimit == 1) {
+        for (auto v : samples) includeInRange(total, v);
+        return;
+    }
+    detail::parallelRanges(blocks, 1, [&](std::size_t begin, std::size_t end) noexcept {
+        for (auto i = begin; i < end; ++i) {
+            SampleRange range;
+            const auto last = samples.size() * (i + 1) / blocks;
+            for (auto j = samples.size() * i / blocks; j < last; ++j)
+                includeInRange(range, samples[j]);
+            ranges[i] = range;
+        }
+    });
+    for (std::size_t i = 0; i < blocks; ++i) {
+        if (!ranges[i].hasFiniteValue) continue;
+        includeInRange(total, ranges[i].minimum);
+        includeInRange(total, ranges[i].maximum);
+    }
+}
+
 float normalizeForDisplay(float value, const SampleRange& range) {
     if (!std::isfinite(value) || !range.hasFiniteValue) {
         return 0.0F;
@@ -1287,6 +1312,22 @@ struct FitsReadContext {
     preview::FitsThumbnail* thumbnail = nullptr;
 };
 
+// On the final scientific plane RGB is complete. Finish each pixel here,
+// while the other channels share the same cache line, instead of scanning
+// the full frame twice for alpha coverage and non-finite samples.
+template <unsigned Channel>
+void finishPlane(float* rgba, std::span<const float> samples, bool mask) {
+    for (float sample : samples) {
+        rgba[Channel] = sample;
+        if constexpr (Channel == 0) rgba[1] = rgba[2] = sample;
+        if constexpr (Channel < 3) rgba[3] = 1.0F;
+        if (mask && (!std::isfinite(rgba[0]) || !std::isfinite(rgba[1]) || !std::isfinite(rgba[2]) ||
+                     !std::isfinite(rgba[3]) || rgba[3] <= 0))
+            std::fill_n(rgba, 4, 0.0F);
+        rgba += 4;
+    }
+}
+
 static ImageReadResult readFits(const std::filesystem::path& path, const FitsDecodeOptions& options,
                                 FitsReadContext context) {
     const auto [calibration, sensorPattern, replay, layout, source, verified, thumbnail] = context;
@@ -1414,6 +1455,7 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
     }
     // Keep the physical samples in their final plane until the shared display
     // range is known. Only the bounded decode chunk contains a second copy.
+    const bool finishDuringRead = !normalize && !directCFA && !calibration && !sensorPattern;
     const auto decodeStatus = forEachPhysicalChunk(
         file, header.dataOffset, sourceSamples, sampleBytes, description->bitpix, *bscale, *bzero,
         [&](std::size_t first, std::span<const float> values) {
@@ -1422,11 +1464,20 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
                 const auto n = std::min(values.size(), pixelCount - pixel);
                 if (normalize) {
                     auto& range = channel == 3 ? alphaRange : colorRange;
-                    for (auto v : values.first(n)) includeInRange(range, v);
+                    includeChunk(range, values.first(n));
                 }
                 if (directCFA || directMono) {
                     auto* plane = directCFA ? mosaic.data() : result.image.pixels.data();
                     std::copy_n(values.data(), n, plane + pixel);
+                } else if (finishDuringRead && channel + 1 == description->channels) {
+                    auto* rgba = result.image.pixels.data() + pixel * 4;
+                    const auto samples = values.first(n);
+                    switch (channel) {
+                    case 0: finishPlane<0>(rgba, samples, options.maskNonFinitePixels); break;
+                    case 1: finishPlane<1>(rgba, samples, options.maskNonFinitePixels); break;
+                    case 2: finishPlane<2>(rgba, samples, options.maskNonFinitePixels); break;
+                    case 3: finishPlane<3>(rgba, samples, options.maskNonFinitePixels); break;
+                    }
                 } else {
                     for (std::size_t j = 0; j < n; ++j)
                         result.image.pixels[(pixel + j) * 4 + channel] = values[j];
@@ -1444,7 +1495,7 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
 
     // Both dense kernels write opaque RGBA directly. The two-pixel minimum
     // guarantees a finite neighbour of each missing colour at every border.
-    if (!denseMalvar)
+    if (!denseMalvar && !finishDuringRead)
     detail::parallelRanges(pixelCount, 65536, [&](std::size_t first, std::size_t last) noexcept {
         for (auto p = first; p < last; ++p) {
             if (directMono) {
@@ -1686,7 +1737,7 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
 
     }
 
-    if (options.maskNonFinitePixels && !denseMalvar) {
+    if (options.maskNonFinitePixels && !denseMalvar && !finishDuringRead) {
         for (std::size_t pixel = 0; pixel < pixelCount; ++pixel) {
             const auto outputOffset = pixel * result.image.channels;
             if (!std::isfinite(result.image.pixels[outputOffset + 3]) || result.image.pixels[outputOffset + 3] <= 0) {

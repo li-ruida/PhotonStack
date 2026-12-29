@@ -17,6 +17,20 @@ a fresh output directory and keep it stable for the duration of a job.
 - share the same core processing behavior as the macOS app
 - expose machine-readable output for integration and tooling
 
+## Mosaic projections
+
+```bash
+photonstack mosaic --alignment manual --overlap-pixels 48 --blend feather \
+  --projection cylindrical-precise --output panorama.fits left.fits right.fits
+```
+
+The default projection is `planar`. WCS alignment requires it. The existing
+`cylindrical` option evaluates the inverse map at single precision.
+`cylindrical-precise` computes the focal length, angles and projected
+coordinates in double precision, then rounds to the Float32 sampling grid.
+Both use the same straight-alpha interpolation. Projection choice can
+change pixel values and should be recorded when reproducing an older job.
+
 ## Worker capability discovery
 
 Run `photonstack capabilities --json` without input images or a project.

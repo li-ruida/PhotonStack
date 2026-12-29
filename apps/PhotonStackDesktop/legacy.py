@@ -9,6 +9,7 @@ from unicodedata import normalize
 
 from journal import check_leaf
 from project_files import Product, asset_identity, hash_file, local_path, reference, stamp
+from relink import panel_frames
 
 ARTIFACTS = {"stackMaster", "editedImage", "mask", "meteorLayer", "starLayer"}
 BUNDLES = {
@@ -27,7 +28,7 @@ REPORT_FILES = {
 def originals(data, settings, report, calibration, paths_in_list):
     for item in data["assets"]:
         yield item["originalURL"]
-        yield from (item.get("mosaicFolder") or {}).get("frames", [])
+    yield from panel_frames(data)
     for name in calibration:
         yield from paths_in_list(settings.get("values", {}).get(name, ""))
     for frame in report.get("frames", []):

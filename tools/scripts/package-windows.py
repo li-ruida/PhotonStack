@@ -104,7 +104,8 @@ def smoke(app, frozen):
         tests += ["portable/test_worker_parity.py", "desktop/test_project.py", "desktop/test_legacy.py",
                   "desktop/test_workspace.py", "desktop/test_layers.py", "desktop/test_edit_jobs.py",
                   "desktop/test_editor.py", "desktop/test_registration.py",
-                  "desktop/test_native_edits.py", "desktop/test_edit_replay.py"]
+                  "desktop/test_native_edits.py", "desktop/test_edit_replay.py",
+                  "desktop/test_mosaic_project.py", "desktop/test_mosaic_jobs.py", "desktop/test_mosaic_window.py"]
         for test in tests:
             extra = ["--tk"] if test in ("desktop/test_layers.py", "desktop/test_registration.py") else []
             subprocess.run([sys.executable, ROOT / "tests" / test, cli, *extra],

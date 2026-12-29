@@ -52,7 +52,8 @@ if(NOT PHOTONSTACK_PORTABLE_ONLY)
 
   find_package(Python3 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
-    foreach(suite IN ITEMS worker project layers legacy edit_jobs registration native_edits edit_replay)
+    foreach(suite IN ITEMS worker project layers legacy edit_jobs registration native_edits edit_replay
+                           mosaic_project mosaic_jobs)
       add_test(NAME photonstack_desktop_${suite} COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/desktop/test_${suite}.py" "$<TARGET_FILE:photonstack>")
       set_tests_properties(photonstack_desktop_${suite} PROPERTIES LABELS cpu-worker TIMEOUT 90)
@@ -63,5 +64,8 @@ if(NOT PHOTONSTACK_PORTABLE_ONLY)
     add_test(NAME photonstack_worker_parity COMMAND "${Python3_EXECUTABLE}"
       "${PROJECT_SOURCE_DIR}/tests/portable/test_worker_parity.py" "$<TARGET_FILE:photonstack>")
     set_tests_properties(photonstack_worker_parity PROPERTIES LABELS cpu-worker TIMEOUT 90)
+    add_test(NAME photonstack_mosaic_parity COMMAND "${Python3_EXECUTABLE}"
+      "${PROJECT_SOURCE_DIR}/tests/portable/test_mosaic_parity.py" "$<TARGET_FILE:photonstack>")
+    set_tests_properties(photonstack_mosaic_parity PROPERTIES LABELS cpu-worker TIMEOUT 90)
   endif()
 endif()

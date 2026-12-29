@@ -96,14 +96,17 @@ python3.12 tests/desktop/test_editor.py build/debug/apps/PhotonStackCLI/photonst
 python3.12 tests/desktop/test_registration.py build/debug/apps/PhotonStackCLI/photonstack --tk
 python3.12 tests/desktop/test_native_edits.py build/debug/apps/PhotonStackCLI/photonstack
 python3.12 tests/desktop/test_edit_replay.py build/debug/apps/PhotonStackCLI/photonstack
+python3.12 tests/desktop/test_mosaic_project.py build/debug/apps/PhotonStackCLI/photonstack
+python3.12 tests/desktop/test_mosaic_jobs.py build/debug/apps/PhotonStackCLI/photonstack
+python3.12 tests/desktop/test_mosaic_window.py build/debug/apps/PhotonStackCLI/photonstack
 ```
 
 The first command starts the desktop. Add `--smoke-test` for discovery
 and widget creation only. The second exercises the Tk event loop with
 temporary FITS inputs and no interactive dialogs. The third checks layer
-reconstruction, channel composition and the layer tools window. The last
-four exercise editing, export approval, registration, native parameter
-translation and branch replay.
+reconstruction, channel composition and the layer tools window. The other
+tests exercise editing, export approval, registration, native parameter
+translation, branch replay, panel recovery and stitching.
 
 The desktop supports light and calibration files, thumbnail
 review, recipe exchange, preflight, analysis, stacking and processing from
@@ -119,6 +122,14 @@ SHA-256 digests, or select a replacement file individually. Check calibration
 locations separately. Opening an old `project.json` directory leaves it intact.
 Save a new project to import eligible local outputs. External files and
 unverified products may still require the original directory.
+
+Use **处理工具 → 面板拼接** to review the ordered panels of a project or
+select individual panel masters. A folder containing multiple exposures
+needs a stacked master first. Check alignment and overlap, then select
+an unused FITS name. Preview width 0 produces a full-size result. A positive
+width requests a preview. **上次拼接** restores the last portable panel list
+and settings. Temporary panel order changes leave the native order intact.
+Use **圆柱双精度** when exchanging cylindrical results between hosts.
 
 Open **处理工具** to edit a single image, register a selection of lights,
 or work with star layers and channels. An edit can start from a selected

@@ -50,6 +50,7 @@ bool validMosaicOptions(const MosaicOptions& options) {
         switch (options.projection) {
         case MosaicProjection::Planar:
         case MosaicProjection::Cylindrical:
+        case MosaicProjection::CylindricalPrecise:
             return true;
         }
         return false;
@@ -175,6 +176,9 @@ float sampleBilinear(const ImageBuffer& image, float x, float y, std::uint16_t c
     return detail::sampleBilinearStraightAlpha(image, x, y, channel, false);
 }
 
+// Retain Float32 geometry for existing projects. The precision option
+// evaluates the full projection in double and rounds at the sampler boundary.
+template <class Coordinate>
 ImageBuffer cylindricalWarp(const ImageBuffer& image, MosaicProgressReporter& progress,
                             std::size_t panel, double start, double end) {
     ImageBuffer output;
@@ -186,22 +190,28 @@ ImageBuffer cylindricalWarp(const ImageBuffer& image, MosaicProgressReporter& pr
     output.sourceBitsPerChannel = image.sourceBitsPerChannel;
     output.pixels.assign(output.sampleCount(), 0.0F);
 
-    const float focalLength = std::max(1.0F, static_cast<float>(image.width) * 0.65F);
-    const float centerX = static_cast<float>(image.width - 1) * 0.5F;
-    const float centerY = static_cast<float>(image.height - 1) * 0.5F;
+    const auto focalLength = std::max(Coordinate(1), Coordinate(image.width) * Coordinate(0.65));
+    const Coordinate centerX = Coordinate(image.width - 1) * Coordinate(0.5);
+    const Coordinate centerY = Coordinate(image.height - 1) * Coordinate(0.5);
 
-    std::vector<float> sourceColumns(image.width), cosines(image.width);
+    std::vector<float> sourceColumns(image.width);
+    std::vector<Coordinate> cosines(image.width);
     for (std::uint32_t x = 0; x < image.width; ++x) {
-        const float theta = (static_cast<float>(x) - centerX) / focalLength;
-        cosines[x] = std::max(1.0e-6F, std::cos(theta));
-        sourceColumns[x] = focalLength * std::tan(theta) + centerX;
+        const Coordinate theta = (Coordinate(x) - centerX) / focalLength;
+        cosines[x] = std::max(Coordinate(1.0e-6), std::cos(theta));
+        sourceColumns[x] = static_cast<float>(std::fma(focalLength, std::tan(theta), centerX));
     }
     blendRows(0, image.height, image.width, [&](int y) {
         for (std::uint32_t x = 0; x < image.width; ++x) {
-            const float cosTheta = cosines[x];
             const float sourceX = sourceColumns[x];
-            const float sourceY = (static_cast<float>(y) - centerY) / cosTheta + centerY;
+            const float sourceY = static_cast<float>((Coordinate(y) - centerY) / cosines[x] + centerY);
             const auto outputOffset = (static_cast<std::size_t>(y) * image.width + x) * image.channels;
+            // stitchHorizontal has validated every sample. Share the four
+            // bilinear weights and exact coverage across the three colors.
+            if (image.channels == 4) {
+                detail::sampleBilinearPixel<true>(image, sourceX, sourceY, false, output.pixels.data() + outputOffset);
+                continue;
+            }
             for (std::uint16_t channel = 0; channel < image.channels; ++channel) {
                 output.pixels[outputOffset + channel] = sampleBilinear(image, sourceX, sourceY, channel);
             }
@@ -292,6 +302,8 @@ MosaicPoint localResidual(const MosaicPlacement& p, float x, float y, std::size_
     return {std::lerp(a.x, b.x, t), std::lerp(a.y, b.y, t)};
 }
 
+// Match the established arm64 projection, including which product is rounded
+// first. A different inverse map can change both coverage and calibrated values.
 MosaicPoint transformPoint(const MosaicPlacement& placement, float x, float y) {
     if (placement.sky) {
         const auto p = placement.sky->toCanvas(x, y);
@@ -299,8 +311,8 @@ MosaicPoint transformPoint(const MosaicPlacement& placement, float x, float y) {
     }
     const auto residual = localResidual(placement, x, y);
     return {
-        .x = residual.x + placement.a * x + placement.b * y + placement.x,
-        .y = residual.y + placement.c * x + placement.d * y + placement.y,
+        .x = std::fma(placement.b, y, std::fma(placement.a, x, residual.x)) + placement.x,
+        .y = std::fma(placement.d, y, std::fma(placement.c, x, residual.y)) + placement.y,
     };
 }
 
@@ -313,21 +325,23 @@ bool inverseTransformPoint(const MosaicPlacement& placement, float x, float y, M
         point = {static_cast<float>(p.x), static_cast<float>(p.y)};
         return true;
     }
-    const float determinant = placement.a * placement.d - placement.b * placement.c;
+    const float determinant = std::fma(placement.a, placement.d, -(placement.b * placement.c));
     if (!std::isfinite(determinant) || std::fabs(determinant) <= 1.0e-8F) {
         return false;
     }
     const float translatedX = x - placement.x;
     const float translatedY = y - placement.y;
     point = {
-        .x = (placement.d * translatedX - placement.b * translatedY) / determinant,
-        .y = (-placement.c * translatedX + placement.a * translatedY) / determinant,
+        .x = std::fma(placement.d, translatedX, -(placement.b * translatedY)) / determinant,
+        .y = std::fma(-placement.c, translatedX, placement.a * translatedY) / determinant,
     };
     if (!placement.residuals.empty()) {
         for (int i = 0; i < 2; ++i) {
             const auto offset = localResidual(placement, point.x, point.y, hint);
-            point = {(placement.d * (translatedX - offset.x) - placement.b * (translatedY - offset.y)) / determinant,
-                     (placement.a * (translatedY - offset.y) - placement.c * (translatedX - offset.x)) / determinant};
+            const float u = translatedX - offset.x;
+            const float v = translatedY - offset.y;
+            point = {std::fma(placement.d, u, -(placement.b * v)) / determinant,
+                     std::fma(placement.a, v, -(placement.c * u)) / determinant};
         }
     }
     return std::isfinite(point.x) && std::isfinite(point.y);
@@ -937,7 +951,7 @@ std::vector<MosaicPlacement> automaticPlacements(
                                              referenceImage.width, referenceImage.height}) < 32;
                 // Cylindrical resampling changes the local shape of stars. Prefer the
                 // configured direction when its star geometry is verified.
-                const bool preferredCylinder = layoutNeighbor && attempt == 0 && options.projection == MosaicProjection::Cylindrical;
+                const bool preferredCylinder = layoutNeighbor && attempt == 0 && options.projection != MosaicProjection::Planar;
                 if (!preferredCylinder && ((!small && correlation < 0.25) || correlation <= bestCorrelation)) continue;
                 bestCorrelation = correlation;
                 bestRelative = fullTransform;
@@ -1359,21 +1373,27 @@ ImageBuffer emptyLike(const ImageBuffer& source, std::uint32_t width, std::uint3
     return output;
 }
 
-float sampleBilinearClamped(const ImageBuffer& image, float x, float y, std::uint16_t channel) {
-    const float clampedX = std::clamp(x, 0.0F, static_cast<float>(image.width - 1));
-    const float clampedY = std::clamp(y, 0.0F, static_cast<float>(image.height - 1));
-    const auto x0 = static_cast<std::uint32_t>(std::floor(clampedX));
-    const auto y0 = static_cast<std::uint32_t>(std::floor(clampedY));
-    const auto x1 = std::min<std::uint32_t>(x0 + 1, image.width - 1);
-    const auto y1 = std::min<std::uint32_t>(y0 + 1, image.height - 1);
-    const float tx = clampedX - static_cast<float>(x0);
-    const float ty = clampedY - static_cast<float>(y0);
-    const auto offset = [&](std::uint32_t sampleX, std::uint32_t sampleY) {
-        return (static_cast<std::size_t>(sampleY) * image.width + sampleX) * image.channels + channel;
-    };
-    const float top = image.pixels[offset(x0, y0)] * (1.0F - tx) + image.pixels[offset(x1, y0)] * tx;
-    const float bottom = image.pixels[offset(x0, y1)] * (1.0F - tx) + image.pixels[offset(x1, y1)] * tx;
-    return top * (1.0F - ty) + bottom * ty;
+// Reconstruct all color channels with one clamped neighborhood. The detail
+// plane already has the final coverage, so the pyramid never adds to alpha.
+bool reconstructPixel(const ImageBuffer& image, float x, float y, float* detail) {
+    x = std::clamp(x, 0.0F, static_cast<float>(image.width - 1));
+    y = std::clamp(y, 0.0F, static_cast<float>(image.height - 1));
+    const auto x0 = static_cast<std::uint32_t>(x);
+    const auto y0 = static_cast<std::uint32_t>(y);
+    const float tx = x - static_cast<float>(x0), ty = y - static_cast<float>(y0);
+    const auto stride = static_cast<std::size_t>(image.width) * image.channels;
+    const auto* upper = image.pixels.data() + y0 * stride + std::size_t(x0) * image.channels;
+    const auto* lower = y0 + 1 < image.height ? upper + stride : upper;
+    const auto next = x0 + 1 < image.width ? image.channels : 0;
+    for (unsigned c = 0; c < image.channels; ++c) {
+        if (c == 3) continue;
+        const float top = std::fma(upper[c], 1.0F - tx, upper[next + c] * tx);
+        const float bottom = std::fma(lower[c], 1.0F - tx, lower[next + c] * tx);
+        const double value = double(detail[c]) + std::fma(top, 1.0F - ty, bottom * ty);
+        if (!representableFloat(value)) return false;
+        detail[c] = static_cast<float>(value);
+    }
+    return true;
 }
 
 ImageBuffer gaussianDownsample(const ImageBuffer& image, const ExposureCorrection* correction,
@@ -1661,21 +1681,12 @@ MosaicResult composeMultiband(const std::vector<ImageBuffer>& images, std::vecto
             const float scaleX = static_cast<float>(reconstructed.width) / static_cast<float>(detail.width);
             const float scaleY = static_cast<float>(reconstructed.height) / static_cast<float>(detail.height);
             const bool valid = blendRows(0, detail.height, detail.width, [&](int y) {
-                const float sourceY = (static_cast<float>(y) + 0.5F) * scaleY - 0.5F;
+                const float sourceY = std::fma(static_cast<float>(y) + 0.5F, scaleY, -0.5F);
                 for (std::uint32_t x = 0; x < detail.width; ++x) {
-                    const float sourceX = (static_cast<float>(x) + 0.5F) * scaleX - 0.5F;
+                    const float sourceX = std::fma(static_cast<float>(x) + 0.5F, scaleX, -0.5F);
                     const auto offset = (static_cast<std::size_t>(y) * detail.width + x) * detail.channels;
-                    for (std::uint16_t channel = 0; channel < detail.channels; ++channel) {
-                        if (!hasAlpha(detail) || channel != 3) {
-                            const double reconstructedValue =
-                                static_cast<double>(detail.pixels[offset + channel]) +
-                                sampleBilinearClamped(reconstructed, sourceX, sourceY, channel);
-                            if (!representableFloat(reconstructedValue)) {
-                                return false;
-                            }
-                            detail.pixels[offset + channel] = static_cast<float>(reconstructedValue);
-                        }
-                    }
+                    if (!reconstructPixel(reconstructed, sourceX, sourceY, detail.pixels.data() + offset))
+                        return false;
                 }
                 return true;
             }, [](std::uint32_t) {});
@@ -2412,14 +2423,16 @@ MosaicResult MosaicBuilder::stitchHorizontal(const std::vector<ImageBuffer>& ima
         progress.report(MosaicProgressStage::Projecting, 0.14, images.empty() ? 0 : 1);
         std::vector<ImageBuffer> projectedImages;
         const std::vector<ImageBuffer>* sourceImages = &images;
-        if (options.projection == MosaicProjection::Cylindrical) {
+        if (options.projection != MosaicProjection::Planar) {
+            const auto warp = options.projection == MosaicProjection::CylindricalPrecise
+                ? cylindricalWarp<double> : cylindricalWarp<float>;
             projectedImages.reserve(images.size());
             for (std::size_t index = 0; index < images.size(); ++index) {
                 const double start = 0.14 + 0.10 * static_cast<double>(index) /
                     static_cast<double>(images.size());
                 const double end = 0.14 + 0.10 * static_cast<double>(index + 1) /
                     static_cast<double>(images.size());
-                projectedImages.push_back(cylindricalWarp(images[index], progress, index + 1, start, end));
+                projectedImages.push_back(warp(images[index], progress, index + 1, start, end));
             }
             sourceImages = &projectedImages;
         } else {

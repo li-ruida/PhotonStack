@@ -194,7 +194,7 @@ void printUsage() {
               << "  photonstack star-layers split --input developed.tiff --starless starless.tiff --output-dir <new-directory>\n"
               << "  photonstack star-layers render --layers <directory> --output-dir <new-directory> "
                  "[--stars-ev 0] [--nebula-ev 0] [--nebula-gamma 1] [--stars-saturation 1] [--nebula-saturation 1]\n"
-              << "  photonstack mosaic --output <image> [--overlap-pixels 0] [--projection planar|cylindrical] "
+              << "  photonstack mosaic --output <image> [--overlap-pixels 0] [--projection planar|cylindrical|cylindrical-precise] "
                  "[--layout horizontal|grid] [--columns 2] [--alignment manual|auto|wcs] "
                  "[--blend average|feather|multiband] [--exposure-match on|off] [--background-match adaptive|constant] [--seam-diagnostics on|off] [--preview-width 1200] "
                  "[--alignment-width 2304] <image>...\n"

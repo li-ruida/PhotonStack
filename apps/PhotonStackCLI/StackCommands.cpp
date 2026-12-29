@@ -161,13 +161,15 @@ int buildMosaic(const Arguments& args) {
         } else if (arg == "--overlap-pixels") {
             options.overlapPixels = option.integer("a non-negative integer");
         } else if (arg == "--projection") {
-            const auto projection = option.value("planar or cylindrical");
+            const auto projection = option.value("planar, cylindrical or cylindrical-precise");
             if (projection == "planar") {
                 options.projection = photonstack::MosaicProjection::Planar;
             } else if (projection == "cylindrical") {
                 options.projection = photonstack::MosaicProjection::Cylindrical;
+            } else if (projection == "cylindrical-precise") {
+                options.projection = photonstack::MosaicProjection::CylindricalPrecise;
             } else {
-                printError("ArgumentInvalid", "--projection must be planar or cylindrical");
+                printError("ArgumentInvalid", "--projection must be planar, cylindrical or cylindrical-precise");
                 return 1;
             }
         } else if (arg == "--layout") {

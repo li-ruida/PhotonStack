@@ -1,9 +1,11 @@
-"""Recover external lights using recorded content identities, without directory scans."""
+"""Recover external lights and mosaic panels without discovering new files."""
 from copy import deepcopy
+import json
 import os
 from pathlib import Path
 import re
 
+from journal import unique_keys
 from project_files import asset_identity, hash_file, reference
 from worker import quoted
 
@@ -12,14 +14,71 @@ def key(value):
     return asset_identity(value)
 
 
+def _frames(folder):
+    frames = folder.get("frames") if isinstance(folder, dict) else None
+    if not isinstance(frames, list) or not all(isinstance(frame, str) for frame in frames):
+        raise ValueError("拼接面板的原片清单无效。")
+    return frames
+
+
+def _selections(data):
+    # Swift freezes folder membership in a JSON string inside the edit or
+    # artifact parameters. A historical selection can differ from today's.
+    for node in (*data.get("editGraph", {}).get("operations", []), *data.get("artifacts", [])):
+        params = node.get("parameters", {})
+        if "panelSources" in params:
+            folders = json.loads(params["panelSources"], object_pairs_hook=unique_keys)
+            if not isinstance(folders, dict):
+                raise ValueError("工程拼接记录的原片清单无效。")
+            yield params, folders
+
+
+def mosaic_rows(params):
+    rows = json.loads(params["mosaicInputsV1"], object_pairs_hook=unique_keys)
+    if not isinstance(rows, list) or not rows or not all(
+        isinstance(row, dict) and isinstance(row.get("path"), str)
+        and isinstance(row.get("sha256"), str) and re.fullmatch("[0-9a-f]{64}", row["sha256"])
+        for row in rows
+    ):
+        raise ValueError("拼接记录的面板路径或摘要无效。")
+    return rows
+
+
+def _mosaic_records(data):
+    for item in data.get("artifacts", []):
+        params = item.get("parameters", {})
+        if "mosaicInputsV1" in params:
+            yield params, mosaic_rows(params)
+
+
+def panel_frames(data):
+    for asset in data["assets"]:
+        if asset.get("mosaicFolder") is not None:
+            yield from _frames(asset["mosaicFolder"])
+    for _, folders in _selections(data):
+        for folder in folders.values():
+            yield from _frames(folder)
+    for _, rows in _mosaic_records(data):
+        yield from (row["path"] for row in rows)
+
+
 def evidence(data, report=None):
     # A newer measurement supersedes an older digest even if the newer
     # measurement omitted it. Match the native recoverySourceDigests rule.
     sources = {key(a["originalURL"]): a.get("recoverySHA256") for a in data["assets"]}
-    if not report:
-        report = (data.get("deepSkySettings") or {}).get("lastReport") or {}
-    for frame in report.get("frames", []):
-        sources[key(frame["input"])] = frame.get("sha256")
+    # A path reused for different captures cannot identify a unique panel.
+    historical = {}
+    for _, rows in _mosaic_records(data):
+        for row in rows:
+            path = key(row["path"])
+            if historical.setdefault(path, row["sha256"]) != row["sha256"]:
+                historical[path] = None
+    for path, digest in historical.items():
+        if not sources.get(path):
+            sources[path] = digest
+    for measurement in ((data.get("deepSkySettings") or {}).get("lastReport"), report):
+        for frame in (measurement or {}).get("frames", []):
+            sources[key(frame["input"])] = frame.get("sha256")
     return {path: digest.lower() for path, digest in sources.items()
             if digest and re.fullmatch(r"[0-9a-fA-F]{64}", digest)}
 
@@ -57,28 +116,59 @@ def folder_matches(lights, hashes, folder):
 def relocate(data, mapping, hashes, kinds):
     """Rebind exact references in one pass. Keep the old snapshot on any conflict."""
     state = deepcopy(data)
-    replacements, occupied = {}, set()
+    replacements, occupied = {}, {}
+
+    def relocate_frame(url):
+        original = key(url)
+        replacement = mapping.get(original)
+        if replacement and replacement.suffix[1:].lower() not in kinds:
+            raise ValueError(f"不支持的原片格式   {replacement.name}")
+        target = replacement.as_uri() if replacement else url
+        identity = os.path.normcase(replacement.as_posix() if replacement else original)
+        if occupied.setdefault(identity, original) != original:
+            raise ValueError("重连会把多个素材指向同一文件")
+        return target
+
     for item in state["assets"]:
         old = reference(item["originalURL"])
         original = key(item["originalURL"])
         replacement = mapping.get(original)
+        url = relocate_frame(item["originalURL"])
         if replacement:
-            kind = kinds.get(replacement.suffix[1:].lower())
-            if not kind:
-                raise ValueError(f"不支持的原片格式   {replacement.name}")
+            kind = kinds[replacement.suffix[1:].lower()]
             replacements.update({str(old): str(replacement), old.as_posix(): str(replacement),
                                  original: str(replacement),
                                  item["originalURL"]: replacement.as_uri()})
-            item.update(originalURL=replacement.as_uri(), kind=kind)
+            item.update(originalURL=url, kind=kind)
             item.pop("metadata", None)
         if original in hashes:
             item["recoverySHA256"] = hashes[original]
         else:
             item.pop("recoverySHA256", None)
-        identity = os.path.normcase(key(item["originalURL"]))
-        if identity in occupied:
-            raise ValueError("重连会把多个素材指向同一文件")
-        occupied.add(identity)
+        if item.get("mosaicFolder") is not None:
+            frames = _frames(item["mosaicFolder"])
+            item["mosaicFolder"]["frames"] = list(map(relocate_frame, frames))
+
+    for params, folders in _selections(state):
+        changed = False
+        for group in folders.values():
+            frames = _frames(group)
+            moved = list(map(relocate_frame, frames))
+            if moved != frames:
+                group["frames"] = moved
+                changed = True
+        if changed:
+            params["panelSources"] = json.dumps(folders, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+    for params, rows in _mosaic_records(state):
+        changed = False
+        for row in rows:
+            old = key(row["path"])
+            if old in mapping and hashes.get(old) == row["sha256"]:
+                row["path"] = str(mapping[old])
+                changed = True
+        if changed:
+            params["mosaicInputsV1"] = json.dumps(rows, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
     by_input = {"input " + quoted(old): "input " + quoted(new)
                 for old, new in replacements.items() if not old.startswith("file:")}

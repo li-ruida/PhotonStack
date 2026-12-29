@@ -54,7 +54,7 @@ processing instructions. Use a project to transfer history and products.
 See [build and packaging](build.md#portable-deep-sky-desktop).
 
 In the portable client, `PhotonStack.pyw` and `project_panel.py` own the
-workspace. `editor.py`, `registration.py` and `layers.py` share the Tk
+workspace. `editor.py`, `registration.py`, `mosaic_window.py` and `layers.py` share the Tk
 task lifecycle in `tool_window.py`. Their corresponding `*_jobs.py` modules
 run without Tk and verify requests and results through `worker.py`.
 The client holds at most eight display PNGs of up to 2 MiB each, keyed by
@@ -83,6 +83,14 @@ originals by identity. `journal.py` owns revision transactions and
 `project_files.py` verifies immutable products. The legacy JSON adapter only
 copies recognized, explicitly referenced products inside the old directory.
 No desktop client implements its own pixel processing.
+
+The portable project adapter resolves native mosaic membership before it
+projects frame weights, reference and selection into the light table.
+Saving maps these positions back to their source identities. A portable
+stitch records the exact input order and SHA-256 values in its own artifact.
+Relinking updates a recorded source only when its identity agrees. A stored
+folder selection and the current contents of a folder can be different.
+The adapter never discovers additional panels while opening a project.
 
 During automatic RAW registration, a catalog match can feed the CPU warp
 directly from overlapping decoder strips. `runtime::extraRawBandWorkerFits`

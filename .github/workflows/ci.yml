@@ -15,6 +15,7 @@ jobs:
     outputs:
       fits: ${{ steps.parity.outputs.fits }}
       edits: ${{ steps.parity.outputs.edits }}
+      mosaics: ${{ steps.parity.outputs.mosaics }}
 
     steps:
       - name: Checkout
@@ -37,6 +38,7 @@ jobs:
         run: |
           python3 tests/portable/test_worker_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
           python3 tests/portable/test_edit_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
+          python3 tests/portable/test_mosaic_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
 
       - name: Swift workspace, storage and CLI integration
         shell: bash
@@ -83,6 +85,7 @@ jobs:
     outputs:
       windows_fits: ${{ steps.windows_parity.outputs.fits }}
       windows_edits: ${{ steps.windows_parity.outputs.edits }}
+      windows_mosaics: ${{ steps.windows_parity.outputs.mosaics }}
     strategy:
       fail-fast: false
       matrix:
@@ -145,6 +148,8 @@ jobs:
           python tests/portable/test_worker_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tests/portable/test_edit_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/portable/test_mosaic_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
 
   fits-parity:
     name: Compare macOS and Windows FITS and TIFF results
@@ -155,6 +160,14 @@ jobs:
         env:
           MACOS: ${{ needs.macos-build-test.outputs.fits }}
           WINDOWS: ${{ needs.cpu-worker.outputs.windows_fits }}
+        run: |
+          echo "macOS $MACOS"
+          echo "Windows $WINDOWS"
+          test -n "$MACOS" && test "$MACOS" = "$WINDOWS"
+      - name: Require identical affine, multiband and double-precision cylindrical FITS
+        env:
+          MACOS: ${{ needs.macos-build-test.outputs.mosaics }}
+          WINDOWS: ${{ needs.cpu-worker.outputs.windows_mosaics }}
         run: |
           echo "macOS $MACOS"
           echo "Windows $WINDOWS"

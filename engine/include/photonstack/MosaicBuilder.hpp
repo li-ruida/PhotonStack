@@ -18,6 +18,7 @@ namespace photonstack {
 enum class MosaicProjection {
     Planar,
     Cylindrical,
+    CylindricalPrecise,
 };
 
 enum class MosaicLayout {

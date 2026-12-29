@@ -29,7 +29,7 @@ class ProjectPanel:
         tools = ttk.Menubutton(bar, text="处理工具")
         menu = Menu(tools, tearoff=False)
         for title, action in (("单图编辑与导出", self.edit), ("编辑历史与重放", self.replay),
-                              ("批量配准", self.register), ("图层与通道", self.layers)):
+                              ("批量配准", self.register), ("面板拼接", self.mosaic), ("图层与通道", self.layers)):
             menu.add_command(label=title, command=action)
         tools.configure(menu=menu)
         tools.pack(side="left", padx=2)
@@ -92,7 +92,9 @@ class ProjectPanel:
             self.app.report = report
             self.app.refresh(keep=True)
         edits = len(project.data.get("editGraph", {}).get("operations", []))
-        self.app.status.set(f"工程已打开    ·    {edits} 步编辑    ·    {len(project.data.get('layers', []))} 个图层")
+        panels = len(project.mosaic_panels)
+        note = f"    ·    {panels} 块面板，见处理工具 → 面板拼接" if panels else ""
+        self.app.status.set(f"工程已打开    ·    {edits} 步编辑    ·    {len(project.data.get('layers', []))} 个图层{note}")
         if project.legacy_warnings:
             messagebox.showwarning("旧工程中的外部文件",
                                    f"有 {len(project.legacy_warnings)} 项仅保留路径引用，另存时不会复制。\n" +
@@ -168,7 +170,7 @@ class ProjectPanel:
         self.app.submit(lambda: self.project.relink(index, path, self.app.report), self.relinked, False)
 
     def relink_folder(self):
-        folder = filedialog.askdirectory(title="按 SHA-256 匹配亮场，只重连内容完全一致的文件",
+        folder = filedialog.askdirectory(title="按 SHA-256 匹配亮场与面板，只重连内容完全一致的文件",
                                          parent=self.app.root, mustexist=True)
         if folder:
             self.app.submit(lambda: self.project.relink_folder(folder, self.app.report), self.relinked, False)
@@ -179,7 +181,7 @@ class ProjectPanel:
         self.app.preview = self.app.preview_source = None
         self.app.draw()
         self.app.refresh(keep=True)
-        self.app.status.set(f"已重连 {count or 1} 张亮场，请重新分析。")
+        self.app.status.set(f"已重连 {count or 1} 张原片，请重新分析。")
 
     def view(self, *_):
         index = self.outputs.current()
@@ -204,6 +206,10 @@ class ProjectPanel:
     def replay(self):
         from replay_window import ReplayWindow
         self.open_tool(ReplayWindow, self.project)
+
+    def mosaic(self):
+        from mosaic_window import MosaicWindow
+        self.open_tool(MosaicWindow, self.project, self.app.report, self.relinked)
 
     def register(self):
         from registration import open_registration

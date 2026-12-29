@@ -5,6 +5,7 @@ import random
 import struct
 import sys
 import tempfile
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps/PhotonStackDesktop"))
 from worker import Worker, quoted, recipe_text
@@ -23,11 +24,42 @@ def light(path, seed):
     path.write_bytes(header + samples + bytes(-len(samples) % 2880))
 
 
+def previews(client, folder):
+    path = folder / "预览 1.fit"
+    light(path, 42)
+    assert client.capabilities["previewFitHeight"] is True
+    for width, height, expected in [(42, 64, 42), (500, 360, 96), (200, 11, 16), (96, 1, 1)]:
+        target = folder / f"preview-{width}.png"
+        client.query("preview", "--input", path, "--width", str(expected), "--output", target)
+        with patch.object(client, "query", wraps=client.query) as query:
+            for _ in range(2):
+                assert client.thumbnail(path, width, height) == target.read_bytes()
+            assert query.call_count == 1 and query.call_args[0][0] == "preview"
+    before = client.thumbnail(path, 42, 64)
+    other = folder / "替换.fit"
+    light(other, 123)
+    other.replace(path)
+    assert client.thumbnail(path, 42, 64) != before
+    with patch.dict(client.capabilities, {"previewFitHeight": False}):
+        legacy = client.thumbnail(path, 42, 65)
+    assert legacy == client.thumbnail(path, 42, 64)
+    for width in range(5, 15):
+        client.thumbnail(path, width, 64)
+    assert len(client.thumbnails) == 8
+    try:
+        client.thumbnail(path, 0, 10)
+        raise AssertionError("Invalid dimensions accepted")
+    except ValueError:
+        pass
+    assert len(client.thumbnails) == 8
+
+
 def main():
     client = Worker(sys.argv[1])
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "中文 目录"
         root.mkdir()
+        previews(client, root)
         frames = [root / f"亮场 {i}.fit" for i in range(6)]
         for i, path in enumerate(frames):
             light(path, i)

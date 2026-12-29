@@ -782,6 +782,14 @@ Compare native-size dust lanes and star wings before retaining an output.
 
 The `deep-sky` command runs the same assessment, selection and processing workflow as the desktop's **Deep Sky Assessment & Stack** window. See [Shared deep-sky workflow](deep-sky-recipe.md) for recipe import/export, diagnostics and output retention.
 
+### Bounded thumbnails
+
+`photonstack preview --input light.fit --output thumbnail.png --width 500 --fit-height 360`
+fits the width to the source aspect ratio without upscaling. Both bounds
+must be positive. The worker floors the fitted width to an integer, with a
+minimum of one pixel. Width-only requests retain their previous resizing
+behavior. Clients can check `previewFitHeight` in `capabilities --json`.
+
 ### Frame review preview
 
 `photonstack review-preview --input light.fit --output new-preview.tiff` produces an original-resolution display preview for screening. Direct CLI calls default to display-normalized FITS with Malvar interpolation. Override these settings with `--fits-debayer on|off`, `--fits-demosaic bilinear|malvar|menon|ratio|malvar-guarded`, and `--fits-cfa-gains r,g,b`. The app passes the active recipe’s FITS decoder and interpolation gains or, for camera RAW lights, the corresponding RAW decode options supported by `convert`. Changing decode settings invalidates the associated cached previews. The output is an 8-bit sRGB TIFF stretched to a target background of 0.18. Existing output files are rejected. This display image is not a scientific stacking input.

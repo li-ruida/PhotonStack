@@ -1,31 +1,16 @@
-"""Non-modal editor for reversible star layers and registered mono masters."""
-from concurrent.futures import ThreadPoolExecutor
+"""Editor for reversible star layers and registered mono masters."""
 from pathlib import Path
 import re
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, simpledialog, ttk
 from uuid import uuid4
 
 import layers_jobs as jobs
+from tool_window import ToolWindow, chooser, row
 
 
 def open_layers(parent, worker, source, on_result):
     return Layers(parent, worker, source, on_result)
-
-
-def row(parent):
-    frame = ttk.Frame(parent)
-    frame.pack(fill="x", pady=4)
-    return frame
-
-
-def chooser(parent, label, value, choose):
-    line = row(parent)
-    ttk.Label(line, text=label, width=9).pack(side="left")
-    ttk.Button(line, text="选择", width=6, command=choose).pack(side="right")
-    entry = ttk.Entry(line, textvariable=value, state="readonly")
-    entry.pack(fill="x", expand=True, padx=6)
-    value.trace_add("write", lambda *_: entry.after_idle(entry.xview_moveto, 1))
 
 
 def choose_image(parent, title, mono=False):
@@ -34,15 +19,10 @@ def choose_image(parent, title, mono=False):
     return filedialog.askopenfilename(parent=parent, title=title, filetypes=[*kinds, ("所有文件", "*")])
 
 
-class Layers(tk.Toplevel):
+class Layers(ToolWindow):
     def __init__(self, parent, worker, source, on_result):
-        super().__init__(parent)
-        self.worker, self.on_result = worker, on_result
-        self.executor = ThreadPoolExecutor(max_workers=1)
-        self.busy = False
-        self.image = self.preview_source = None
+        super().__init__(parent, worker, on_result)
         self.title("PhotonStack    /    星点分层与通道合成")
-        self.protocol("WM_DELETE_WINDOW", self.close)
         self.minsize(900, 570)
         self.output = tk.StringVar(self)
         self.status = tk.StringVar(self, "选择原图和无星图进行分层，或打开已有图层。每次另存到新目录。")
@@ -68,9 +48,7 @@ class Layers(tk.Toplevel):
         self.views = ttk.Combobox(line, state="readonly", width=22)
         self.views.pack(fill="x")
         self.views.bind("<<ComboboxSelected>>", lambda _: self.show_preview())
-        self.canvas = tk.Canvas(preview, width=465, height=350, bg="#10151d", highlightthickness=0)
-        self.canvas.pack(fill="both", expand=True)
-        self.canvas.bind("<Configure>", lambda _: self.draw())
+        self.preview_canvas(preview)
         ttk.Entry(preview, textvariable=self.saved, state="readonly").pack(fill="x", pady=(8, 0))
 
         if source and Path(source).suffix.lower() in jobs.FITS + jobs.TIFF:
@@ -355,69 +333,4 @@ class Layers(tk.Toplevel):
 
     def show_preview(self):
         path = self.preview_files[self.views.current()]
-        self.image = self.preview_source = None
-        self.draw()
-        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
-        if not self.canvas.winfo_ismapped():
-            width, height = 465, 350
-
-        def display(data):
-            self.image, self.preview_source = tk.PhotoImage(master=self, data=data), path
-            self.draw()
-
-        self.submit(lambda: self.worker.thumbnail(path, width, height), display, preview=True)
-
-    def draw(self):
-        self.canvas.delete("all")
-        center = self.canvas.winfo_width() // 2, self.canvas.winfo_height() // 2
-        if self.image:
-            self.canvas.create_image(*center, image=self.image)
-        else:
-            self.canvas.create_text(*center, text="处理完成后在此切换预览", fill="#b0bdcd")
-
-    def submit(self, job, done, preview=False):
-        if self.busy:
-            return
-        self.busy = True
-        controls = []
-
-        def lock(parent):
-            for item in parent.winfo_children():
-                if isinstance(item, (ttk.Button, ttk.Entry, ttk.Checkbutton, ttk.Treeview, ttk.Notebook)):
-                    if not item.instate(["disabled"]):
-                        controls.append(item)
-                        item.state(["disabled"])
-                lock(item)
-
-        lock(self)
-        self.progress.start()
-        if not preview:
-            self.status.set("正在处理，请稍候…")
-        future = self.executor.submit(job)
-
-        def poll():
-            if not future.done():
-                self.after(60, poll)
-                return
-            self.busy = False
-            self.progress.stop()
-            for control in controls:
-                control.state(["!disabled"])
-            try:
-                done(future.result())
-            except Exception as error:
-                label = "预览失败" if preview else "处理失败"
-                self.status.set(f"{label}    {str(error)[:180]}")
-                messagebox.showerror(label, str(error)[:1400], parent=self)
-
-        self.after(60, poll)
-
-    def close(self):
-        if self.busy:
-            messagebox.showinfo("任务进行中", "请等当前任务完成后再关闭图层窗口。", parent=self)
-        else:
-            self.destroy()
-
-    def destroy(self):
-        self.executor.shutdown(wait=not self.busy, cancel_futures=True)
-        super().destroy()
+        self.preview_path(path)

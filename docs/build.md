@@ -92,12 +92,15 @@ On macOS, after the debug build above, run
 python3.12 apps/PhotonStackDesktop/PhotonStack.pyw --worker build/debug/apps/PhotonStackCLI/photonstack
 python3.12 tests/desktop/test_workspace.py build/debug/apps/PhotonStackCLI/photonstack
 python3.12 tests/desktop/test_layers.py build/debug/apps/PhotonStackCLI/photonstack --tk
+python3.12 tests/desktop/test_editor.py build/debug/apps/PhotonStackCLI/photonstack
+python3.12 tests/desktop/test_registration.py build/debug/apps/PhotonStackCLI/photonstack --tk
 ```
 
 The first command starts the desktop. Add `--smoke-test` for discovery
 and widget creation only. The second exercises the Tk event loop with
 temporary FITS inputs and no interactive dialogs. The third checks layer
-reconstruction, channel composition and the layer tools window.
+reconstruction, channel composition and the layer tools window. The last
+two exercise editing, export approval, project history and batch registration.
 
 The desktop supports light and calibration files, thumbnail
 review, recipe exchange, preflight, analysis, stacking and processing from
@@ -114,12 +117,42 @@ locations separately. Opening an old `project.json` directory leaves it intact.
 Save a new project to import eligible local outputs. External files and
 unverified products may still require the original directory.
 
+Open **处理工具** to edit a single image, register a selection of lights,
+or work with star layers and channels. An edit can start from a selected
+light, the current preview or a separate file. Choose an unused name for
+each step. Use **FITS 原样导出** to preserve all HDUs and headers. Ordinary
+FITS editing writes a Float32 derivative and can lose WCS and BUNIT. Integer
+export of scientific values checks clipping against the current source digest.
+Stretch and develop produce a 16-bit display TIFF.
+
+Batch registration starts with the chosen reference, the analysis reference
+or the first light. Check the reference before starting. FITS is the default.
+Each run keeps individual successes and errors in `registration.json` in a
+new folder. Inspect fallback matches before using the aligned images.
+
 The layers window accepts a source and its starless counterpart or prepares
 input for an external star remover. It supports linear FITS and display TIFF
 workflows, neutral reconstruction, channel recipes and HOO, SHO, RGB and LRGB
 presets. The macOS SwiftUI app retains its full native editing interface,
 including edit graph controls unavailable in the portable UI. Other engine
 operations remain available through the [CLI](cli.md).
+
+### Portable macOS ZIP
+
+To run the same Tk workspace as on Windows, use a local build of the
+native app as the source of the worker, catalogs and notices. With Homebrew
+Python 3.12 and matching Tk installed, run from the repository root
+
+```bash
+python3.12 -m venv build/desktop-python
+build/desktop-python/bin/python -m pip install 'pyinstaller>=6.12,<7'
+build/desktop-python/bin/python tools/scripts/package-portable-macos.py --native-app build/PhotonStack.app
+```
+
+The script creates a separate ad hoc signed `PhotonStackPortable` ZIP in
+`build/`. It extracts the bundle in a temporary directory, checks its
+signature and starts it with a system-only PATH. The native app stays intact.
+This local test package has not been notarized.
 
 ### Windows desktop ZIP
 

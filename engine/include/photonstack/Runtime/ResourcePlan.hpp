@@ -50,6 +50,23 @@ inline std::size_t analysisFrameCapacity(std::uint64_t pixels, std::uint64_t ref
     return std::max<std::size_t>(1, std::min<std::size_t>({maximumAnalysisFrameWorkers, cpuLimit, byMemory}));
 }
 
+// Same-size RAW lights with precomputed star catalogs can register directly
+// from strips. Budget two full 128-byte workspaces for simultaneous dense
+// retries, plus one decoder (64) and one RGBA plane (16) for the strips.
+// Two 512-row inputs with up to 266 rows of overlap, a saved tail and a
+// 512-row CPU warp fit within that extra plane on tall frames.
+inline bool extraRawBandWorkerFits(std::uint32_t width, std::uint32_t height, std::size_t frames,
+                                   std::uint32_t sampleSide, std::uint64_t budget, std::size_t workers,
+                                   std::uint64_t matchingBytes) {
+    const auto pixels = std::uint64_t(width) * height;
+    if (workers < 3 || width < 16 || height < 3072 || pixels > (1ULL << 32)) return false;
+    constexpr auto dense = analysisScratchBytesPerPixel + 64;
+    constexpr auto bands = analysisScratchBytesPerPixel + 16;
+    const auto remaining = remainingBytes(budget, 2 * (dense - bands) * pixels);
+    return analysisFrameCapacity(pixels, pixels, frames, sampleSide, budget, 3, dense, matchingBytes) == 2 &&
+           analysisFrameCapacity(pixels, pixels, frames, sampleSide, remaining, 3, bands, matchingBytes) == 3;
+}
+
 struct StackMemoryPlan {
     // Standalone stacks can have one decode in flight beside the reference,
     // the current decode and a warp. Leave both workspaces available.

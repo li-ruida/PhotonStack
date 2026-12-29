@@ -225,7 +225,6 @@ static ImageReadResult readImpl(const std::filesystem::path& path, const ImageRe
     const bool rawInput = isRawPath(path);
     const detail::StageScope timer(rawInput ? detail::Stage::RawDecode : detail::currentStage.stage);
     const bool proxyDecode = options.maximumDecodePixelSize > 0;
-    const auto sourceGeometry = imageSourceGeometry(source.get());
     std::string rawFallbackErrorCode;
     std::string rawFallbackMessage;
     if (rawInput && !proxyDecode) {
@@ -236,6 +235,7 @@ static ImageReadResult readImpl(const std::filesystem::path& path, const ImageRe
         rawFallbackMessage = std::move(rawResult.message);
     }
 
+    const auto sourceGeometry = imageSourceGeometry(source.get());
     CGImageRef decodedImage = nullptr;
     if (proxyDecode) {
         auto decodeOptions = createTransformedImageDecodeOptions(options.maximumDecodePixelSize);

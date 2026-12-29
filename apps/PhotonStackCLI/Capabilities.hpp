@@ -33,7 +33,7 @@ inline void writeCapabilities(std::ostream& out) {
 #ifdef PHOTONSTACK_XISF_ZSTD
     out << R"(,"zstd")";
 #endif
-    out << R"(],"workerControl":)";
+    out << R"(],"previewFitHeight":true,"workerControl":)";
     if (runtime::WorkerControl::protocol.empty()) out << "null";
     else out << '"' << runtime::WorkerControl::protocol << '"';
     out << "}\n";

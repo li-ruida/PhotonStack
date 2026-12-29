@@ -4,6 +4,7 @@ import sys
 from test_worker import Worker, light
 from project import Project
 import journal
+import edit_jobs
 import layers_jobs
 
 
@@ -23,6 +24,9 @@ def main():
                   "develop.enabled": "on", "develop.stellar-balance": "off"}
         report = worker.run("stack", values, project.inputs, root / "run", "cpu", lambda _: None)
         project.add_run(report, root / "run")
+        edited = edit_jobs.submit(worker, report["master"], root / "run" / "crop.fits", "crop",
+                                  {"x": "1", "y": "2", "width": "48", "height": "32"})
+        project.add_result([edited.path], edited.label, parameters={"singleImageOperation": "crop", **edited.values})
         # A pass-through starless frame permits exact neutral reconstruction.
         layers = layers_jobs.split(worker, root / "split", report["master"], report["master"])
         project.add_result([layers.path, *layers.companions], layers.label)
@@ -34,6 +38,8 @@ def main():
         assert project.data["editGraph"]["operations"][-1]["parameters"]["source"] == "swift"
         assert {item.path.name for item in project.products.values()} >= {"stack-linear.fits", "developed.tiff"}
         files = {item.path.name: item.checked() for item in project.products.values()}
+        crop = next(a for a in project.data["artifacts"] if a.get("parameters", {}).get("singleImageOperation") == "crop")
+        assert crop["parameters"]["width"] == "48" and files["crop.fits"].is_file()
         rebuilt = layers_jobs.render(worker, root / "replay", files["layers.txt"].parent, {})
         assert rebuilt.path.read_bytes() == files["stack-linear.fits"].read_bytes()
         values = project.settings(worker.defaults)

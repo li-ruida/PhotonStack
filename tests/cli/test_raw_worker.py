@@ -198,6 +198,7 @@ def check(cli, root):
     source.write_bytes(dng())
     original = hashlib.sha256(source.read_bytes()).digest()
     info = run("inspect", source)
+    assert info["path"] == str(source)
     assert (info["format"], info["width"], info["height"]) == ("RAW", WIDTH, HEIGHT)
     assert info["metadata"]["cameraModel"] == "Synthetic"
     backend = "apple-raw" if sys.platform == "darwin" else "libraw"
@@ -221,6 +222,18 @@ def check(cli, root):
     # applies an exact gain to the decoded linear samples.
     tolerance = .02 if backend == "apple-raw" else 1e-5
     assert samples[0] > 0 and math.isclose(samples[1], samples[0] / 2, rel_tol=tolerance), samples
+    lights = [source, root / "2.dng", root / "3.dng"]
+    for copy in lights[1:]:
+        copy.write_bytes(source.read_bytes())
+    recipe, out = root / "profile.txt", root / "analysis"
+    recipe.write_text('PHOTONSTACK_DEEP_SKY_RECIPE 1\nregistration.mode "none"\n'
+                      'selection.apply "off"\nselection.measure-stars "off"\n' +
+                      ''.join(f'input {json.dumps(str(p), ensure_ascii=False)}\n' for p in lights), encoding="utf-8")
+    subprocess.check_output([cli, "deep-sky", "--recipe", recipe, "--compute-backend", "cpu",
+                             "--output-dir", out, "--analyze-only"], cwd=root)
+    stages = json.loads((out / "performance.json").read_bytes())["stages"]
+    raw = next(s for s in stages if s["name"] == "raw-decode")
+    assert raw["executed"] and raw["wallSeconds"] > 0 and raw["backend"] == "cpu" and raw["gpuSeconds"] == 0, raw
     assert hashlib.sha256(source.read_bytes()).digest() == original
     if backend == "apple-raw":
         check_stack(cli, root)

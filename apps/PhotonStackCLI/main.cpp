@@ -85,7 +85,7 @@ void printUsage() {
                  "[--raw-white-balance camera|auto|daylight|manual] [--raw-exposure-bias stops] "
                  "[--raw-temperature kelvin] [--raw-tint value] [--raw-black-value value] "
                  "[--raw-black-level camera|auto|manual] [--raw-linear on|off]\n"
-              << "  photonstack preview --input <image> --output <image> [--width 1600] "
+              << "  photonstack preview --input <image> --output <image> [--width 1600] [--fit-height pixels] "
                  "[--curve-points 0:0,0.5:0.6,1:1] [--curve-channel rgb|red|green|blue|luminance] "
                  "[--raw-white-balance camera|auto|daylight|manual] [--raw-exposure-bias stops] "
                  "[--raw-temperature kelvin] [--raw-tint value] [--raw-black-value value] "

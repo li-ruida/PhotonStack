@@ -1004,6 +1004,19 @@ static DeepSkyWorkflowResult runLights(const std::vector<fs::path>& inputs, cons
                     [&](const auto& f) { return f.native.ok && !f.reference; })))
                 prepared.emplace(registration.prepareReference(std::move(ref.image), o.stack.registration, o.stack.alignDistortion));
             const auto& referenceImage = prepared ? prepared->image() : ref.image;
+            const auto warpLimit = std::min(partialLimit,
+                resources.registrationWorkers(detail::rangeWorkerLimit, referenceImage.pixelCount()));
+            std::optional<detail::DenseRegistrationSlots> denseSlots;
+            if (regionalCandidates && regionLease && regionDecode.load() && backend == ComputeBackend::Automatic &&
+                !plan.metalRegistration() && !calibrated && pixelBytes == runtime::analysisScratchBytesPerPixel &&
+                readOptions.raw.blackLevelMode == RawBlackLevelMode::Camera &&
+                readOptions.raw.whiteBalanceMode != RawWhiteBalanceMode::Auto &&
+                runtime::extraRawBandWorkerFits(referenceImage.width, referenceImage.height, inputs.size(),
+                    o.quality.sampleSide, resources.transientBytes(), std::min({cpuLimit, warpLimit, sourceAccess.sourceWorkers}),
+                    matchingBytes) &&
+                std::all_of(result.frames.begin(), result.frames.end(), [&](const auto& f) {
+                    return !f.native.ok || (f.native.width == referenceImage.width && f.native.height == referenceImage.height);
+                })) denseSlots.emplace();
             const auto prepareAlignment = [&](std::size_t i) {
                 auto& f = result.frames[i];
                 if (!singlePass && !f.native.ok) { samples[i].errorCode = f.errorCode; return false; }
@@ -1070,6 +1083,8 @@ static DeepSkyWorkflowResult runLights(const std::vector<fs::path>& inputs, cons
                     });
                     if (stored) return measured;
                 }
+                std::unique_lock<detail::DenseRegistrationSlots> dense;
+                if (denseSlots && i != reference) dense = std::unique_lock(*denseSlots);
                 // A streaming reducer will request this exact source again.
                 // Borrow it through the solve instead of consuming its lease.
                 const bool borrow = streamSelected && i != reference && !decodedCache[i].read.image.empty();
@@ -1188,9 +1203,9 @@ static DeepSkyWorkflowResult runLights(const std::vector<fs::path>& inputs, cons
                 samples[i].medianEccentricity = f.native.medianEccentricity;
                 if (!samples[i].ok) { f.errorCode = samples[i].errorCode; f.message = samples[i].message; return; }
             };
-            const auto warpLimit = std::min(partialLimit,
-                resources.registrationWorkers(detail::rangeWorkerLimit, referenceImage.pixelCount()));
             detail::orderedAnalysisFrames(inputs.size(), prepareAlignment, [&](std::size_t i) {
+                if (denseSlots && regionDecode.load(std::memory_order_relaxed) && decodedCache[i].catalog)
+                    return std::size_t{3};
                 const auto admitted = frameCapacity(i, referenceImage.pixelCount());
                 if (warpLimit < admitted && detail::currentStage.profile)
                     detail::currentStage.profile->admissionReason = "decoded cache and registration scratch";

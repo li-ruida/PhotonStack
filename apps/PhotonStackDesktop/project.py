@@ -162,7 +162,7 @@ class Project:
         self.dirty = True
         return len(matches)
 
-    def add_result(self, files, label, kind="editedImage", recipe=None):
+    def add_result(self, files, label, kind="editedImage", recipe=None, *, parameters=None):
         paths = [Path(path).absolute() for path in files]
         if not paths:
             raise ValueError("缺少处理产物")
@@ -177,6 +177,8 @@ class Project:
                     outputURLs=[p.as_uri() for p in paths])
         if recipe:
             item.update(operationKind="stack", parameters={"recipe": recipe})
+        elif parameters is not None:
+            item["parameters"] = parameters
         elif paths[0].name in ("stars.fits", "combined.fits", "RGB.fits"):
             bundle = {"stars.fits": "star-layers", "combined.fits": "star-render",
                       "RGB.fits": "channel-compose"}[paths[0].name]

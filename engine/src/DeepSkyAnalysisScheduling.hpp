@@ -9,11 +9,23 @@
 #include <cstdint>
 #include <deque>
 #include <future>
+#include <mutex>
+#include <semaphore>
 
 namespace photonstack::detail {
 
 using runtime::analysisFrameCapacity;
 using runtime::maximumAnalysisFrameWorkers;
+
+// When a third band reader is admitted, at most two of the three tasks
+// may decode or resample a full plane. Acquire only AFTER releasing all
+// strip buffers. The ordered caller never waits while holding a slot.
+class DenseRegistrationSlots {
+    std::counting_semaphore<2> slots{2};
+public:
+    void lock() { slots.acquire(); }
+    void unlock() noexcept { slots.release(); }
+};
 
 // In a drifting wide field the endpoint frames share less sky. Favor a
 // sharp frame near the middle, but let a substantially better endpoint win.

@@ -1,4 +1,5 @@
 """UI-independent client of the installed PhotonStack worker. No image math here."""
+from collections import OrderedDict
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+
+from project_files import stamp
 
 
 def bundled_worker():
@@ -55,6 +58,7 @@ class Worker:
         self.lock = threading.Lock()
         self.process = None
         self.controlled = False
+        self.thumbnails = OrderedDict()
         self.capabilities = self.query("capabilities", "--json")
         self.schema = self.query("deep-sky", "schema")
         if (self.capabilities.get("version"), self.capabilities.get("taskVersion"),
@@ -62,10 +66,12 @@ class Worker:
             raise ValueError("Unsupported PhotonStack worker version.")
         self.defaults = {f["key"]: f["defaultValue"] for f in self.schema["fields"]}
 
-    def start(self, args, errors, control=False):
+    def start(self, args, errors, control=False, progress=False):
         env = os.environ.copy()
         for key in ("PHOTONSTACK_RAW_REVIEW", "PHOTONSTACK_PROGRESS", "PHOTONSTACK_WORKER_CONTROL"):
             env.pop(key, None)
+        if progress:
+            env["PHOTONSTACK_PROGRESS"] = "1"
         if control:
             env["PHOTONSTACK_WORKER_CONTROL"] = "stdin-v1"
         return subprocess.Popen([self.executable, *args], env=env, stdin=subprocess.PIPE if control else subprocess.DEVNULL,
@@ -85,12 +91,32 @@ class Worker:
             return json.loads(text)
 
     def thumbnail(self, source, width, height):
+        # Keep only display PNGs. Recheck the file generation even on undo.
+        # Edited images, exports and scientific data never use this cache.
+        source = Path(source).absolute()
+        key = (str(source), stamp(source.stat()), width, height)
+        with self.lock:
+            if key in self.thumbnails:
+                self.thumbnails.move_to_end(key)
+                return self.thumbnails[key]
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "preview.png"
-            info = self.query("inspect", source)
-            size = max(1, min(width, int(height * info["width"] / info["height"]), info["width"]))
-            self.query("preview", "--input", source, "--width", str(size), "--output", path)
-            return path.read_bytes()
+            if self.capabilities.get("previewFitHeight"):
+                bounds = ("--width", str(width), "--fit-height", str(height))
+            else:
+                info = self.query("inspect", source)
+                size = max(1, min(width, height * info["width"] // info["height"], info["width"]))
+                bounds = ("--width", str(size))
+            self.query("preview", "--input", source, *bounds, "--output", path)
+            data = path.read_bytes()
+        if stamp(source.stat()) != key[1]:
+            raise ValueError("预览期间图像已更改，请重新打开。")
+        if len(data) <= 2 << 20:
+            with self.lock:
+                self.thumbnails[key] = data
+                if len(self.thumbnails) > 8:
+                    self.thumbnails.popitem(last=False)
+        return data
 
     def inspect(self, path):
         return self.query("deep-sky", "--inspect-recipe", path)

@@ -53,14 +53,30 @@ identity and all pixel calculations stay in the worker. A recipe transports
 processing instructions. Use a project to transfer history and products.
 See [build and packaging](build.md#portable-deep-sky-desktop).
 
-In the portable client, `PhotonStack.pyw`, `project_panel.py` and `layers.py`
-own Tk widgets. `worker.py` and `layers_jobs.py` run the CLI and validate
-returned product sets. `project.py` maps the workspace to a project, keeping
+In the portable client, `PhotonStack.pyw` and `project_panel.py` own the
+workspace. `editor.py`, `registration.py` and `layers.py` share the Tk
+task lifecycle in `tool_window.py`. Their corresponding `*_jobs.py` modules
+run without Tk and verify requests and results through `worker.py`.
+The client holds at most eight display PNGs of up to 2 MiB each, keyed by
+path, file generation and preview bounds. Processing always reads the source.
+Single-image steps create immutable artifacts with string parameters.
+Exporting a copy keeps the current working source. The undo history switches
+between files while the tool is open. A saved project retains those products
+without inserting unsupported replay instructions into a native edit graph.
+`project.py` maps the workspace to a project, keeping
 unrecognized fields, edit graphs and native layers. `relink.py` rebinds
 originals by identity. `journal.py` owns revision transactions and
 `project_files.py` verifies immutable products. The legacy JSON adapter only
 copies recognized, explicitly referenced products inside the old directory.
 No desktop client implements its own pixel processing.
+
+During automatic RAW registration, a catalog match can feed the CPU warp
+directly from overlapping decoder strips. `runtime::extraRawBandWorkerFits`
+only admits a third reader when two full retries, one strip reader, the
+reference, matching scratch and all sampling grids fit. The admission limit
+also respects storage and worker caps. `DenseRegistrationSlots` limits any
+concurrent fallbacks to two after the strip buffers are released. The decoder
+rectangle remains 512 rows. Changing it can alter the rendered samples.
 
 CMake builds the C ABI as `photonstack_bridge` over `photonstack_engine`.
 The engine depends on `photonstack_workflow` and cannot include the bridge.

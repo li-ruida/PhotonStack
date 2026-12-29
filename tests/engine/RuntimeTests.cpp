@@ -1,6 +1,7 @@
 #include "photonstack/Core/TileLayout.hpp"
 #include "photonstack/Runtime/ComputePolicy.hpp"
 #include "../../engine/src/Compute/KernelSet.hpp"
+#include "../../engine/src/DeepSkyAnalysisScheduling.hpp"
 #include "../../engine/src/RawReviewCache.hpp"
 #include "photonstack/Runtime/FrameResources.hpp"
 #include "photonstack/Runtime/ResourcePlan.hpp"
@@ -252,6 +253,26 @@ void resourcePlanning() {
     require(analysisFrameCapacity(2, 0, 1, 1, UINT64_MAX, 8, UINT64_MAX, 2) == 1);
     require(analysisFrameCapacity(2, 0, 1, 1, UINT64_MAX, 8, 1, UINT64_MAX - 1) == 1);
     require(analysisFrameCapacity(2, 0, SIZE_MAX, 512, 1ULL << 30, 8) == 1);
+    constexpr auto pixels = 6048ULL * 4032;
+    constexpr auto match = 128ULL << 20;
+    constexpr auto shared = (64ULL << 20) + 16 * pixels + 96 * 192 * 192 * 8;
+    constexpr auto regionalBudget = shared + 3 * match + (128 * 2 + 80) * pixels;
+    require(extraRawBandWorkerFits(6048, 4032, 96, 192, regionalBudget, 3, match));
+    require(!extraRawBandWorkerFits(6048, 4032, 96, 192, regionalBudget - 1, 8, match));
+    require(!extraRawBandWorkerFits(6048, 4032, 96, 192, regionalBudget, 2, match));
+    require(!extraRawBandWorkerFits(6048, 4032, 96, 192, UINT64_MAX, 8, match));
+    require(!extraRawBandWorkerFits(6048, 4032, 96, 192, regionalBudget, 8, UINT64_MAX));
+    require(!extraRawBandWorkerFits(12096, 2016, 96, 192, regionalBudget, 8, match));
+    require(!extraRawBandWorkerFits(UINT32_MAX, UINT32_MAX, 96, 192, regionalBudget, 8, match));
+    detail::DenseRegistrationSlots slots;
+    std::atomic<unsigned> active{0};
+    detail::runWorkers(12, [&](std::size_t) {
+        const std::lock_guard hold(slots);
+        require(++active <= 2);
+        std::this_thread::yield();
+        --active;
+    });
+    require(active == 0);
 
     const auto full = StackMemoryPlan::make(1024, 64, 64, 128, true, 8, 16);
     require(full.readers == 8 && full.prefetch && full.readAhead == 512);

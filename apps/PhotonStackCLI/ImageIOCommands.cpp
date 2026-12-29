@@ -119,7 +119,7 @@ bool parseFitsValuesArgument(const Arguments& args, std::size_t& index,
 
 int inspectImage(const std::string& path) {
     const photonstack::ImageInspector inspector;
-    const auto result = inspector.inspect(path);
+    const auto result = inspector.inspect(platform::nativePath(path));
 
     if (!result.ok) {
         std::cerr << "{\n"
@@ -642,6 +642,7 @@ int previewImage(const Arguments& args) {
     std::optional<std::string> inputPath, outputPath;
     photonstack::ImageReadOptions readOptions;
     std::uint32_t width = 1600;
+    std::optional<std::uint32_t> fitHeight;
     photonstack::CurvesOptions curveOptions;
     bool applyCurve = false;
 
@@ -654,6 +655,8 @@ int previewImage(const Arguments& args) {
             outputPath = option.image();
         } else if (arg == "--width") {
             width = option.integer();
+        } else if (arg == "--fit-height") {
+            fitHeight = option.integer();
         } else if (arg == "--curve-points") {
             if (i + 1 >= args.size()) {
                 printError("ArgumentMissing", "--curve-points requires input:output pairs");
@@ -695,6 +698,23 @@ int previewImage(const Arguments& args) {
         return 1;
     }
     requireDistinctOutput(platform::nativePath(*outputPath), {platform::nativePath(*inputPath)});
+    if (fitHeight) {
+        if (!width || !*fitHeight) {
+            printError("ArgumentInvalid", "Preview bounds must be positive");
+            return 1;
+        }
+        const auto info = ImageInspector{}.inspect(platform::nativePath(*inputPath));
+        if (!info.ok) {
+            printError(info.errorCode, info.message);
+            return 1;
+        }
+        if (!info.metadata.width || !info.metadata.height) {
+            printError("ImageDimensionsInvalid", "Cannot fit a preview without source dimensions");
+            return 1;
+        }
+        const auto fit = std::uint64_t(*fitHeight) * info.metadata.width / info.metadata.height;
+        width = std::max<std::uint64_t>(1, std::min<std::uint64_t>({width, info.metadata.width, fit}));
+    }
     PhotonStackCurvePreviewRequest request = photonstack_default_curve_preview_request();
     request.width = width;
     request.rawWhiteBalanceMode = bridgeRawWhiteBalanceMode(readOptions.raw.whiteBalanceMode);

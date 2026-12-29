@@ -1,5 +1,6 @@
 #ifdef PHOTONSTACK_SYSTEM_RASTER
 #include "SystemRaster.hpp"
+#include "photonstack/StageProfile.hpp"
 #include <libraw/libraw.h>
 #include <cmath>
 #include <cstring>
@@ -53,6 +54,7 @@ InspectResult inspect(const std::filesystem::path& path, ImageFormat format) {
 }
 
 ImageReadResult decodeRaw(const std::filesystem::path& path, const RawDecodeOptions& options) {
+    const detail::StageScope timer(detail::Stage::RawDecode);
     auto raw = openRaw(path);
     if (!raw)
         return readError("ImageDecodeFailed", "LibRaw cannot identify this RAW file");
@@ -100,7 +102,11 @@ ImageReadResult decodeRaw(const std::filesystem::path& path, const RawDecodeOpti
     }
     bitmap.reset();
     raw.reset();
-    applyRawDecodeOptions(image, options);
+    // The normalized bitmap is already linear, camera-balanced and opaque.
+    if (!options.linearOutput || options.exposureBias != 0.F ||
+        options.blackLevelMode != RawBlackLevelMode::Camera ||
+        options.whiteBalanceMode != RawWhiteBalanceMode::Camera)
+        applyRawDecodeOptions(image, options);
     result.backend = ImageReadBackend::LibRaw;
     result.ok = true;
     return result;

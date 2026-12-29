@@ -1,6 +1,7 @@
 """Document actions and product selection. All archive I/O runs off the Tk thread."""
 from datetime import datetime
 from pathlib import Path
+from tkinter import Menu
 from tkinter import filedialog, messagebox, ttk
 
 import journal
@@ -21,11 +22,17 @@ class ProjectPanel:
         bar.pack(fill="x")
         for text, action in (("打开工程", self.open), ("保存版本", self.save),
                              ("另存工程", lambda: self.save(True)), ("重连单张", self.relink),
-                             ("匹配目录", self.relink_folder),
-                             ("图层与通道", self.layers)):
+                             ("匹配目录", self.relink_folder)):
             button = ttk.Button(bar, text=text, command=action)
             button.pack(side="left", padx=2)
             app.buttons.append(button)
+        tools = ttk.Menubutton(bar, text="处理工具")
+        menu = Menu(tools, tearoff=False)
+        for title, action in (("单图编辑与导出", self.edit), ("批量配准", self.register), ("图层与通道", self.layers)):
+            menu.add_command(label=title, command=action)
+        tools.configure(menu=menu)
+        tools.pack(side="left", padx=2)
+        app.buttons.append(tools)
         self.versions = ttk.Combobox(bar, state="readonly", width=22)
         self.versions.pack(side="left", padx=4)
         self.versions.bind("<<ComboboxSelected>>", self.restore)
@@ -49,7 +56,8 @@ class ProjectPanel:
                     self.versions.current(i)
                     break
         self.names = [key for key, p in self.project.products.items()
-                      if p.path.suffix.lower() in {".fits", ".fit", ".fts", ".png", ".tiff", ".tif", ".jpg", ".jpeg"}]
+                      if p.path.suffix.lower() in {".fits", ".fit", ".fts", ".png", ".tiff", ".tif",
+                                                  ".jpg", ".jpeg", ".heic", ".heif", ".hif"}]
         self.outputs["values"] = [f"{i + 1}   {self.project.products[key].path.name}"
                                   for i, key in enumerate(self.names)]
         self.outputs.set(f"查看处理产物   {len(self.names)}")
@@ -58,7 +66,7 @@ class ProjectPanel:
     def can_replace(self):
         if self.tool and self.tool.winfo_exists():
             if self.tool.busy:
-                messagebox.showinfo("PhotonStack", "请先等待图层任务完成。", parent=self.app.root)
+                messagebox.showinfo("PhotonStack", "请先等待处理任务完成。", parent=self.app.root)
                 return False
             self.tool.close()
         if self.project.dirty or self.saved != self.app.values_now():
@@ -177,23 +185,41 @@ class ProjectPanel:
         if index >= 0:
             self.app.show_preview(str(self.project.products[self.names[index]].checked()))
 
-    def layers(self):
-        from layers import open_layers
-
-        if self.tool and self.tool.winfo_exists():
-            self.tool.lift()
-            return
+    def source(self):
         selected = self.app.frames.selection()
         source = self.app.preview_source
         if not source and selected:
             source = self.app.inputs[int(selected[0])]
+        return native(source) if source else None
 
-        def result(path, label, companions=()):
-            self.project.add_result([path, *companions], label)
+    def layers(self):
+        from layers import open_layers
+        self.open_tool(open_layers, self.source())
+
+    def edit(self):
+        from editor import Editor
+        self.open_tool(Editor, self.source())
+
+    def register(self):
+        from registration import open_registration
+        if len(self.app.inputs) < 2:
+            raise ValueError("请先添加至少两张亮场。")
+        index = int(self.app.values["registration.reference"].get())
+        if index == -1 and matches_inputs(self.app.report, self.app.inputs):
+            index = self.app.report.get("referenceIndex", -1)
+        self.open_tool(open_registration, list(self.app.inputs), index)
+
+    def open_tool(self, factory, *args):
+        if self.tool and self.tool.winfo_exists():
+            self.tool.lift()
+            return
+
+        def result(path, label, companions=(), parameters=None):
+            self.project.add_result([path, *companions], label, parameters=parameters)
             self.refresh()
             self.app.status.set(f"{label}    ·    {path}")
 
-        self.tool = open_layers(self.app.root, self.app.worker, native(source) if source else None, result)
+        self.tool = factory(self.app.root, self.app.worker, *args, result)
         self.tool.transient(self.app.root)
         self.tool.grab_set()
 

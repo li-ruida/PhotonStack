@@ -63,3 +63,47 @@ import Testing
     #expect(!fm.fileExists(atPath: output.path))
     #expect(try !fm.contentsOfDirectory(atPath: root.path).contains { $0.hasPrefix(".photonstack-mask-") })
 }
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"] != nil))
+@MainActor func nativeMaskExportRegeneratesPaintedStarsWithoutPreviewCache() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("Mask-\(UUID())", isDirectory: true)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+    let cache = root.appendingPathComponent("previews")
+    let cli = try #require(ProcessInfo.processInfo.environment["PHOTONSTACK_TEST_CLI"])
+    let service = CLIProcessingService(executableURL: URL(fileURLWithPath: cli), workingDirectoryURL: root)
+    let original = root.appendingPathComponent("stars.png")
+    let preview = root.appendingPathComponent("proxy.png")
+    let reference = root.appendingPathComponent("expected.tiff")
+    let painted = root.appendingPathComponent("expected.png")
+    let output = root.appendingPathComponent("mask.png")
+    for (path, size) in [(original, 96), (preview, 48)] {
+        let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size,
+            bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0))
+        let bytes = try #require(bitmap.bitmapData)
+        memset(bytes, 0, size * bitmap.bytesPerRow)
+        memset(bytes.advanced(by: (size / 2) * (bitmap.bytesPerRow + 3)), 255, 3)
+        try #require(bitmap.representation(using: .png, properties: [:])).write(to: path)
+    }
+    let strokes = [MaskBrushStroke(mode: .reveal, points: [.init(x: 0.25, y: 0.25)], diameterFraction: 0.2)]
+    var project = PhotonStackProject(name: "Export star brush")
+    let artifact = ProcessingArtifact(kind: .mask, name: "Stars", operationKind: .starMask, outputURLs: [preview],
+        parameters: ["radius": "2", "largeRadius": "5", "brushStrokes": try LayerRenderer.encodeMaskBrushStrokes(strokes)])
+    let layer = ProcessingLayer(name: "Image", kind: .baseImage, inputURL: original, maskArtifactID: artifact.id)
+    project.appendArtifact(artifact)
+    project.appendLayer(layer)
+    let model = PhotonStackWorkspaceModel(project: project, autosaveEnabled: false,
+                                         processingService: service, previewDirectory: cache)
+    #expect(!fm.fileExists(atPath: cache.path))
+    await model.exportLayerMask(layer.id) { format in
+        #expect(format == .png)
+        return output
+    }
+    try #require(model.errorMessage == nil)
+    _ = try await service.createStarMask(input: original, output: reference, radius: 4, largeRadius: 10, minPeak: 0.02)
+    try LayerRenderer.renderMaskBrushStrokes(strokes, input: reference, output: painted)
+    #expect(try Data(contentsOf: output) == Data(contentsOf: painted))
+    #expect(model.imagePixelSize(at: output)?.width == 96)
+}

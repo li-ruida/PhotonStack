@@ -38,9 +38,9 @@ def check(root):
         error = run("stars", "mask", "--input", path, "--output", out, *options, ok=False)
         assert json.loads(error)["code"] == code and not out.exists(), error
 
+    center = 72 * w + 96
     for radius in (32, 33, 64):
         gray = mask(source, "--layered", "--radius", 2, "--large-radius", radius)
-        center = 72 * w + 96
         assert gray[center] == 65535 and gray[center + radius + 1] == 0
         assert abs(gray[center + radius] - .35 * 65535 / (radius + 1)) <= 1
         assert sum(x > 0 for x in gray) == sum(
@@ -68,6 +68,17 @@ def check(root):
     for delta, count in ((-.1, 9), (.03, 8)):
         mask(rgba, *swift, display, "--min-peak", (55987 + delta) / 65535, stars=count, large=2)
     mask(rgba, *swift, display, "--min-peak", 1, stars=1)
+
+    # These linear RGB codes distinguish both the fused and unfused paths
+    # and which channel is rounded first at the inclusive 0.75 peak cutoff.
+    edge = root / "edge.fits"
+    for codes, large in (((47636, 35373, 4544), 0), ((49805, 35039, 3965), 1), ((1444, 58902, 11982), 0)):
+        values = [0.] * (3 * samples)
+        for c, code in enumerate(codes):
+            values[c * samples + center] = code / 65535
+        write(edge, values, w, h, {"NAXIS": 3, "NAXIS3": 3})
+        gray = mask(edge, *swift, display, "--min-peak", 0, large=large)
+        assert (gray[center + 4] > 0) == bool(large)
 
     for i, (value, coverage) in enumerate(((1., 0.), (1., 1 / 65535), (.5, .25), (float("nan"), 1.))):
         at = 62 * w + 10 + i * 24

@@ -396,6 +396,7 @@ extension PhotonStackWorkspaceModel {
                 throw MaskEditingError.cannotReadMask
             }
             let generation = self.projectChangeGeneration
+            try FileManager.default.createDirectory(at: self.previewDirectory, withIntermediateDirectories: true)
             let context = FullResolutionLayerReplayContext()
             let resolved = try await self.fullResolutionInput(for: layer, context: context)
             let input = try await self.fullResolutionCompositingInput(resolved, context: context)

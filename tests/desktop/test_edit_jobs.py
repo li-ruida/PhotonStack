@@ -1,4 +1,5 @@
 """Run the desktop edit adapter against the production worker without a GUI."""
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -103,6 +104,29 @@ def scientific_values(worker, root):
         assert digest(copied.path) == digest(source) == before
 
 
+def rounding_boundaries(worker, root):
+    # Exactly representable inputs. The original arm64 results change by
+    # one or two binary32 steps if a multiply is rounded before the add.
+    source = root / "rounding.fit"
+    colors = [(464, 1082, 1101), (56, 427, 342), (1426, 1095, 146)] * 16
+    write(source, [rgb[c] / 4096 for c in range(3) for rgb in colors], extra={"NAXIS": 3, "NAXIS3": 3})
+    cases = [
+        ("curves", {"points": "0:0,0.5:0.6,1:1"}, ["0x1.5214e6p-2"]),
+        ("remove-green", {}, ["0x1.d02b42p-3", "0x1.16cccep-4", "0x1.ff2d3ap-3"]),
+    ]
+    for operation, values, expected in cases:
+        result = jobs.submit(worker, source, root / f"rounding-{operation}.fits", operation, values)
+        green = read(result.path)[1][1]
+        assert green[:len(expected)] == tuple(map(float.fromhex, expected)), (operation, green[:3])
+    # Cancellation in the inverse display mapping. Rounding the product
+    # before subtracting the offset loses the entire second sample.
+    tiny = root / "tiny.fits"
+    write(tiny, [float.fromhex("-0x1.fffdfep-1"), float.fromhex("0x1.fffffep-17")], 2, 1)
+    mapped = jobs.submit(worker, tiny, root / "tiny-result.fits", "curves",
+                         {"points": "0:0,1:0.9999847412109375"})
+    assert read(mapped.path)[1][0][1] == 2.0 ** -56
+
+
 def exports(worker, root):
     source = root / "科学母片.FITS"
     extra = b"XTENSION= 'IMAGE   '".ljust(80) + b"BITPIX  = 8".ljust(80) + b"NAXIS   = 0".ljust(80)
@@ -189,6 +213,15 @@ def failures(worker, root, source):
         rejected(worker, source, late, "crop", {})
     assert late.read_bytes() == b"other app" and digest(source) == before
     assert not list(root.glob(".photonstack-edit-*"))
+    changed = root / "内容已替换.fits"
+    write(changed, [0.125] * 48)
+    _, version = worker.thumbnail(changed, 8, 6, with_version=True)
+    info = changed.stat()
+    write(changed, [0.25] * 48)
+    os.utime(changed, ns=(info.st_atime_ns, info.st_mtime_ns))
+    stale = root / "旧预览.fits"
+    rejected(worker, changed, stale, "fits-original", {}, expected_version=version)
+    assert not stale.exists()
 
 
 if __name__ == "__main__":
@@ -197,5 +230,6 @@ if __name__ == "__main__":
         directory = Path(folder)
         frame = edits(client, directory)
         scientific_values(client, directory)
+        rounding_boundaries(client, directory)
         exports(client, directory)
         failures(client, directory, frame)

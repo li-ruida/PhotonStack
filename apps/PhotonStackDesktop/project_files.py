@@ -99,6 +99,16 @@ def hash_file(path, destination=None):
     return digest.hexdigest(), stamp(before)[1]
 
 
+def source_version(path, info=None):
+    """In-memory comparison only. Preserve the journal's portable stamp format."""
+    info = info or path.stat()
+    # Python on Windows exposes creation time as st_ctime. An in-place
+    # rewrite with restored mtime can therefore preserve the entire stamp.
+    if os.name == "nt" or info.st_ctime_ns % 1_000_000_000 == 0:
+        return hash_file(path.resolve(strict=True))
+    return stamp(info)
+
+
 @dataclass(frozen=True)
 class Product:
     path: Path

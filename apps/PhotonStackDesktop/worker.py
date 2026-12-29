@@ -8,7 +8,7 @@ import sys
 import tempfile
 import threading
 
-from project_files import stamp
+from project_files import source_version, stamp
 
 
 def bundled_worker():
@@ -90,15 +90,21 @@ class Worker:
                 raise ValueError(errors or text)
             return json.loads(text)
 
-    def thumbnail(self, source, width, height):
+    def thumbnail(self, source, width, height, *, with_version=False):
         # Keep only display PNGs. Recheck the file generation even on undo.
         # Edited images, exports and scientific data never use this cache.
         source = Path(source).absolute()
-        key = (str(source), stamp(source.stat()), width, height)
+        info = source.stat()
+        # Don't force a full-file hash for a large Windows browsing preview.
+        # Editing needs a verified version regardless of size.
+        cacheable = with_version or os.name != "nt" or info.st_size <= 4 << 20
+        version = source_version(source, info) if cacheable else stamp(info)
+        key = (str(source), version, width, height)
         with self.lock:
-            if key in self.thumbnails:
+            if cacheable and key in self.thumbnails:
                 self.thumbnails.move_to_end(key)
-                return self.thumbnails[key]
+                data = self.thumbnails[key]
+                return (data, version) if with_version else data
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "preview.png"
             if self.capabilities.get("previewFitHeight"):
@@ -109,14 +115,14 @@ class Worker:
                 bounds = ("--width", str(size))
             self.query("preview", "--input", source, *bounds, "--output", path)
             data = path.read_bytes()
-        if stamp(source.stat()) != key[1]:
+        if (source_version(source) if cacheable else stamp(source.stat())) != version:
             raise ValueError("预览期间图像已更改，请重新打开。")
-        if len(data) <= 2 << 20:
+        if cacheable and len(data) <= 2 << 20:
             with self.lock:
                 self.thumbnails[key] = data
                 if len(self.thumbnails) > 8:
                     self.thumbnails.popitem(last=False)
-        return data
+        return (data, version) if with_version else data
 
     def inspect(self, path):
         return self.query("deep-sky", "--inspect-recipe", path)

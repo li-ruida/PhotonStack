@@ -111,10 +111,12 @@ class Registration(unittest.TestCase):
         star_field(replacement)
         inputs = [self.inputs[0], replacement, self.inputs[2]]
         folder = self.root / "stale"
+        original = replacement.stat()
 
         def changed(event):
             if event[1] == 1:
                 star_field(replacement, 1, 1)
+                os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
 
         with patch.object(jobs, "ARG_BUDGET", 1), self.assertRaisesRegex(ValueError, "原片发生变化"):
             jobs.run(self.worker, inputs, 1, {0, 2}, folder, "translation", "fits", False, on_progress=changed)

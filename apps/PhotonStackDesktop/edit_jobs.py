@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 from journal import check_leaf
-from project_files import hash_file, stamp
+from project_files import hash_file, source_version
 
 FITS = (".fits", ".fit", ".fts")
 TIFF = (".tiff", ".tif")
@@ -258,7 +258,7 @@ def _publish(staged, output):
         raise ValueError("目标已存在，请另选新文件名。") from error
 
 
-def submit(worker, source, output, operation, values, approved_sha=None):
+def submit(worker, source, output, operation, values, approved_sha=None, *, expected_version=None):
     """Render privately, then publish to a new name without replacing existing files."""
     options = _options(operation, values)
     if not source or not Path(source).is_file():
@@ -289,7 +289,9 @@ def submit(worker, source, output, operation, values, approved_sha=None):
     for key, value in options.items():
         args.extend(("--" + key, value))
 
-    before = stamp(source.stat())
+    before = source_version(source)
+    if expected_version is not None and before != expected_version:
+        raise ValueError("当前文件已变化，请重新选择。")
     if fits_input and operation not in ("fits-original", "export"):
         _check_linear(worker, source)
     preflight = _preflight(worker, args, suffix, approved_sha) if scientific else None
@@ -305,7 +307,7 @@ def submit(worker, source, output, operation, values, approved_sha=None):
         if preflight and (report.get("sourceSHA") != preflight["sourceSHA"] or report.get("range") != preflight["range"]
                           or report.get("clippingApproved") is not (approved_sha is not None)):
             raise ValueError("导出结果与预检不一致。")
-        if stamp(source.stat()) != before:
+        if source_version(source) != before:
             raise ValueError("处理期间原片发生变化，请重新打开。")
         summary = _summary(operation, suffix, options, report)
         _publish(staged, output)

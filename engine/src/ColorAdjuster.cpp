@@ -190,7 +190,7 @@ ColorAdjustmentResult ColorAdjuster::suppressGreenCast(const ImageBuffer& image,
             const float red = image.pixels[offset];
             const float green = image.pixels[offset + 1];
             const float blue = image.pixels[offset + 2];
-            const float luminance = red * 0.2126F + green * 0.7152F + blue * 0.0722F;
+            const float luminance = detail::displayLuminance(red, green, blue);
             const float neutralGreen = (red + blue) * 0.5F;
             const float excess = green - neutralGreen;
             if (excess <= options.greenExcessThreshold) {
@@ -207,7 +207,7 @@ ColorAdjustmentResult ColorAdjuster::suppressGreenCast(const ImageBuffer& image,
                 continue;
             }
 
-            output.pixels[offset + 1] = std::clamp(green + (neutralGreen - green) * blend, 0.0F, 1.0F);
+            output.pixels[offset + 1] = std::clamp(std::fma(neutralGreen - green, blend, green), 0.0F, 1.0F);
             if (options.preserveLightness) {
                 const std::array<double, 3> weights{.2126, .7152, .0722};
                 std::array<double, 3> color;

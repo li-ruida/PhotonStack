@@ -137,7 +137,9 @@ ScientificDisplayBridgeResult ScientificDisplayBridge::applyCorrections(
     }
 
     const double scale = (scientificAtMaximum - scientificAtMinimum) / displaySpan;
-    const double offset = scientificAtMinimum - scale * minimumDisplay;
+    // Near zero, rounding scale * value separately can discard the
+    // entire residual. Validate and apply the same single-rounded mapping.
+    const double offset = std::fma(-scale, minimumDisplay, scientificAtMinimum);
     if (!std::isfinite(scale) || !std::isfinite(offset) || scale <= 0.0) {
         return bridgeError(
             "ImageValueMappingUnsupported",
@@ -152,7 +154,7 @@ ScientificDisplayBridgeResult ScientificDisplayBridge::applyCorrections(
         }
         const auto sampleOffset = pixel * scientificSource.channels;
         for (std::uint16_t channel = 0; channel < colorChannels; ++channel) {
-            const double expected = offset + scale * displaySource.pixels[sampleOffset + channel];
+            const double expected = std::fma(scale, double(displaySource.pixels[sampleOffset + channel]), offset);
             if (!std::isfinite(expected) ||
                 std::fabs(expected - scientificSource.pixels[sampleOffset + channel]) > mappingTolerance) {
                 return bridgeError(
@@ -174,7 +176,7 @@ ScientificDisplayBridgeResult ScientificDisplayBridge::applyCorrections(
             if (std::fabs(correctedValue - originalDisplay) <= 1.0e-7F) {
                 continue;
             }
-            const double mapped = offset + scale * correctedValue;
+            const double mapped = std::fma(scale, correctedValue, offset);
             if (!representableFloat(mapped)) {
                 return bridgeError(
                     "ImageValueInvalid", "Mapped scientific correction exceeds the Float32 range");

@@ -1041,6 +1041,8 @@ static DeepSkyWorkflowResult runLights(const std::vector<fs::path>& inputs, cons
             };
             const auto align = [&](std::size_t i) {
                 const detail::FrameActivity activity;
+                // Release the slot after every full-plane owner on early returns, too.
+                std::unique_lock<detail::DenseRegistrationSlots> dense;
                 AlignedMeasurement measured;
                 ImageReadResult decoded;
                 std::shared_ptr<const detail::RegisteredFits> native;
@@ -1083,7 +1085,6 @@ static DeepSkyWorkflowResult runLights(const std::vector<fs::path>& inputs, cons
                     });
                     if (stored) return measured;
                 }
-                std::unique_lock<detail::DenseRegistrationSlots> dense;
                 if (denseSlots && i != reference) dense = std::unique_lock(*denseSlots);
                 // A streaming reducer will request this exact source again.
                 // Borrow it through the solve instead of consuming its lease.

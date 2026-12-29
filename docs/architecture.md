@@ -59,6 +59,10 @@ task lifecycle in `tool_window.py`. Their corresponding `*_jobs.py` modules
 run without Tk and verify requests and results through `worker.py`.
 The client holds at most eight display PNGs of up to 2 MiB each, keyed by
 path, file generation and preview bounds. Processing always reads the source.
+On Windows, in-memory version checks include the file digest because the
+stat creation time can survive an in-place rewrite with a restored timestamp.
+Browsing images larger than 4 MiB on Windows skips the PNG cache to avoid a
+full file read. Edits and registration still check the source version.
 Single-image steps create immutable artifacts with string parameters.
 Exporting a copy keeps the current working source. The undo history switches
 between files while the tool is open. A saved project retains those products

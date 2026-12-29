@@ -1,5 +1,6 @@
 """Drive the desktop client against the production worker, without a window server."""
 import hashlib
+import os
 from pathlib import Path
 import random
 import struct
@@ -43,6 +44,11 @@ def previews(client, folder):
     with patch.dict(client.capabilities, {"previewFitHeight": False}):
         legacy = client.thumbnail(path, 42, 65)
     assert legacy == client.thumbnail(path, 42, 64)
+    info = path.stat()
+    light(path, 7)
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+    assert path.stat().st_size == info.st_size
+    assert client.thumbnail(path, 42, 64) != legacy
     for width in range(5, 15):
         client.thumbnail(path, width, 64)
     assert len(client.thumbnails) == 8

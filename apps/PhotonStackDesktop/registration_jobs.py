@@ -7,7 +7,7 @@ import tempfile
 from unicodedata import normalize
 
 from journal import check_leaf
-from project_files import native, stamp
+from project_files import native, source_version
 
 MODES = {"distortion": "畸变", "affine": "仿射", "similarity": "相似", "translation": "平移"}
 FORMATS = ("fits", "tiff", "png")
@@ -118,12 +118,12 @@ def run(worker, inputs, reference_index, selected, destination, mode="distortion
     reference = paths[ref]
     if not reference.is_file():
         raise ValueError(f"参考帧不存在，请重新选择或重连    {reference}")
-    identity = {ref: stamp(reference.stat())}
+    identity = {ref: source_version(reference)}
     for i in moving:
         if paths[i].is_file():
             if reference.samefile(paths[i]):
                 raise ValueError(f"第 {i + 1} 张与参考帧是同一文件，请取消勾选。")
-            identity[i] = stamp(paths[i].stat())
+            identity[i] = source_version(paths[i])
 
     destination = Path(destination)
     folder = destination.parent.resolve(strict=True) / destination.name
@@ -153,7 +153,7 @@ def run(worker, inputs, reference_index, selected, destination, mode="distortion
     # A missing or unreadable moving frame can still be an ordinary partial failure.
     successful = {item["index"] for item in results if item["ok"]}
     for i in successful | {ref}:
-        if identity.get(i) != stamp(paths[i].stat()):
+        if identity.get(i) != source_version(paths[i]):
             raise ValueError(f"配准期间第 {i + 1} 张原片发生变化，请重新处理。")
     failed = sum(not item["ok"] for item in results)
     report = dict(type="partial" if failed else "complete", command="register-batch", mode=mode, fitsValues="scientific",

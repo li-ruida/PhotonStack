@@ -4,6 +4,13 @@
 
 namespace photonstack::detail {
 
+// Fix the order of rounding at the same points on arm64 and x86-64.
+template<class T>
+inline T displayLuminance(T red, T green, T blue) {
+    const T rg = std::fma(T(.2126), red, T(.7152) * green);
+    return std::fma(T(.0722), blue, rg);
+}
+
 inline double decodeSRGB(double code) {
     return code <= .04045 ? code / 12.92 : std::pow((code + .055) / 1.055, 2.4);
 }

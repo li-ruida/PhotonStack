@@ -21,12 +21,12 @@ using raster::encodePixels;
 
 std::uint8_t floatToByte(float value) {
     const float clamped = finiteUnitValue(value);
-    return static_cast<std::uint8_t>(clamped * 255.0F + 0.5F);
+    return static_cast<std::uint8_t>(std::fma(clamped, 255.0F, 0.5F));
 }
 
 std::uint16_t floatToUInt16(float value) {
     const float clamped = finiteUnitValue(value);
-    return static_cast<std::uint16_t>(clamped * 65535.0F + 0.5F);
+    return static_cast<std::uint16_t>(std::fma(clamped, 65535.0F, 0.5F));
 }
 
 bool isRasterOutputPath(const std::filesystem::path& path) {
@@ -95,7 +95,7 @@ template<unsigned Max> class LinearSRGBCodes {
     std::array<float, Max + 1> lower_{};
     std::array<unsigned, 4097> bucket_{};
 
-    static unsigned encode(float x) { return static_cast<unsigned>(linearToSRGB(x) * Max + .5F); }
+    static unsigned encode(float x) { return static_cast<unsigned>(std::fma(linearToSRGB(x), float(Max), .5F)); }
 public:
     LinearSRGBCodes() {
         for (unsigned code = 1; code <= Max; ++code) {

@@ -21,6 +21,6 @@ inline float linearToSRGB(float value) {
     if (clamped <= 0.0031308F) {
         return clamped * 12.92F;
     }
-    return 1.055F * std::pow(clamped, 1.0F / 2.4F) - 0.055F;
+    return std::fma(1.055F, std::pow(clamped, 1.0F / 2.4F), -0.055F);
 }
 } // namespace photonstack::detail::transfer

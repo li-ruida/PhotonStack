@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "DisplayGamut.hpp"
 #include "MaskedImageSampling.hpp"
 
 namespace photonstack {
@@ -82,7 +83,11 @@ float hermiteInterpolate(float input, const CurvePoint& start, const CurvePoint&
     const float h10 = t3 - 2.0F * t2 + t;
     const float h01 = -2.0F * t3 + 3.0F * t2;
     const float h11 = t3 - t2;
-    return h00 * start.output + h10 * span * startTangent + h01 * end.output + h11 * span * endTangent;
+    // The table is shared by all samples. Preserve the original arm64
+    // evaluation order even when automatic contraction is disabled.
+    const float left = std::fma(h00, start.output, h10 * span * startTangent);
+    const float values = std::fma(h01, end.output, left);
+    return std::fma(h11 * span, endTangent, values);
 }
 
 float interpolateCurve(float value, const PreparedCurve& curve) {
@@ -110,7 +115,7 @@ float sampleCurve(float value, const PreparedCurve& curve) {
     const float fraction = scaled - static_cast<float>(lowerIndex);
     const float lower = curve.lookup[lowerIndex];
     const float upper = curve.lookup[upperIndex];
-    return lower + (upper - lower) * fraction;
+    return std::fma(upper - lower, fraction, lower);
 }
 
 std::array<float, kCurveLutResolution + 1> buildCurveLookup(const PreparedCurve& curve) {
@@ -131,10 +136,10 @@ void applyLuminanceCurve(const ImageBuffer& image, ImageBuffer& output, std::siz
     const float red = image.pixels[offset];
     const float green = image.pixels[offset + 1];
     const float blue = image.pixels[offset + 2];
-    const float luminance = std::clamp(0.2126F * red + 0.7152F * green + 0.0722F * blue, 0.0F, 1.0F);
+    const float luminance = std::clamp(detail::displayLuminance(red, green, blue), 0.0F, 1.0F);
     const float mapped = sampleCurve(luminance, curve);
     if (preserveGamut) {
-        const double center = .2126 * red + .7152 * green + .0722 * blue;
+        const double center = detail::displayLuminance<double>(red, green, blue);
         double scale = 1;
         if (center > 0)
             scale = std::min(scale, mapped / center);
@@ -142,7 +147,7 @@ void applyLuminanceCurve(const ImageBuffer& image, ImageBuffer& output, std::siz
             scale = std::min(scale, (1 - static_cast<double>(mapped)) / (1 - center));
         for (int channel = 0; channel < 3; ++channel)
             output.pixels[offset + channel] = static_cast<float>(
-                mapped + scale * (image.pixels[offset + channel] - center));
+                std::fma(scale, image.pixels[offset + channel] - center, double(mapped)));
         return;
     }
     const float ratio = luminance <= 1.0e-6F ? mapped : mapped / luminance;

@@ -33,7 +33,7 @@ class ToolWindow(tk.Toplevel):
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda _: self.draw())
 
-    def preview_path(self, path):
+    def preview_path(self, path, *, on_version=None):
         self.image = self.preview_source = None
         self.draw()
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
@@ -41,10 +41,14 @@ class ToolWindow(tk.Toplevel):
             width, height = 465, 350
 
         def display(data):
+            if on_version:
+                data, version = data
+                on_version(version)
             self.image, self.preview_source = tk.PhotoImage(master=self, data=data), path
             self.draw()
 
-        self.submit(lambda: self.worker.thumbnail(path, width, height), display, preview=True)
+        self.submit(lambda: self.worker.thumbnail(path, width, height, with_version=on_version is not None),
+                    display, preview=True)
 
     def draw(self):
         self.canvas.delete("all")

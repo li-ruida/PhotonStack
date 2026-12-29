@@ -1,4 +1,5 @@
 #include "Platform/Paths.hpp"
+#include "Platform/RasterBackend.hpp"
 #include "photonstack/FileDigest.hpp"
 #include "photonstack/ImageCodec.hpp"
 #include "photonstack/ImageInspector.hpp"
@@ -49,6 +50,13 @@ void check(const fs::path& file, const ImageBuffer& input, ImageWriteOptions opt
 }
 
 void run(const fs::path& dir) {
+    // Independently rounded sRGB values at two 16-bit code boundaries.
+    const float linear[] = {3182.F / 4096, 2733.F / 4096, 0.F, 1.F};
+    std::uint8_t codes[8]{};
+    raster::encodePixels(linear, 1, codes, ColorEncoding::Linear, ImageWriteColorSpace::SRGB, false, true);
+    require(codes[0] * 256 + codes[1] == 58631 && codes[2] * 256 + codes[3] == 54809,
+            "linear FITS to 16-bit sRGB boundary");
+
     ImageBuffer image;
     image.width = 64;
     image.height = 16;

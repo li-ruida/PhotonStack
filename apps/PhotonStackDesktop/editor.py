@@ -4,7 +4,6 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import edit_jobs as jobs
-from project_files import stamp
 from tool_window import ToolWindow, chooser, row
 
 
@@ -65,19 +64,16 @@ class Editor(ToolWindow):
             self.load(Path(source))
 
     def load(self, source):
-        self.history = [(Path(source), "原图", stamp(Path(source).stat()))]
-        self.apply.state(["!disabled"])
+        self.history = [(Path(source), "原图", None)]
         self.folder = None
         self.move(0)
 
     def move(self, index):
         if self.busy or not 0 <= index < len(self.history):
             return
-        path, _, identity = self.history[index]
+        path, name, identity = self.history[index]
         self.steps["values"] = [f"{i}    {label}    {p.name}" for i, (p, label, _) in enumerate(self.history)]
-        if not path.is_file() or stamp(path.stat()) != identity:
-            self.steps.current(self.index)
-            raise ValueError("文件已更改，请重新选择原图。")
+        self.apply.state(["disabled"])
         self.index = index
         self.steps.current(index)
         self.source.set(str(path))
@@ -88,7 +84,14 @@ class Editor(ToolWindow):
         else:
             self.update_hint()
         self.status.set(f"当前使用    {path.name}")
-        self.preview_path(path)
+
+        def verified(version):
+            if identity is not None and identity != version:
+                raise ValueError("文件已更改，请重新选择原图。")
+            self.history[index] = (path, name, version)
+            self.apply.state(["!disabled"])
+
+        self.preview_path(path, on_version=verified)
 
     def configure_fields(self, *_):
         self.operation = list(jobs.OPERATIONS)[self.tools.current()]
@@ -122,7 +125,7 @@ class Editor(ToolWindow):
         self.apply.configure(text="导出副本…" if self.operation in ("export", "fits-original") else "应用并另存…")
 
     def save(self):
-        if self.busy or self.index < 0:
+        if self.busy or self.index < 0 or self.apply.instate(["disabled"]):
             return
         path, _, identity = self.history[self.index]
         operation = self.operation
@@ -138,10 +141,8 @@ class Editor(ToolWindow):
         values = {k: v.get() for k, v in self.values.items()}
 
         def render(approval=None):
-            if stamp(path.stat()) != identity:
-                raise ValueError("当前文件已变化，请重新选择。")
             try:
-                return jobs.submit(self.worker, path, target, operation, values, approval)
+                return jobs.submit(self.worker, path, target, operation, values, approval, expected_version=identity)
             except jobs.ApprovalRequired as risk:
                 return risk
 
@@ -156,7 +157,7 @@ class Editor(ToolWindow):
             self.on_result(result.path, result.label, parameters={"singleImageOperation": operation, **result.values})
             # An export must never make a lossy copy the next editing source.
             if operation not in ("export", "fits-original"):
-                self.history[self.index + 1:] = [(target, result.label, stamp(target.stat()))]
+                self.history[self.index + 1:] = [(target, result.label, None)]
                 self.move(self.index + 1)
             self.status.set(f"{result.summary}    ·    {target}")
 

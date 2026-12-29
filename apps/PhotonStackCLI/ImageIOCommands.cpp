@@ -4,6 +4,7 @@
 #include "FitsExport.hpp"
 #include "SpectralCalibrationCommand.hpp"
 #include "photonstack/PhotonStackBridge.h"
+#include "photonstack/Platform/PathEncoding.hpp"
 #include "photonstack/FitsCodec.hpp"
 #include "photonstack/ImageInspector.hpp"
 #include "photonstack/ReviewRenderer.hpp"
@@ -455,6 +456,7 @@ int adjustRawPreviewImage(const Arguments& args) {
         return 1;
     }
 
+    requireDistinctOutput(*outputPath, {inputPath});
     const photonstack::ImageCodec codec;
     auto readResult = codec.read(*inputPath);
     checkResult(readResult);
@@ -692,6 +694,7 @@ int previewImage(const Arguments& args) {
         printError("ArgumentMissing", "preview requires --output <image>");
         return 1;
     }
+    requireDistinctOutput(platform::nativePath(*outputPath), {platform::nativePath(*inputPath)});
     PhotonStackCurvePreviewRequest request = photonstack_default_curve_preview_request();
     request.width = width;
     request.rawWhiteBalanceMode = bridgeRawWhiteBalanceMode(readOptions.raw.whiteBalanceMode);
@@ -821,6 +824,7 @@ int cropImage(const Arguments& args) {
         return 1;
     }
 
+    requireDistinctOutput(*outputPath, {inputPath});
     const photonstack::ImageCodec codec;
     const auto readResult = codec.read(*inputPath, scientificFitsReadOptions());
     checkResult(readResult);

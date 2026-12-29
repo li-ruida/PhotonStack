@@ -128,6 +128,7 @@ int calibrateImage(const Arguments& args) {
         }
     }
 
+    requireDistinctOutput(*outputPath, {lightPath, darkPath, biasPath, flatPath});
     const photonstack::ImageCodec codec;
     const auto lightRead = codec.read(*lightPath, readOptions);
     checkResult(lightRead);
@@ -293,6 +294,7 @@ int extractBackground(const Arguments& args) {
     if (explicitDegree && model != "polynomial") { printError("ArgumentInvalid", "--polynomial-degree requires the polynomial model"); return 1; }
     const bool scientificOutput = photonstack::isFitsPath(*outputPath);
     options.clampOutput = !scientificOutput;
+    requireDistinctOutput(*outputPath, {inputPath});
     const photonstack::ImageCodec codec;
     const auto readResult = codec.read(*inputPath, scientificFitsReadOptions());
     checkResult(readResult);
@@ -484,6 +486,7 @@ int normalizeImage(const Arguments& args) {
     const bool scientificOutput = photonstack::isFitsPath(*outputPath);
     options.clampOutput = !scientificOutput;
     const auto readOptions = scientificFitsReadOptions();
+    requireDistinctOutput(*outputPath, {inputPath, referencePath});
     const photonstack::ImageCodec codec;
     const auto inputRead = codec.read(*inputPath, readOptions);
     checkResult(inputRead);
@@ -653,6 +656,7 @@ int buildMasterFrame(const Arguments& args) {
         return 1;
     }
 
+    requireDistinctOutput(*outputPath, {}, inputFiles);
     const photonstack::MasterFrameBuilder builder;
     const auto result = builder.build(inputFiles, options);
     checkResult(result);

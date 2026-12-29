@@ -152,6 +152,7 @@ not output pixels. Inspect the result at native scale before accepting it.
         printError("ArgumentInvalid", "Shared-reference development requires a new output path");
         return 1;
     }
+    requireDistinctOutput(*outputPath, {inputPath, statisticsPath});
     const photonstack::ImageCodec codec;
     auto readOptions = scientificFitsReadOptions();
     readOptions.fits.debayer = true;
@@ -229,6 +230,7 @@ int stretchImage(const Arguments& args) {
         return 1;
     }
 
+    requireDistinctOutput(*outputPath, {inputPath});
     const photonstack::ImageCodec codec;
     const auto readResult = codec.read(*inputPath, scientificFitsReadOptions());
     checkResult(readResult);
@@ -309,6 +311,7 @@ int applyCurves(const Arguments& args) {
     }
 
     displayReadOptions.fits.maskNonFinitePixels = true;
+    requireDistinctOutput(*outputPath, {inputPath});
     const photonstack::ImageCodec codec;
     const auto displayRead = codec.read(*inputPath, displayReadOptions);
     checkResult(displayRead);
@@ -441,6 +444,7 @@ int applyLocalContrast(const Arguments& args) {
 
     const bool scientificOutput = photonstack::isFitsPath(*outputPath);
     options.clampOutput = !scientificOutput;
+    requireDistinctOutput(*outputPath, {inputPath});
     const photonstack::ImageCodec codec;
     const auto readResult = codec.read(*inputPath, scientificFitsReadOptions());
     checkResult(readResult);
@@ -612,6 +616,7 @@ int denoiseImage(const Arguments& args) {
 
     const bool scientificOutput = photonstack::isFitsPath(*outputPath);
     options.clampOutput = !scientificOutput;
+    requireDistinctOutput(*outputPath, {inputPath});
     const photonstack::ImageCodec codec;
     const auto readResult = codec.read(*inputPath, scientificFitsReadOptions());
     checkResult(readResult);
@@ -675,6 +680,7 @@ int psfMatchImage(const Arguments& args) {
                    "psf-match requires linear FITS input and FITS output to preserve signed samples");
         return 1;
     }
+    requireDistinctOutput(*outputPath, {inputPath});
     const photonstack::ImageCodec codec;
     const auto read = codec.read(*inputPath, scientificFitsReadOptions());
     checkResult(read);
@@ -722,6 +728,7 @@ int sharpenImage(const Arguments& args) {
 
     const bool scientificOutput = photonstack::isFitsPath(*outputPath);
     options.clampOutput = !scientificOutput;
+    requireDistinctOutput(*outputPath, {inputPath});
     const photonstack::ImageCodec codec;
     const auto readResult = codec.read(*inputPath, scientificFitsReadOptions());
     checkResult(readResult);
@@ -771,6 +778,7 @@ int deconvolveImage(const Arguments& args) {
 
     const bool scientificOutput = photonstack::isFitsPath(*outputPath);
     options.clampOutput = !scientificOutput;
+    requireDistinctOutput(*outputPath, {inputPath});
     const photonstack::ImageCodec codec;
     const auto readResult = codec.read(*inputPath, scientificFitsReadOptions());
     checkResult(readResult);
@@ -902,6 +910,7 @@ int adjustColor(const std::string& mode, const Arguments& args) {
     photonstack::ImageReadOptions displayReadOptions;
     displayReadOptions.raw.linearOutput = false;
     displayReadOptions.fits.maskNonFinitePixels = true;
+    requireDistinctOutput(*outputPath, {inputPath});
     const photonstack::ImageCodec codec;
     const auto displayRead = codec.read(*inputPath, displayReadOptions);
     checkResult(displayRead);

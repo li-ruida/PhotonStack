@@ -24,7 +24,52 @@ with tempfile.TemporaryDirectory(prefix="PhotonStack 命令 ") as folder:
     write(second, [v + 8 for v in samples], 64, 64)
     originals = first.read_bytes(), second.read_bytes()
 
+    def reject_overwrite(*args):
+        result = subprocess.run([CLI, *args], cwd=root, capture_output=True, text=True)
+        assert (first.read_bytes(), second.read_bytes()) == originals
+        assert result.returncode == 1 and json.loads(result.stderr)["code"] == "OutputConflictsWithInput", result
+
+    reject_overwrite("stack", "--output", second, first, second)
+    reject_overwrite("stack", "--output", first.name, "--input", root)
+    reject_overwrite("stack", "--output", second, "--align", "translation", "--alignment-reference", second, first)
+    reject_overwrite("mosaic", "--output", first.name, first, second)
+    reject_overwrite("drizzle", "--output", second, first, second)
+    for target in (first, second):
+        reject_overwrite("register", "--output", target, "--reference", first, "--moving", second)
+
+    alias = root / "alias.fits"
+    os.link(second, alias)
+    reject_overwrite("stack", "--output", alias, first, second)
+    assert alias.samefile(second)
+    alias.unlink()
+    try:
+        alias.symlink_to(second.name)
+    except OSError as error:
+        if getattr(error, "winerror", None) != 1314:  # Windows may require symlink privileges.
+            raise
+    else:
+        reject_overwrite("stack", "--output", alias, first, second)
+        reject_overwrite("stack", "--output", second, first, alias)
+        assert alias.is_symlink() and alias.samefile(second)
+        alias.unlink()
+
+    # A later output aliasing the reference must fail before the first write.
+    batch = ("register-batch", "--reference", first, "--output-format", "fits", "--output-dir", root)
+    ref_output = root / "aligned-light.fits"
+    moving_output = root / "aligned-light-2.fits"
+    os.link(first, moving_output)
+    reject_overwrite(*batch, first, second)
+    assert not ref_output.exists() and moving_output.samefile(first)
+    moving_output.unlink()
+    os.link(second, ref_output)
+    reject_overwrite(*batch, second)
+    assert ref_output.samefile(second)
+    ref_output.unlink()
+    result = run(*batch, first)
+    assert result["frames"] == 1 and result["items"][0]["reference"] and ref_output.is_file()
+
     output = root / "master.fits"
+    output.write_bytes(b"unrelated previous output")
     proc = subprocess.run([CLI, "stack", "--output", output, first, second],
                           env=dict(os.environ, PHOTONSTACK_PROGRESS="1"),
                           check=True, capture_output=True, text=True)

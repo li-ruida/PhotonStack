@@ -52,7 +52,9 @@ if(Python3_Interpreter_FOUND)
     "${CMAKE_CURRENT_SOURCE_DIR}/test_raw_worker.py" "$<TARGET_FILE:photonstack>")
   add_test(NAME photonstack_image_commands COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_image_commands.py" "$<TARGET_FILE:photonstack>")
-  set_tests_properties(photonstack_image_commands PROPERTIES LABELS cpu-worker)
+  add_test(NAME photonstack_output_conflicts COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_output_conflicts.py" "$<TARGET_FILE:photonstack>")
+  set_tests_properties(photonstack_image_commands photonstack_output_conflicts PROPERTIES LABELS cpu-worker)
   add_test(NAME photonstack_capabilities COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_capabilities.py" "$<TARGET_FILE:photonstack>")
   add_test(NAME photonstack_master_registration COMMAND "${Python3_EXECUTABLE}"

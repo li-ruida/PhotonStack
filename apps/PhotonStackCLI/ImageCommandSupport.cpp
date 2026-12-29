@@ -1,11 +1,33 @@
 #include "ImageCommandSupport.hpp"
 #include "CommandOutput.hpp"
 #include "photonstack/FitsCodec.hpp"
+#include "photonstack/FileDigest.hpp"
 #include "photonstack/RawCodec.hpp"
+#include "photonstack/Platform/PathEncoding.hpp"
 #include <algorithm>
 #include <cctype>
 
 namespace photonstack::cli {
+
+void requireDistinctOutput(const std::filesystem::path& output,
+                           std::initializer_list<std::optional<std::filesystem::path>> sources,
+                           std::span<const std::filesystem::path> frames) {
+    namespace fs = std::filesystem;
+    std::error_code error;
+    const auto status = fs::symlink_status(output, error);
+    if (status.type() == fs::file_type::not_found) return;
+    if (error) throw CommandError{"OutputPathInvalid", error.message()};
+    // Equivalent compares file identities, including hard links and paths
+    // reached via directory symlinks. Never assume a failed check is safe.
+    const auto check = [&](const fs::path& input) {
+        if (input.empty()) return;
+        if (input == output || fs::equivalent(input, output, error))
+            throw CommandError{"OutputConflictsWithInput", "Output would overwrite an input: " + platform::utf8Path(input)};
+        if (error) throw CommandError{"OutputPathInvalid", "Cannot verify file identity: " + error.message()};
+    };
+    for (const auto& source : sources) if (source) check(*source);
+    for (const auto& frame : frames) check(frame);
+}
 
 photonstack::ImageReadOptions scientificFitsReadOptions() {
     photonstack::ImageReadOptions options;
@@ -251,14 +273,34 @@ std::filesystem::path BatchOutputPaths::next(const std::filesystem::path& source
     const auto base = prefix_ + (stem.empty() ? "frame" : stem.string());
     auto candidate = directory_ / (base + extension_);
     const auto [entry, inserted] = nextSuffix_.try_emplace(candidate.string(), 2);
-    if (inserted) return candidate;
-
     // A real file named "light-2" can occupy a numbered slot before the
     // second "light" arrives. Also reserve generated names for later inputs.
-    auto& suffix = entry->second;
-    do {
-        candidate = directory_ / (base + "-" + std::to_string(suffix++) + extension_);
-    } while (!nextSuffix_.try_emplace(candidate.string(), 2).second);
+    if (!inserted) {
+        auto& suffix = entry->second;
+        do {
+            candidate = directory_ / (base + "-" + std::to_string(suffix++) + extension_);
+        } while (!nextSuffix_.try_emplace(candidate.string(), 2).second);
+    }
+    if (std::filesystem::symlink_status(candidate).type() == std::filesystem::file_type::not_found)
+        return candidate;
+
+    // Only a reused directory needs an identity index. Following links here
+    // also catches aliases through a symlinked parent and hard-linked frames.
+    if (!originals_) {
+        originals_.emplace();
+        const auto remember = [&](const std::filesystem::path& path) {
+            if (const auto file = regularFileVersion(path))
+                originals_->emplace(file->device, file->inode);
+            else if (std::filesystem::exists(path))
+                throw CommandError{"InputPathInvalid", "Cannot verify batch input: " + platform::utf8Path(path)};
+        };
+        if (reference_) remember(*reference_);
+        for (const auto& path : frames_) remember(path);
+    }
+    const auto file = regularFileVersion(candidate);
+    if (!file) throw CommandError{"OutputPathInvalid", "Cannot verify batch output: " + platform::utf8Path(candidate)};
+    if (originals_->contains({file->device, file->inode}))
+        throw CommandError{"OutputConflictsWithInput", "Batch output would overwrite an input: " + platform::utf8Path(candidate)};
     return candidate;
 }
 

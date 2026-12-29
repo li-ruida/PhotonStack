@@ -95,6 +95,7 @@ int registerImage(const Arguments& args) {
         printError("ArgumentMissing", "register requires --output <image>");
         return 1;
     }
+    requireDistinctOutput(*outputPath, {referencePath, movingPath});
 
     const photonstack::ImageCodec codec;
     auto readOptions = scientificFitsReadOptions();
@@ -534,16 +535,23 @@ int registerBatch(const Arguments& args) {
     } else if (outputFormat == "tif") {
         outputFormat = "tiff";
     }
-    BatchOutputPaths outputs(*outputDirectory, prefix, outputExtension);
-
-
-    auto sameFile = [](const std::filesystem::path& left, const std::filesystem::path& right) {
+    const auto sameFile = [](const std::filesystem::path& left, const std::filesystem::path& right) {
         try {
             return std::filesystem::equivalent(left, right);
         } catch (const std::exception&) {
             return left.lexically_normal() == right.lexically_normal();
         }
     };
+
+    // Reserve names in write order and reject conflicts across the entire batch
+    // before copying the reference or replacing any previous output.
+    BatchOutputPaths outputs(*outputDirectory, prefix, outputExtension, inputFiles, referencePath);
+    const auto referenceOutput = includeReference ? outputs.next(*referencePath) : std::filesystem::path{};
+    std::vector<std::filesystem::path> frameOutputs;
+    frameOutputs.reserve(inputFiles.size());
+    for (const auto& input : inputFiles) {
+        frameOutputs.push_back(sameFile(input, *referencePath) ? std::filesystem::path{} : outputs.next(input));
+    }
 
     const photonstack::ImageCodec codec;
     auto readOptions = scientificFitsReadOptions();
@@ -559,7 +567,6 @@ int registerBatch(const Arguments& args) {
     std::size_t currentStep = 0;
 
     if (includeReference) {
-        const auto referenceOutput = outputs.next(*referencePath);
         const auto writeResult = codec.write(referenceRead.image, referenceOutput);
         FrameSummary summary;
         summary.reference = true;
@@ -575,8 +582,10 @@ int registerBatch(const Arguments& args) {
         printProgressEvent("register-batch", "register-batch", "reference", static_cast<double>(currentStep) / static_cast<double>(std::max<std::size_t>(totalSteps, 1)), currentStep, totalSteps);
     }
 
-    for (const auto& inputPath : inputFiles) {
-        if (sameFile(inputPath, *referencePath)) {
+    for (std::size_t index = 0; index < inputFiles.size(); ++index) {
+        const auto& inputPath = inputFiles[index];
+        const auto& outputPath = frameOutputs[index];
+        if (outputPath.empty()) {
             ++currentStep;
             printProgressEvent("register-batch", "register-batch", "skip-reference",
                                static_cast<double>(currentStep) / static_cast<double>(std::max<std::size_t>(totalSteps, 1)),
@@ -586,7 +595,6 @@ int registerBatch(const Arguments& args) {
 
         FrameSummary summary;
         summary.input = inputPath.string();
-        const auto outputPath = outputs.next(inputPath);
         summary.output = outputPath.string();
 
         const auto movingRead = codec.read(inputPath, readOptions);
@@ -814,6 +822,7 @@ int stackImages(const Arguments& args) {
         return 1;
     }
 
+    requireDistinctOutput(*outputPath, {stackOptions.alignmentReference}, inputFiles);
     const photonstack::Stacker stacker;
     if (method == "average") {
         stackOptions.method = photonstack::StackMethod::Average;
@@ -942,6 +951,7 @@ int drizzleImages(const Arguments& args) {
         printError("InputMissing", "drizzle requires at least one input image");
         return 1;
     }
+    requireDistinctOutput(*outputPath, {}, inputFiles);
 
     options.progress = [&](const photonstack::DrizzleProgress& event) {
         const char* stage = "read";

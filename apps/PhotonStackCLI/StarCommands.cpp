@@ -148,6 +148,7 @@ int createStarMask(const Arguments& args) {
     photonstack::ImageReadOptions readOptions;
     readOptions.raw.linearOutput = false;
     readOptions.fits.maskNonFinitePixels = true;
+    requireDistinctOutput(*outputPath, {inputPath});
     const photonstack::ImageCodec codec;
     const auto readResult = codec.read(*inputPath, readOptions);
     checkResult(readResult);
@@ -229,6 +230,7 @@ int reduceStars(const Arguments& args) {
     photonstack::ImageReadOptions detectionReadOptions;
     detectionReadOptions.raw.linearOutput = false;
     detectionReadOptions.fits.maskNonFinitePixels = true;
+    requireDistinctOutput(*outputPath, {inputPath});
     const photonstack::ImageCodec codec;
     const auto detectionRead = codec.read(*inputPath, detectionReadOptions);
     checkResult(detectionRead);
@@ -301,6 +303,7 @@ int reduceComa(const Arguments& args) {
     photonstack::ImageReadOptions detectionReadOptions;
     detectionReadOptions.raw.linearOutput = false;
     detectionReadOptions.fits.maskNonFinitePixels = true;
+    requireDistinctOutput(*outputPath, {inputPath});
     const photonstack::ImageCodec codec;
     const auto detectionRead = codec.read(*inputPath, detectionReadOptions);
     checkResult(detectionRead);

@@ -3,8 +3,12 @@
 PhotonStack includes a command-line interface for automation, scripting, and
 reproducible processing workflows.
 
-The CLI is intended to be a real product surface, not just an internal debug
-tool.
+Use a distinct output path for every input image, calibration frame and
+reference. Image commands that accept an existing destination check file
+identity before processing, including hard links and symbolic links.
+Registration and cleanup batches plan all names before publishing any
+frames. Unrelated files at those destinations may still be replaced. Use
+a fresh output directory and keep it stable for the duration of a job.
 
 ## Goals
 

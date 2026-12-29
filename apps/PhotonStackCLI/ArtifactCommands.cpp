@@ -210,6 +210,7 @@ int processArtifacts(const std::string& mode, const Arguments& args) {
 
     const std::string progressCommand = "artifacts " + mode;
     printProgressEvent("artifacts", progressCommand, "read", 0.02);
+    if (mode == "remove") requireDistinctOutput(*outputPath, {inputPath});
     const photonstack::ImageCodec codec;
     const auto readResult = codec.read(*inputPath, readOptions);
     checkResult(readResult);
@@ -473,7 +474,7 @@ int cleanArtifactSequence(const Arguments& args) {
     }
 
     const auto outputExtension = outputFormat == "png" ? std::string(".png") : std::string(".tiff");
-    BatchOutputPaths outputs(*outputDirectory, prefix, outputExtension);
+    BatchOutputPaths outputs(*outputDirectory, prefix, outputExtension, inputFiles);
 
 
     auto centerX = [](const photonstack::ArtifactTrail& trail) {
@@ -790,6 +791,7 @@ int processMeteors(const std::string& mode, const Arguments& args) {
         }
     }
 
+    requireDistinctOutput(*outputPath, {inputPath, basePath, sourcePath, layerPath});
     const photonstack::ImageCodec codec;
     const photonstack::MeteorLayerComposer composer;
     photonstack::MeteorLayerResult result;
@@ -955,6 +957,7 @@ int processClouds(const std::string& mode, const Arguments& args) {
         return 1;
     }
 
+    if (removalMode) requireDistinctOutput(*outputPath, {inputPath}, temporalReferences);
     const photonstack::ImageCodec codec;
     photonstack::ImageReadOptions displayReadOptions;
     displayReadOptions.fits.maskNonFinitePixels = scientificBridge;

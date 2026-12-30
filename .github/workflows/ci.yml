@@ -126,7 +126,7 @@ jobs:
             mingw-w64-ucrt-x86_64-lcms2 mingw-w64-ucrt-x86_64-libraw
             mingw-w64-ucrt-x86_64-lz4 mingw-w64-ucrt-x86_64-zstd
       - name: Build and exercise the native worker
-        shell: ${{ runner.os == 'Windows' && 'msys2 {0}' || 'bash' }}
+        shell: ${{ matrix.os == 'windows-latest' && 'msys2 {0}' || 'bash' }}
         run: |
           set -eu
           if [[ "${RUNNER_OS}" == Windows ]]; then

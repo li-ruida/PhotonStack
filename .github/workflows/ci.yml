@@ -125,16 +125,20 @@ jobs:
             mingw-w64-ucrt-x86_64-libjpeg-turbo mingw-w64-ucrt-x86_64-libtiff
             mingw-w64-ucrt-x86_64-lcms2 mingw-w64-ucrt-x86_64-libraw
             mingw-w64-ucrt-x86_64-lz4 mingw-w64-ucrt-x86_64-zstd
-      - name: Build and exercise the native worker
-        shell: ${{ matrix.os == 'windows-latest' && 'msys2 {0}' || 'bash' }}
+      - name: Build and exercise the Linux worker
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cmake --preset worker
+          cmake --build --preset worker --parallel 4
+          ctest --preset worker
+      - name: Build and exercise the Windows worker
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
         run: |
           set -eu
-          if [[ "${RUNNER_OS}" == Windows ]]; then
-            cmake --preset worker -DPython3_EXECUTABLE="$(cygpath -m /ucrt64/bin/python.exe)"
-            cygpath -m /ucrt64 > build/worker/ucrt64.txt
-          else
-            cmake --preset worker
-          fi
+          cmake --preset worker -DPython3_EXECUTABLE="$(cygpath -m /ucrt64/bin/python.exe)"
+          cygpath -m /ucrt64 > build/worker/ucrt64.txt
           cmake --build --preset worker --parallel 4
           ctest --preset worker
       - name: Set up Windows Python with Tk

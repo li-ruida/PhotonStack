@@ -111,20 +111,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build libssl-dev libxml2-dev zlib1g-dev libpng-dev libjpeg-dev libtiff-dev liblcms2-dev libraw-dev liblz4-dev libzstd-dev
-      - name: Install Windows UCRT compiler and image libraries
-        if: runner.os == 'Windows'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-python
-            mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-libxml2
-            mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-libpng
-            mingw-w64-ucrt-x86_64-libjpeg-turbo mingw-w64-ucrt-x86_64-libtiff
-            mingw-w64-ucrt-x86_64-lcms2 mingw-w64-ucrt-x86_64-libraw
-            mingw-w64-ucrt-x86_64-lz4 mingw-w64-ucrt-x86_64-zstd
       - name: Build and exercise the Linux worker
         if: runner.os == 'Linux'
         shell: bash
@@ -132,21 +118,33 @@ jobs:
           cmake --preset worker
           cmake --build --preset worker --parallel 4
           ctest --preset worker
-      - name: Build and exercise the Windows worker
+      - name: Build and exercise the Windows worker with the runner's MSYS2
         if: runner.os == 'Windows'
-        shell: msys2 {0}
+        shell: pwsh
+        env:
+          MSYSTEM: UCRT64
+          CHERE_INVOKING: '1'
         run: |
+          $script = @'
           set -eu
+          pacman -Sy --needed --noconfirm mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,python,openssl,libxml2,zlib,libpng,libjpeg-turbo,libtiff,lcms2,libraw,lz4,zstd}
           cmake --preset worker -DPython3_EXECUTABLE="$(cygpath -m /ucrt64/bin/python.exe)"
           cygpath -m /ucrt64 > build/worker/ucrt64.txt
           cmake --build --preset worker --parallel 4
           ctest --preset worker
-      - name: Set up Windows Python with Tk
+          '@
+          & C:\msys64\usr\bin\bash.exe -lc ($script.Replace([string][char]13, ''))
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Use Windows Python with Tk from the runner tool cache
         if: runner.os == 'Windows'
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-          architecture: x64
+        shell: pwsh
+        run: |
+          $python = Get-ChildItem "$env:RUNNER_TOOL_CACHE\Python\3.12.*\x64\python.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (!$python) { throw 'No cached x64 Python 3.12' }
+          & $python.FullName -c "import tkinter, sys; print(sys.version)"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $python.DirectoryName >> $env:GITHUB_PATH
       - name: Package and smoke-test the extracted Windows desktop and worker
         if: runner.os == 'Windows'
         shell: pwsh

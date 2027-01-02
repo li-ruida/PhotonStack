@@ -4,6 +4,7 @@ from ctypes.util import find_library
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -18,8 +19,9 @@ FORMATS={'UInt8':('B',8,0),'UInt16':('H',16,32768),'UInt32':('I',32,2147483648),
 
 def compression_library(codec):
     if sys.platform == 'win32':
-        # The native worker tests use the Python and DLLs from MSYS2 UCRT64.
-        return ctypes.CDLL(str(Path(sys.executable).parent / f'lib{codec}.dll'))
+        # Native CPython and the UCRT64 fixture encoders may live in separate directories.
+        directory = Path(os.environ.get("PHOTONSTACK_TEST_CODEC_DIR", Path(sys.executable).parent))
+        return ctypes.CDLL(str(directory / f'lib{codec}.dll'))
     if sys.platform == 'darwin':
         for prefix in ('/opt/homebrew/lib','/usr/local/lib'):
             path=Path(prefix)/f'lib{codec}.dylib'

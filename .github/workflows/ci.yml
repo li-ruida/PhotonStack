@@ -112,6 +112,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Use Windows Python with Tk from the runner tool cache
+        shell: pwsh
+        run: |
+          $python = Get-ChildItem "$env:RUNNER_TOOL_CACHE\Python\3.12.*\x64\python.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (!$python) { throw 'No cached x64 Python 3.12' }
+          & $python.FullName -c "import tkinter, sys; print(sys.executable, sys.version)"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "PHOTONSTACK_CI_PYTHON=$($python.FullName)" >> $env:GITHUB_ENV
+          $python.DirectoryName >> $env:GITHUB_PATH
       - name: Build and exercise the Windows worker with the runner's MSYS2
         shell: pwsh
         env:
@@ -127,25 +137,18 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $script = @'
           set -eu
-          packages=(mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,python,openssl,libxml2,zlib,libpng,libjpeg-turbo,libtiff,lcms2,libraw,lz4,zstd})
+          packages=(mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,openssl,libxml2,zlib,libpng,libjpeg-turbo,libtiff,lcms2,libraw,lz4,zstd})
           pacman -Su --needed --noconfirm "${packages[@]}"
           pacman -Q "${packages[@]}"
-          cmake --preset worker -DPython3_EXECUTABLE="$(cygpath -m /ucrt64/bin/python.exe)"
+          # Test project paths and UNC names with the same native CPython we freeze.
+          export PHOTONSTACK_TEST_CODEC_DIR="$(cygpath -m /ucrt64/bin)"
+          cmake --preset worker -DPython3_EXECUTABLE="$(cygpath -m "$PHOTONSTACK_CI_PYTHON")"
           cygpath -m /ucrt64 > build/worker/ucrt64.txt
           cmake --build --preset worker --parallel 4
           ctest --preset worker
           '@
           & C:\msys64\usr\bin\bash.exe -lc ($script.Replace([string][char]13, ''))
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Use Windows Python with Tk from the runner tool cache
-        shell: pwsh
-        run: |
-          $python = Get-ChildItem "$env:RUNNER_TOOL_CACHE\Python\3.12.*\x64\python.exe" |
-            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
-          if (!$python) { throw 'No cached x64 Python 3.12' }
-          & $python.FullName -c "import tkinter, sys; print(sys.version)"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $python.DirectoryName >> $env:GITHUB_PATH
       - name: Package and smoke-test the extracted Windows desktop and worker
         shell: pwsh
         run: |

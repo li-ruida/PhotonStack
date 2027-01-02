@@ -1,3 +1,4 @@
+#include "ImageResizer.hpp"
 #include "photonstack/ParallelRanges.hpp"
 #include "photonstack/ImageResizer.hpp"
 
@@ -35,9 +36,7 @@ ResizeResult ImageResizer::resizeToWidth(const ImageBuffer& input, std::uint32_t
         return resizeError("ArgumentInvalid", "Target width must be greater than zero");
     }
 
-    const double targetHeightValue = std::round(
-        static_cast<double>(input.height) * static_cast<double>(targetWidth) / static_cast<double>(input.width)
-    );
+    const double targetHeightValue = detail::scaledHeight(input.width, input.height, targetWidth);
     if (!std::isfinite(targetHeightValue) || targetHeightValue > std::numeric_limits<std::uint32_t>::max()) {
         return resizeError("ImageDimensionsInvalid", "Resized image dimensions exceed the supported limit");
     }
@@ -54,7 +53,9 @@ ResizeResult ImageResizer::resizeToWidth(const ImageBuffer& input, std::uint32_t
     output.format = input.format;
     output.colorEncoding = input.colorEncoding;
     output.sourceBitsPerChannel = input.sourceBitsPerChannel;
+    std::vector<float> columns;
     try {
+        columns = detail::sourceColumns(input.width, targetWidth);
         output.pixels.assign(pixelCount * input.channels, 0.0F);
     } catch (const std::bad_alloc&) {
         return resizeError("MemoryAllocationFailed", "Unable to allocate the resized image");
@@ -62,15 +63,13 @@ ResizeResult ImageResizer::resizeToWidth(const ImageBuffer& input, std::uint32_t
         return resizeError("MemoryAllocationFailed", "Unable to allocate the resized image");
     }
 
-    const float scaleX = static_cast<float>(input.width) / static_cast<float>(targetWidth);
     const float scaleY = static_cast<float>(input.height) / static_cast<float>(targetHeight);
 
     detail::parallelRows(targetWidth, targetHeight, [&](int y) noexcept {
+        const float sourceY = detail::sourcePosition(y, scaleY);
         for (std::uint32_t x = 0; x < targetWidth; ++x) {
-            const float sourceX = (static_cast<float>(x) + 0.5F) * scaleX - 0.5F;
-            const float sourceY = (static_cast<float>(y) + 0.5F) * scaleY - 0.5F;
             const auto outputOffset = (static_cast<std::size_t>(y) * targetWidth + x) * output.channels;
-            detail::sampleBilinearPixel(input, sourceX, sourceY, true, output.pixels.data() + outputOffset);
+            detail::sampleBilinearPixel(input, columns[x], sourceY, true, output.pixels.data() + outputOffset);
         }
     });
 

@@ -1,5 +1,8 @@
+#include "ImageResizer.hpp"
 #include "Platform/Paths.hpp"
+#include "Preview/DisplayRange.hpp"
 #include "Preview/FitsThumbnail.hpp"
+#include "Preview/PlanarThumbnail.hpp"
 #include "StraightAlphaSampling.hpp"
 #include <memory>
 #include "photonstack/ScientificFitsExport.hpp"
@@ -463,60 +466,6 @@ float sampleForFits(const ImageBuffer& image, std::uint16_t channel, std::size_t
         return std::clamp(value, 0.0F, 1.0F);
     }
     return image.colorEncoding == ColorEncoding::SRGB ? srgbToLinear(value) : value;
-}
-
-struct SampleRange {
-    float minimum = std::numeric_limits<float>::max();
-    float maximum = std::numeric_limits<float>::lowest();
-    bool hasFiniteValue = false;
-};
-
-void includeInRange(SampleRange& range, float value) {
-    if (!std::isfinite(value)) {
-        return;
-    }
-    range.minimum = std::min(range.minimum, value);
-    range.maximum = std::max(range.maximum, value);
-    range.hasFiniteValue = true;
-}
-
-// Compute contiguous ranges independently, then fold them in source order.
-// The first of equal extrema (including signed zero) retains its exact bits.
-void includeChunk(SampleRange& total, std::span<const float> samples) {
-    std::array<SampleRange, 8> ranges{};
-    const auto blocks = std::clamp<std::size_t>(samples.size() / 32768, 1, ranges.size());
-    if (blocks == 1 || detail::rangeWorkerLimit == 1) {
-        for (auto v : samples) includeInRange(total, v);
-        return;
-    }
-    detail::parallelRanges(blocks, 1, [&](std::size_t begin, std::size_t end) noexcept {
-        for (auto i = begin; i < end; ++i) {
-            SampleRange range;
-            const auto last = samples.size() * (i + 1) / blocks;
-            for (auto j = samples.size() * i / blocks; j < last; ++j)
-                includeInRange(range, samples[j]);
-            ranges[i] = range;
-        }
-    });
-    for (std::size_t i = 0; i < blocks; ++i) {
-        if (!ranges[i].hasFiniteValue) continue;
-        includeInRange(total, ranges[i].minimum);
-        includeInRange(total, ranges[i].maximum);
-    }
-}
-
-float normalizeForDisplay(float value, const SampleRange& range) {
-    if (!std::isfinite(value) || !range.hasFiniteValue) {
-        return 0.0F;
-    }
-    if (range.minimum >= 0.0F && range.maximum <= 1.0F) {
-        return std::clamp(value, 0.0F, 1.0F);
-    }
-    const float span = range.maximum - range.minimum;
-    if (!(span > 0.0F) || !std::isfinite(span)) {
-        return std::clamp(value, 0.0F, 1.0F);
-    }
-    return std::clamp((value - range.minimum) / span, 0.0F, 1.0F);
 }
 
 } // namespace
@@ -1251,25 +1200,26 @@ static ImageReadResult thumbnail16(std::istream& file, const FitsHeader& header,
         low = std::min(low, value);
         high = std::max(high, value);
     }
-    const SampleRange range{float(low + zero), float(high + zero), true};
+    const preview::DisplayRange range{float(low + zero), float(high + zero), true};
     const auto sample = [&](int x, int y) {
-        return normalizeForDisplay(float(readSigned16(bytes.get() + 2 * (std::size_t(y) * w + x)) + zero), range);
+        return range.normalize(float(readSigned16(bytes.get() + 2 * (std::size_t(y) * w + x)) + zero));
     };
-    const auto height = std::max(1u, std::uint32_t(std::round(double(h) * width / w)));
+    const auto height = std::max(1u, std::uint32_t(detail::scaledHeight(w, h, width)));
     result.image.width = width;
     result.image.height = height;
     result.image.pixels.resize(result.image.sampleCount());
-    const float scaleX = float(w) / width, scaleY = float(h) / height;
+    const auto columns = detail::sourceColumns(w, width);
+    const float scaleY = float(h) / height;
 
     detail::parallelRanges(height, std::max(1u, 4096 / width), [&](std::size_t first, std::size_t last) {
         ImageBuffer tile;
         tile.width = tile.height = 2;
         tile.pixels.assign(16, 1.F);
         for (auto y = first; y < last; ++y) {
-            const float sy = (float(y) + .5F) * scaleY - .5F;
+            const float sy = detail::sourcePosition(y, scaleY);
             const int top = int(sy);
             for (unsigned x = 0; x < width; ++x) {
-                const float sx = (float(x) + .5F) * scaleX - .5F;
+                const float sx = columns[x];
                 const int left = int(sx);
                 for (int k = 0; k < 4; ++k) {
                     const int cx = left + k % 2, cy = std::min(top + k / 2, int(h) - 1);
@@ -1400,8 +1350,8 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
             trim(header.rawCards.at("BLANK").substr(10)).starts_with('\''))
             return readError("ImageHeaderInvalid", "Invalid integer FITS BLANK keyword");
     }
-    SampleRange colorRange;
-    SampleRange alphaRange;
+    preview::DisplayRange colorRange;
+    preview::DisplayRange alphaRange;
     const bool displayDomain = header.values.contains("PSCOLOR") && header.values.at("PSCOLOR") == "SRGB-DISPLAY";
     const bool normalize = !displayDomain && options.mode == FitsDecodeMode::DisplayNormalized;
     const bool directCFA = description->channels == 1 && options.debayer && header.values.contains("BAYERPAT")
@@ -1429,14 +1379,16 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
     result.image.format = directMono ? PixelFormat::Float32Gray : PixelFormat::Float32RGBA;
     result.image.colorEncoding = displayDomain ? ColorEncoding::SRGB : ColorEncoding::Linear;
     result.image.sourceBitsPerChannel = bitsPerChannelForBitpix(description->bitpix);
+    std::optional<preview::PlanarThumbnail> sampled;
+    const bool smallDisplay = thumbnail && normalize && !options.maskNonFinitePixels && !calibration &&
+        !sensorPattern && thumbnail->width > 0 && thumbnail->width <= description->width / 3 &&
+        description->width <= (1U << 22) && description->height <= (1U << 22);
     if (thumbnail) {
         thumbnail->sourceWidth = description->width;
         thumbnail->sourceHeight = description->height;
-        if (options.debayer && options.demosaic == FitsDemosaic::Bilinear && !options.maskNonFinitePixels &&
-            options.cfaInterpolationGains == std::array<float, 3>{1, 1, 1} && !calibration && !sensorPattern &&
-            thumbnail->width > 0 && thumbnail->width <= description->width / 3 &&
-            description->width <= (1U << 22) && description->height <= (1U << 22) &&
-            normalize && description->channels == 1 && description->bitpix == 16 &&
+        if (smallDisplay && options.debayer && options.demosaic == FitsDemosaic::Bilinear &&
+            options.cfaInterpolationGains == std::array<float, 3>{1, 1, 1} &&
+            description->channels == 1 && description->bitpix == 16 &&
             !blank && *bscale == 1 && (*bzero == 0 || *bzero == 32768) && dataBytes <= (128U << 20)) {
             return thumbnail16(file, header, std::move(result), thumbnail->width, int(*bzero), directCFA);
         }
@@ -1446,8 +1398,16 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
         return readError("ImageHeaderInvalid", "FITS image dimensions exceed supported memory limits");
     }
     try {
-        result.image.pixels.resize(outputSamples);
-        if (directCFA) mosaic.resize(pixelCount);
+        // The 16-bit single-plane and Bayer cases have their own path above.
+        // Scientific reads, direct gray, special color domains and validity
+        // masks still go through the complete decoder and ImageResizer.
+        if (smallDisplay && !directCFA && !directMono && description->channels != 2 &&
+            (description->channels != 1 || description->bitpix != 16)) {
+            sampled.emplace(description->width, description->height, thumbnail->width, description->channels);
+        } else {
+            result.image.pixels.resize(outputSamples);
+            if (directCFA) mosaic.resize(pixelCount);
+        }
     } catch (const std::bad_alloc&) {
         return readError("ImageAllocationFailed", "Could not allocate the decoded FITS image buffer");
     } catch (const std::length_error&) {
@@ -1464,9 +1424,11 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
                 const auto n = std::min(values.size(), pixelCount - pixel);
                 if (normalize) {
                     auto& range = channel == 3 ? alphaRange : colorRange;
-                    includeChunk(range, values.first(n));
+                    range.include(values.first(n));
                 }
-                if (directCFA || directMono) {
+                if (sampled) {
+                    sampled->capture(channel, pixel, values.first(n));
+                } else if (directCFA || directMono) {
                     auto* plane = directCFA ? mosaic.data() : result.image.pixels.data();
                     std::copy_n(values.data(), n, plane + pixel);
                 } else if (finishDuringRead && channel + 1 == description->channels) {
@@ -1493,26 +1455,38 @@ static ImageReadResult readFits(const std::filesystem::path& path, const FitsDec
         return readError("InputReadFailed", "Failed while reading the FITS data section");
     }
 
+    if (sampled) {
+        try {
+            sampled->render(result.image, [&](float sample, unsigned channel) {
+                return (channel == 3 ? alphaRange : colorRange).normalize(sample);
+            });
+        } catch (const std::bad_alloc&) {
+            return readError("ImageAllocationFailed", "Could not allocate the FITS preview");
+        }
+        result.ok = true;
+        return result;
+    }
+
     // Both dense kernels write opaque RGBA directly. The two-pixel minimum
     // guarantees a finite neighbour of each missing colour at every border.
     if (!denseMalvar && !finishDuringRead)
     detail::parallelRanges(pixelCount, 65536, [&](std::size_t first, std::size_t last) noexcept {
         for (auto p = first; p < last; ++p) {
             if (directMono) {
-                if (normalize) result.image.pixels[p] = normalizeForDisplay(result.image.pixels[p], colorRange);
+                if (normalize) result.image.pixels[p] = colorRange.normalize(result.image.pixels[p]);
                 continue;
             }
             auto* rgba = result.image.pixels.data() + 4 * p;
             if (directCFA) {
                 const bool invalid = options.maskNonFinitePixels && !std::isfinite(mosaic[p]);
                 rgba[3] = invalid ? std::numeric_limits<float>::quiet_NaN() : 1;
-                if (normalize && !invalid) mosaic[p] = normalizeForDisplay(mosaic[p], colorRange);
+                if (normalize && !invalid) mosaic[p] = colorRange.normalize(mosaic[p]);
                 continue;
             }
             bool invalid = false;
             for (unsigned c = 0; c < description->channels; ++c) {
                 invalid |= !std::isfinite(rgba[c]);
-                if (normalize) rgba[c] = normalizeForDisplay(rgba[c], c == 3 ? alphaRange : colorRange);
+                if (normalize) rgba[c] = (c == 3 ? alphaRange : colorRange).normalize(rgba[c]);
             }
             if (description->channels == 1) rgba[1] = rgba[2] = rgba[0];
             if (description->channels < 4) rgba[3] = 1;

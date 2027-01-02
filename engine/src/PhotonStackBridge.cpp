@@ -557,7 +557,9 @@ struct PhotonStackToneSession {
         signature.shadowNeutralization = options.shadowNeutralization > 0 ? 1 : 0;
         const auto stamp = regularFileVersion(input);
         if (!stamp) throw std::runtime_error("Cannot identify tone preview input");
-        if (path == input && version == *stamp && develop == developing && needsStats == stretch && (!develop || signature == key)) return;
+        const bool retain = preview::settledVersion(*stamp, preview::currentSeconds());
+        if (retain && path == input && version == *stamp && develop == developing &&
+            needsStats == stretch && (!develop || signature == key)) return;
         path.clear();
         ImageReadOptions read;
         read.fits.mode = FitsDecodeMode::Scientific;
@@ -594,7 +596,7 @@ struct PhotonStackToneSession {
         version = *stamp;
         develop = developing;
         needsStats = stretch;
-        path = input;
+        if (retain) path = input;
     }
 };
 

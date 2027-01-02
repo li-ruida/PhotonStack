@@ -7,12 +7,13 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_worker import Worker, digest, light
 import journal
 from project import Project, paths_in_list
-from project_files import asset_identity, content_digest, native, reference, stamp
+from project_files import asset_identity, content_digest, hash_file, native, reference, stamp
 from worker import quoted
 
 CLI = Path(sys.argv.pop(1)).resolve()
@@ -76,9 +77,11 @@ class Projects(unittest.TestCase):
         archived = loaded.products[a.as_posix()].checked()
         self.assertEqual(archived.parent, loaded.products[b.as_posix()].path.parent)
         self.assertEqual(digest(archived), expected)
-        # A verified, unchanged archive can be retained without rereading the full plane.
-        with patch("project_files.hash_file", side_effect=AssertionError("unexpected full read")):
+        with patch("project_files.hash_file", wraps=hash_file) as reads:
             loaded.save(moved, self.settings)
+            expected_reads = sum(os.name == "nt" or sys.platform.startswith("linux")
+                                 or p.path.stat().st_ctime_ns % 1_000_000 == 0 for p in loaded.products.values())
+            self.assertEqual(reads.call_count, expected_reads)
         self.assertEqual(len(list((moved / "Products").iterdir())), 1)
         duplicate = self.root / "副本.photonstack"
         loaded.save(duplicate, self.settings)
@@ -86,6 +89,34 @@ class Projects(unittest.TestCase):
         with self.assertRaises(ValueError):
             Project.open(moved)
         self.assertEqual(digest(Project.open(duplicate).products[a.as_posix()].path), expected)
+
+    def test_archive_reuse_with_indistinguishable_metadata(self):
+        source = self.root / "同刻度.fits"
+        light(source, 17)
+        self.project.add_result([source], "Stars")
+        self.project.save(self.package, self.settings)
+        archived = self.project.products[source.as_posix()].path
+        original = archived.read_bytes()
+        info = archived.stat()
+        for always_hash, offset in ((False, 0), (True, 1)):
+            with self.subTest(always_hash=always_hash):
+                # Hold the inode and all timestamps fixed across a same-size rewrite.
+                frozen = SimpleNamespace(st_ino=info.st_ino, st_dev=info.st_dev, st_size=info.st_size,
+                                         st_ctime_ns=1_798_889_701_632_000_000 + offset, st_mtime_ns=info.st_mtime_ns)
+                with patch("project_files.HASH_SOURCE_VERSIONS", always_hash), \
+                        patch("project_files.check_leaf", return_value=frozen):
+                    loaded = Project.open(self.package)
+                    with patch("project_files.hash_file", wraps=hash_file) as reads:
+                        loaded.save(self.package, self.settings)
+                        self.assertEqual(reads.call_count, 1)
+                    before = journal.history(self.package)
+                    light(archived, 18)
+                    self.assertEqual(archived.stat().st_size, info.st_size)
+                    with self.assertRaisesRegex(ValueError, "归档"):
+                        loaded.save(self.package, self.settings)
+                    self.assertEqual(journal.history(self.package), before)
+                    archived.write_bytes(original)
+        self.assertEqual(Project.open(self.package).snapshot.revision, 3)
 
     def test_overrides_follow_paths_and_do_not_reappear_after_clearing(self):
         self.project.save(self.package, self.settings)

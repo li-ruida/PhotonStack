@@ -116,6 +116,19 @@ def main():
         app.frames.selection_set("1")
         wait()
         assert not app.preview
+        with patch.object(app.worker, "thumbnail", side_effect=ValueError("preview failed")):
+            app.thumbnail()
+            app.frames.selection_set("2")
+            wait()
+            assert "已切换亮场" in app.status.get() and not app.preview
+            app.thumbnail()
+            try:
+                wait()
+                raise AssertionError("current preview failure was swallowed")
+            except ValueError as error:
+                assert str(error) == "preview failed" and not app.busy
+                assert errors.pop() is error
+        app.frames.selection_set("1")
         with patch.object(app.frames, "delete", side_effect=AssertionError("rebuilt frame list")):
             app.decide("reject")
             app.decide("reference")

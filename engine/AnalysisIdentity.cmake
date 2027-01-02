@@ -31,11 +31,11 @@ function(photonstack_analysis_identity target)
     Preview/FitsThumbnail Preview/CurveSource AstroDevelop AstrometricValidation BackgroundDenoiser
     BackgroundExtractor BackgroundPolynomial BackgroundRBF BackgroundSamples BackgroundSurface
     CfaDrizzle ChannelAlignment ChannelComposer ChromaticBeaconDetector CloudRemoval ColorAdjuster
-    ComaReducer CoverageCrop Curves Deconvolution DeepSkyDrizzle DeepSkyFinish DeepSkyNoiseReference
+    ComaReducer CoverageCrop Curves Deconvolution DeepSkyDrizzle DeepSkyFinish DeepSkyNoiseReference Denoise
     DisplayGamut DisplayGridReducer DrizzleStacker FitsNumericTable FrequencyCoadd GeneralizedStretch
     Histogram ImageExport IntegerExportRange LinearMatch LocalContrast MasterRegistration
     MeasuredDeconvolution MeteorBackground MeteorLayerComposer MosaicBackgroundMatch MosaicBuilder
-    MosaicDiagnostics MosaicSampling MultiscaleDenoiser NoiseReducer NonlocalDenoiser PhotonStackBridge
+    MosaicDiagnostics MosaicSampling MultiscaleDenoiser MultiscaleSupport NoiseReducer NonlocalDenoiser PhotonStackBridge
     Preview/PreviewApertures Preview/PreviewNoise Preview/PreviewSky Preview/PreviewStars
     Preview/PreviewStructure Preview/PreviewTone PsfHomogenizer PsfMeasurement ReconstructionProtection
     ReviewRenderer ScientificDisplayBridge ScientificFitsExport SensorPatternBuilder SerSequence

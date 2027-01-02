@@ -1,71 +1,69 @@
-#include <span>
-#include "photonstack/ParallelRanges.hpp"
+#include "Denoise.hpp"
 #include "photonstack/BackgroundDenoiser.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <vector>
 
 namespace photonstack {
 namespace {
-int reflect(int x, int size) {
-    if(size==1) return 0;
-    const int period=2*(size-1); x%=period; if(x<0)x+=period;
-    return x<size?x:period-x;
-}
-void smooth(std::span<float> values, unsigned w, unsigned h) {
-    std::vector<float> temp(values.size());
-    constexpr double kernel[]{1./16,4./16,6./16,4./16,1./16};
-    for(int step: {1,2,4,8}) {
-        detail::parallelRows(w, h, [&](int y) noexcept {
-            for (unsigned x = 0; x < w; ++x) {
-                double sum = 0;
-                for (int k = -2; k <= 2; ++k)
-                    sum += kernel[k + 2] * values[std::size_t(y) * w + reflect(int(x) + k * step, w)];
-                temp[std::size_t(y) * w + x] = float(sum);
+using detail::denoise::median;
+using detail::denoise::medianDeviation;
+
+// One footprint for all maxima, including clipped footprints at the border.
+const auto& peakWeights() {
+    static const auto weights = [] {
+        std::array<std::array<float, 21>, 21> table{};
+        for (int y = -10; y <= 10; ++y) {
+            for (int x = -10; x <= 10; ++x) {
+                const auto t = std::clamp((std::hypot(double(x), double(y)) - 6) / 4, 0., 1.);
+                table[y + 10][x + 10] = float(t * t * (3 - 2 * t));
             }
-        });
-        detail::parallelRows(w, h, [&](int y) noexcept {
-            for (unsigned x = 0; x < w; ++x) {
-                double sum = 0;
-                for (int k = -2; k <= 2; ++k)
-                    sum += kernel[k + 2] * temp[std::size_t(reflect(y + k * step, h)) * w + x];
-                values[std::size_t(y) * w + x] = float(sum);
-            }
-        });
-    }
+        }
+        return table;
+    }();
+    return weights;
 }
-double median(std::vector<float>& a) {
-    auto m=a.begin()+a.size()/2;std::nth_element(a.begin(),m,a.end());return *m;
-}
+
 PixelStorage protectPeaks(const ImageBuffer& image, const ImageBuffer& blend) {
     const auto w=image.width,h=image.height;
-    std::vector<double> integral((std::size_t(w)+1)*(h+1),0);
-    for(unsigned y=0;y<h;++y) {
-        double row=0;
-        for(unsigned x=0;x<w;++x) {
-            const auto p=(std::size_t(y)*w+x)*image.channels;
-            row+=.2126*image.pixels[p]+.7152*image.pixels[p+1]+.0722*image.pixels[p+2];
-            integral[(std::size_t(y)+1)*(w+1)+x+1]=row+integral[std::size_t(y)*(w+1)+x+1];
+    // The wider box uses integral rows y-6 through y+7. Retain exactly
+    // that history without changing the row or column summation order.
+    const auto pitch = std::size_t(w) + 1;
+    std::vector<double> integral(std::min<std::size_t>(14, std::size_t(h) + 1) * pitch);
+    const auto line = [&](unsigned y) { return integral.data() + (y % 14) * pitch; };
+    std::vector<float> detail(image.pixelCount()), samples;
+    unsigned built = 0;
+    for (unsigned y = 0; y < h; ++y) {
+        while (built < std::min(h, y + 7)) {
+            const auto* src = image.pixels.data() + std::size_t(built) * w * image.channels;
+            const auto* above = line(built);
+            auto* dst = line(++built);
+            double row = 0;
+            for (unsigned x = 0; x < w; ++x, src += image.channels) {
+                row += .2126 * src[0] + .7152 * src[1] + .0722 * src[2];
+                dst[x+1] = row + above[x+1];
+            }
         }
+        const auto mean = [&](unsigned x, unsigned r) {
+            const auto x0 = x - std::min(x, r), y0 = y - std::min(y, r);
+            const auto x1 = std::min(w, x + r + 1), y1 = std::min(h, y + r + 1);
+            const auto* upper = line(y0);
+            const auto* lower = line(y1);
+            return (lower[x1] + upper[x0] - lower[x0] - upper[x1]) / ((x1-x0)*(y1-y0));
+        };
+        for (unsigned x = 0; x < w; ++x)
+            detail[std::size_t(y) * w + x] = float(mean(x, 1) - mean(x, 6));
     }
-    const auto mean=[&](unsigned x,unsigned y,unsigned r) {
-        const auto x0=x>r?x-r:0,y0=y>r?y-r:0,x1=std::min(w,x+r+1),y1=std::min(h,y+r+1);
-        return (integral[std::size_t(y1)*(w+1)+x1]+integral[std::size_t(y0)*(w+1)+x0]-
-            integral[std::size_t(y1)*(w+1)+x0]-integral[std::size_t(y0)*(w+1)+x1])/((x1-x0)*(y1-y0));
-    };
-    // A small matched footprint rejects individual noisy pixels. Measure this
-    // band's noise directly: the earlier Haar estimate misses correlated noise.
-    std::vector<float> detail(image.pixelCount()),samples;
+    // Measure noise in this band to account for correlation.
     const auto stride=std::max<std::size_t>(1,image.pixelCount()/200000);
-    for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x) {
-        const auto p=std::size_t(y)*w+x;detail[p]=float(mean(x,y,1)-mean(x,y,6));
-        if(p%stride==0 && blend.pixels[p]>.5F)samples.push_back(detail[p]);
-    }
+    for (std::size_t p = 0; p < detail.size(); p += stride)
+        if (blend.pixels[p] > .5F) samples.push_back(detail[p]);
     auto mask=blend.pixels;
     if(samples.size()<32)return mask;
     const auto center=median(samples);
-    for(auto& v:samples)v=float(std::abs(v-center));
-    const auto threshold=center+5*1.4826*median(samples);
+    const auto& footprint = peakWeights();
+    const auto threshold=center+5*1.4826*medianDeviation(samples, center);
     for(unsigned y=1;y+1<h;++y)for(unsigned x=1;x+1<w;++x) {
         const auto p=std::size_t(y)*w+x;
         if(detail[p]<=threshold)continue;
@@ -77,8 +75,8 @@ PixelStorage protectPeaks(const ImageBuffer& image, const ImageBuffer& blend) {
         if(!peak)continue;
         for(unsigned yy=y>10?y-10:0;yy<std::min(h,y+11);++yy)
             for(unsigned xx=x>10?x-10:0;xx<std::min(w,x+11);++xx) {
-                const auto t=std::clamp((std::hypot(double(xx)-x,double(yy)-y)-6)/4,0.,1.);
-                auto& weight=mask[std::size_t(yy)*w+xx];weight=std::min(weight,float(t*t*(3-2*t)));
+                auto& weight = mask[std::size_t(yy)*w+xx];
+                weight = std::min(weight, footprint[yy + 10 - y][xx + 10 - x]);
             }
     }
     return mask;
@@ -100,18 +98,30 @@ NonlocalDenoiseResult BackgroundDenoiser::apply(const ImageBuffer& image, const 
     if(strength==0)return out;
     const auto n=image.pixelCount();
     const auto mask=protectPeaks(image,blend);
-    auto weights=mask;smooth(weights,image.width,image.height);
-    std::vector<float> residual(n*3),keep(n,0);
+    std::vector<float> scratch(n);
+    const auto smooth = [&](std::span<float> values) {
+        for (int step : {1, 2, 4, 8})
+            detail::denoise::smooth<double>(values, image.width, image.height, step, scratch, values);
+    };
+    auto weights=mask;
+    smooth(weights);
+    std::vector<float> residual(n*3), guide(n);
     // Estimate a background-only guide. Bright sources excluded by the map
     // cannot be smeared into their surroundings by the convolution.
     for(unsigned c=0;c<3;++c) {
-        std::vector<float> guide(n);
-        for(std::size_t p=0;p<n;++p)guide[p]=image.pixels[p*image.channels+c]*mask[p];
-        smooth(guide,image.width,image.height);
-        for(std::size_t p=0;p<n;++p)
-            residual[p*3+c]=weights[p]>.05F ? image.pixels[p*image.channels+c]-guide[p]/weights[p] : 0;
+        detail::parallelRanges(n, 32768, [&](std::size_t first, std::size_t last) {
+            for (auto p = first; p < last; ++p)
+                guide[p] = image.pixels[p * image.channels + c] * mask[p];
+        });
+        smooth(guide);
+        detail::parallelRanges(n, 32768, [&](std::size_t first, std::size_t last) {
+            for (auto p = first; p < last; ++p)
+                residual[p * 3 + c] = weights[p] > .05F ? image.pixels[p * image.channels + c] - guide[p] / weights[p] : 0;
+        });
     }
     for(float v:residual)if(!std::isfinite(v))return fail("Background residual exceeds finite Float32 range");
+    auto& keep = scratch;
+    std::fill(keep.begin(), keep.end(), 0.F);
     // Shared luminance/chroma significance protects colored structures without
     // independently thresholding channels, which would change their ratios.
     for(unsigned component=0;component<3;++component) {
@@ -125,8 +135,7 @@ NonlocalDenoiseResult BackgroundDenoiser::apply(const ImageBuffer& image, const 
         for(std::size_t p=0;p<n;p+=stride)if(mask[p]>.95F && weights[p]>.5F)samples.push_back(float(value(p)));
         if(samples.size()<32)return out;
         const auto center=median(samples);
-        for(auto& v:samples)v=float(std::abs(v-center));
-        const auto sigma=1.4826*median(samples);
+        const auto sigma=1.4826*medianDeviation(samples, center);
         detail::parallelRanges(n, 32768, [&](std::size_t first, std::size_t last) noexcept {
             if (sigma <= 1.e-12) {
                 for (auto p = first; p < last; ++p)

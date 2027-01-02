@@ -270,15 +270,16 @@ def native_source(project, layer, *, mask=False) -> Source:
     return Resolver(project).native_source(layer, mask=mask)
 
 
-def resolve(source: Source, worker, folder, *, version=None) -> tuple[Path, str]:
-    """Return the actual compositing input and SHA-256, never a preview substitute."""
+def resolve(source: Source, worker, folder, *, version=None, with_origin=False) -> tuple[Path, str] | tuple[Path, str, str]:
+    """Return the full-size input and its SHA-256, optionally including the verified root SHA-256."""
     try:
         if source.recipe:
             suffix = edit_replay.extension(worker, source.recipe.steps, source.path)
             output = Path(folder).absolute() / ("render" + suffix)
-            recorded = edit_replay.render(worker, source.recipe, source.path, output)
-            return output, recorded["editOutputSHA256"]
-        # source_version already hashes the entire file on Windows. Keep
+            recorded = edit_replay.render(worker, source.recipe, source.path, output, expected_version=version)
+            result = output, recorded["editOutputSHA256"]
+            return (*result, recorded["editInputSHA256"]) if with_origin else result
+        # source_version already hashes the file on Windows and Linux. Keep
         # the regular-file check even when that digest can be reused.
         if version is not None:
             check_leaf(source.path)
@@ -287,6 +288,6 @@ def resolve(source: Source, worker, folder, *, version=None) -> tuple[Path, str]
             digest = hash_file(source.path)[0]
         if source.digest and source.digest != digest:
             raise ValueError(f"图层文件与工程记录的摘要不一致   {source.path.name}")
-        return source.path, digest
+        return (source.path, digest, digest) if with_origin else (source.path, digest)
     except OSError as error:
         raise ValueError(f"无法读取图层原图或写入重放结果   {source.path.name}") from error

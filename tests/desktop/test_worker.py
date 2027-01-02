@@ -1,4 +1,5 @@
 """Drive the desktop client against the production worker, without a window server."""
+from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
@@ -6,10 +7,13 @@ import random
 import struct
 import sys
 import tempfile
+from threading import Event
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps/PhotonStackDesktop"))
 from worker import Worker, quoted, recipe_text
+from project_files import source_version, stamp
 
 
 def digest(path):
@@ -60,12 +64,111 @@ def previews(client, folder):
     assert len(client.thumbnails) == 8
 
 
+def coarse_clock(client, folder):
+    # Both offsets were observed on the same Linux ARM64 guest.
+    for offset, always_hash in ((0, False), (1, True)):
+        path = folder / f"同一时钟刻度-{offset}.fit"
+        light(path, 21)
+        clock = SimpleNamespace(st_ctime_ns=1_798_889_701_632_000_000 + offset)
+        generation = stamp(path.stat())
+        with patch("project_files.stamp", return_value=generation), \
+                patch("project_files.HASH_SOURCE_VERSIONS", always_hash), \
+                patch("worker.source_version", lambda path, info=None: source_version(path, clock)):
+            before, old = client.thumbnail(path, 32, 32, with_version=True)
+            assert old == (digest(path).hex(), generation[1])
+            light(path, 22)
+            after, new = client.thumbnail(path, 32, 32, with_version=True)
+            assert new == (digest(path).hex(), generation[1])
+            assert old != new and before != after
+
+
+def large_previews(client, folder):
+    path = folder / "大图.fit"
+    light(path, 77)
+    with path.open("ab") as stream:
+        stream.truncate((4 << 20) + 1)
+
+    def render(command, *args):
+        assert command == "preview"
+        Path(args[-1]).write_bytes(b"preview")
+
+    with patch("worker.HASH_SOURCE_VERSIONS", True), patch("project_files.HASH_SOURCE_VERSIONS", True), \
+            patch.object(client, "query", side_effect=render) as calls:
+        with patch("worker.source_version", side_effect=AssertionError("unnecessary browsing hash")):
+            for _ in range(2):
+                assert client.thumbnail(path, 32, 32) == b"preview"
+        assert calls.call_count == 2
+        for _ in range(2):
+            _, version = client.thumbnail(path, 32, 32, with_version=True)
+            assert version[0] == digest(path).hex()
+        assert calls.call_count == 3
+
+
+def shared_previews(client, folder):
+    """Join identical work, including failure, but never join a different generation."""
+    path = folder / "并发.fit"
+    light(path, 5)
+    query = client.query
+
+    def launch(pool, width, fail):
+        waiting = Event()
+
+        class Tracked(Future):
+            def result(self, timeout=None):
+                waiting.set()
+                return super().result(timeout=10)
+
+        def preview(*args):
+            assert waiting.wait(10), "duplicate preview was not coalesced"
+            if fail:
+                raise ValueError("synthetic failure")
+            return query(*args)
+
+        with patch("worker.Future", Tracked), patch.object(client, "query", side_effect=preview) as calls:
+            a = pool.submit(client.thumbnail, path, width, 64)
+            b = pool.submit(client.thumbnail, path, width, 64, with_version=True)
+            if fail:
+                for task in (a, b):
+                    assert str(task.exception(timeout=15)) == "synthetic failure"
+            else:
+                assert a.result(timeout=15) == b.result(timeout=15)[0]
+            assert calls.call_count == 1 and not client.pending_thumbnails
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        launch(pool, 33, True)
+        launch(pool, 33, False)  # Failed attempts cannot poison the retry.
+        ready, resume = Event(), Event()
+
+        def delay_first(*args):
+            result = query(*args)
+            if not ready.is_set():
+                ready.set()
+                assert resume.wait(10)
+            return result
+
+        with patch.object(client, "query", side_effect=delay_first):
+            first = pool.submit(client.thumbnail, path, 40, 64)
+            assert ready.wait(10)
+            try:
+                other = folder / "替换并发.fit"
+                light(other, 6)
+                other.replace(path)
+                second = pool.submit(client.thumbnail, path, 40, 64).result(timeout=10)
+            finally:
+                resume.set()
+            assert "更改" in str(first.exception(timeout=10))
+        assert client.thumbnail(path, 40, 64) == second and not client.pending_thumbnails
+
+
 def main():
     client = Worker(sys.argv[1])
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "中文 目录"
         root.mkdir()
         previews(client, root)
+        shared_previews(client, root)
+        coarse_clock(client, root)
+        large_previews(client, root)
         frames = [root / f"亮场 {i}.fit" for i in range(6)]
         for i, path in enumerate(frames):
             light(path, i)

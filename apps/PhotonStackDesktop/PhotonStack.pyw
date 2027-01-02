@@ -2,7 +2,6 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from queue import SimpleQueue
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from uuid import uuid4
@@ -11,13 +10,13 @@ from worker import RunFailure, Worker, bundled_worker, coverage_note, quoted
 from project import Project, matches_inputs
 from project_files import native, reference
 from project_panel import ProjectPanel, validate_locations
+from tool_window import LatestProgress, watch_task
 
 
 class Workspace:
     def __init__(self, root, worker):
         self.root, self.worker = root, worker
         self.jobs = ThreadPoolExecutor(max_workers=1)
-        self.events = SimpleQueue()
         self.inputs, self.report, self.cache = [], {}, None
         self.busy = self.paused = False
         self.values = {k: tk.StringVar(value=v) for k, v in worker.defaults.items()}
@@ -77,8 +76,8 @@ class Workspace:
         table.pack(fill="x")
         self.frames = ttk.Treeview(table, columns=("input", "manual", "decision", "stars", "fwhm"),
                                    show="headings", selectmode="browse", height=8)
-        for col, title, width in (("input", "亮场", 195), ("manual", "标记", 68), ("decision", "上次结果", 78),
-                                  ("stars", "星点", 64), ("fwhm", "FWHM", 70)):
+        for col, title, width in (("input", "亮场", 147), ("manual", "标记", 68), ("decision", "上次结果", 78),
+                                  ("stars", "星点", 64), ("fwhm", "FWHM", 118)):
             self.frames.heading(col, text=title)
             self.frames.column(col, width=width, minwidth=42, stretch=col == "input")
         bar = ttk.Scrollbar(table, command=self.frames.yview)
@@ -164,8 +163,9 @@ class Workspace:
         self.documents.refresh([])
         self.reset_frames(project.inputs)
 
-    def reset_frames(self, paths):
-        self.inputs, self.report, self.cache = list(map(str, paths)), {}, None
+    def reset_frames(self, paths, report=None):
+        self.inputs, self.cache = list(map(str, paths)), None
+        self.report = report if matches_inputs(report, self.inputs) else {}
         self.preview = self.preview_source = None
         self.draw()
         self.refresh()
@@ -286,7 +286,7 @@ class Workspace:
             self.draw()
             self.status.set(f"快速预览   {Path(source).name}    ·    仅供浏览，未应用堆栈参数")
 
-        self.submit(lambda: self.worker.thumbnail(path, 500, 360), display, False)
+        self.submit(lambda: self.worker.thumbnail(path, 500, 360), display, False, preview=True)
 
     def run(self, action):
         if not self.inputs and action != "finish":
@@ -324,10 +324,21 @@ class Workspace:
             label = "处理完成" if action == "finish" else f"入选 {report['selectedCount']} / {report['inputCount']} 帧"
             self.status.set("    ·    ".join(filter(None, (label, coverage_note(report), str(target)))))
 
-        self.submit(lambda: self.worker.run(action, values, self.inputs, target, backend, self.events.put,
-                                            cache=self.cache, master=master), complete, action != "preflight")
+        events = LatestProgress()
 
-    def submit(self, job, complete, controllable):
+        def update(_):
+            event = events.take()
+            if event is not None:
+                self.progress["value"] = event["progress"]
+                self.status.set(f"{event['stage']}    {event['step']} / {event['total']}")
+
+        self.submit(lambda: self.worker.run(action, values, self.inputs, target, backend, events.put,
+                                            cache=self.cache, master=master), complete, action != "preflight",
+                    on_poll=update)
+
+    def submit(self, job, complete, controllable, *, on_poll=None, preview=False):
+        if self.busy:
+            return
         self.busy = True
         for control in self.buttons + self.lockable:
             control.state(["disabled"])
@@ -335,26 +346,29 @@ class Workspace:
             self.pause.configure(state="normal")
         self.status.set("正在处理…")
         self.progress["value"] = 0
-        future = self.jobs.submit(job)
 
-        def poll():
-            while not self.events.empty():
-                event = self.events.get()
-                self.progress["value"] = event["progress"]
-                self.status.set(f"{event['stage']}    {event['step']} / {event['total']}")
-            if not future.done():
-                self.root.after(50, poll)
-                return
+        def unlock():
             self.busy = self.paused = False
             self.pause.configure(state="disabled", text="暂停")
             for control in self.buttons + self.lockable:
                 control.state(["!disabled"])
             self.status.set("任务未完成")
             self.progress["value"] = 0
+
+        try:
+            future = self.jobs.submit(job)
+        except Exception:
+            unlock()
+            raise
+
+        def finish(progress_error):
+            unlock()
             complete(future.result())
             self.progress["value"] = 1
+            if progress_error is not None:
+                raise progress_error
 
-        self.root.after(50, poll)
+        watch_task(self.root, future, finish, on_poll, preview=preview)
 
     def toggle(self):
         if self.worker.control(not self.paused):

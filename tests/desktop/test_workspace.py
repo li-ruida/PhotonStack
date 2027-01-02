@@ -1,4 +1,5 @@
 """Exercise the actual Tk event loop and worker without interactive dialogs."""
+from concurrent.futures import Future
 from pathlib import Path
 import runpy
 from statistics import median
@@ -9,6 +10,7 @@ from tkinter import Tk, filedialog, messagebox
 from unittest.mock import patch
 
 from test_worker import Worker, digest, light
+from tool_window import LatestProgress, watch_task
 
 
 def benchmark_marks(app, directory):
@@ -30,7 +32,39 @@ def benchmark_marks(app, directory):
     app.values["selection.overrides"].set("")
 
 
+def task_lifecycle():
+    class Timer:
+        def after(self, delay, callback):
+            self.delay, self.poll = delay, callback
+
+    timer = Timer()
+    future, progress, next_progress = Future(), LatestProgress(), LatestProgress()
+    outcomes = []
+
+    def broken_poll(_):
+        assert progress.take() == 9999
+        assert progress.take() is None
+        raise RuntimeError("display failed")
+
+    for i in range(10000):
+        progress.put(i)
+    watch_task(timer, future, outcomes.append, broken_poll, preview=True)
+    assert timer.delay < 50
+    timer.poll()
+    assert not outcomes
+    future.set_result(True)
+    progress.put("last event of old job")
+    timer.poll()
+    assert len(outcomes) == 1 and str(outcomes[0]) == "display failed"
+    assert next_progress.take() is None
+    next_progress.put("final")
+    watch_task(timer, future, outcomes.append, lambda done: outcomes.append((done, next_progress.take())))
+    timer.poll()
+    assert outcomes[1:] == [(True, "final"), None]
+
+
 def main():
+    task_lifecycle()
     desktop = Path(__file__).resolve().parents[2] / "apps/PhotonStackDesktop/PhotonStack.pyw"
     workspace = runpy.run_path(str(desktop))["Workspace"]
     root = Tk()
@@ -127,8 +161,11 @@ def main():
         app.documents.restore()
         wait()
         assert not app.values["selection.overrides"].get()
-        app.documents.read(package)
-        wait()
+        with patch.object(app, "refresh", wraps=app.refresh) as refresh:
+            app.documents.read(package)
+            wait()
+            assert refresh.call_count == 1
+        assert app.frames.selection() == ("3",)
         assert len(app.records) == len(paths)
         assert app.values["selection.overrides"].get().split(",")[3] == "keep"
         assert list(map(digest, paths)) == before

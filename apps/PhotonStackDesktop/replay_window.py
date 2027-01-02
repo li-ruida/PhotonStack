@@ -1,7 +1,6 @@
 """Branch selection and non-destructive replay of recorded image edits."""
 from dataclasses import replace
 from pathlib import Path
-from queue import SimpleQueue
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -9,7 +8,7 @@ from tkinter import filedialog, messagebox, ttk
 import edit_jobs as jobs
 import edit_replay as replay
 from editor import parameter_form
-from tool_window import ToolWindow, row
+from tool_window import LatestProgress, ToolWindow, path_field, row
 
 
 class ReplayWindow(ToolWindow):
@@ -36,7 +35,7 @@ class ReplayWindow(ToolWindow):
         line = row(head)
         ttk.Label(line, text="起始图像    ").pack(side="left")
         ttk.Button(line, text="套用到另一张…", command=self.apply_to).pack(side="right")
-        ttk.Entry(line, textvariable=self.source, state="readonly").pack(fill="x", expand=True, padx=(0, 8))
+        path_field(line, self.source)
 
         footer = ttk.Frame(self, padding=12)
         footer.pack(side="bottom", fill="x")
@@ -191,13 +190,14 @@ class ReplayWindow(ToolWindow):
                                            initialfile=source.stem + "-replay" + suffix, defaultextension=suffix)
         if not name:
             return
-        events = SimpleQueue()
+        events = LatestProgress()
         self.stop.clear()
         self.progress["value"] = 0
 
         def poll(finished):
-            while not events.empty():
-                i, total, label = events.get()
+            event = events.take()
+            if event is not None:
+                i, total, label = event
                 self.progress["value"] = (i - 1) / total
                 self.status.set(f"正在重放    {i} / {total}    {label}")
             if self.stop.is_set():

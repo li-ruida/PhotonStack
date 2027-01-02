@@ -107,6 +107,36 @@ class Replay(unittest.TestCase):
             self.last()
         self.assertEqual(replay.History(self.project).plan(0).steps[0].operation, "auto-stretch")
 
+    def test_one_inspection_enforces_both_native_fits_requirements(self):
+        step = replay.Step("crop-aspect", {}, native=True)
+        for name, channels, profile, reason in (("mono", 1, "LINEAR-SRGB", "RGB"),
+                                                ("display", 3, "SRGB-DISPLAY", "色彩空间"),
+                                                ("linear", 3, "LINEAR-SRGB", None)):
+            source = self.root / (name + ".fit")
+            extra = {"NAXIS": 3, "NAXIS3": 3} if channels == 3 else {}
+            write(source, [.25] * (96 * 64 * channels), 96, 64, {**extra, "PSCOLOR": f"'{profile}'"})
+            recipe = replay.Recipe(str(source), digest(source).hex(), (step,))
+            with patch.object(self.worker, "query", wraps=self.worker.query) as query:
+                if reason:
+                    with self.assertRaisesRegex(ValueError, reason):
+                        replay.render(self.worker, recipe, source, self.destination)
+                    self.assertFalse(self.destination.exists())
+                else:
+                    replay.render(self.worker, recipe, source, self.destination)
+            self.assertEqual([c.args[0] for c in query.call_args_list], ["inspect"] if reason else ["inspect", "crop"])
+
+    def test_older_composite_version_is_rechecked_before_replay(self):
+        path = self.root / "另一批.fit"
+        path.write_bytes(self.original)
+        # Simulate Windows, where the supplied version includes the content hash.
+        version = replay.hash_file(path)
+        path.write_bytes(self.original[:-1] + b"z")
+        recipe = replay.Recipe(str(path), version[0], (replay.Step("crop-aspect", {}),))
+        with patch.object(self.worker, "query", side_effect=AssertionError("stale input decoded")), \
+                self.assertRaisesRegex(ValueError, "变化"):
+            replay.render(self.worker, recipe, path, self.destination, expected_version=version)
+        self.assertFalse(self.destination.exists())
+
     def test_native_rejects_unsupported_data_and_scientific_domain_switch(self):
         p = {"input": str(self.source), "amount": "0.2", "radius": "2"}
         self.graph.append(dict(kind="sharpen", parameters=p))

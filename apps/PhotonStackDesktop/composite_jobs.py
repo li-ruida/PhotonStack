@@ -183,15 +183,14 @@ def run(worker, layers, destination, on_progress=lambda event: None, *, on_mask=
                 versions[source.path] = source_version(source.path)
             work = folder / str(len(cache))
             work.mkdir()
-            path, actual = layer_sources.resolve(source, worker, work, version=versions[source.path])
-            root = actual
+            path, actual, root = layer_sources.resolve(source, worker, work, version=versions[source.path],
+                                                     with_origin=True)
             if recipe:
                 if path.parent != work or check_leaf(path).st_nlink != 1:
                     raise ValueError("重放结果不在指定的临时目录内。")
                 versions[path] = source_version(path)
                 if content_digest(path, versions[path]) != actual:
                     raise ValueError("重放结果已变化。")
-                root = content_digest(source.path, versions[source.path])
             cache[key] = path, root, actual
         path, root, actual = cache[key]
         if (source.digest is not None and source.digest != root

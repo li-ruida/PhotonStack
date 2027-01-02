@@ -224,22 +224,24 @@ def extension(worker, steps, source):
     return suffix
 
 
-def render(worker, recipe, source, destination, *, progress=lambda i, n, name: None, cancelled=lambda: False):
+def render(worker, recipe, source, destination, *, progress=lambda i, n, name: None, cancelled=lambda: False,
+           expected_version=None):
     """Render privately and publish only a complete new image. Never execute stored paths as options."""
     source = Path(source).absolute()
     destination = Path(destination).absolute()
     suffix = extension(worker, recipe.steps, source)
     if destination.suffix.lower() != suffix or os.path.lexists(destination):
         raise ValueError(f"请选择未使用的 {suffix} 文件名。")
-    version = source_version(source)
+    # A composite has already pinned this input. The first step checks
+    # that exact version again before decoding, and so does publication.
+    version = source_version(source) if expected_version is None else expected_version
     digest = content_digest(source, version)
     if recipe.digest and digest != recipe.digest:
         raise ValueError("原片与记录的内容摘要不符。请重连原片或明确选择另一张图套用。")
     active = [step for step in recipe.steps if step.enabled]
-    if any(step.native for step in active) and source.suffix.lower() in jobs.FITS:
-        info = worker.query("inspect", source, timeout=None)
-        if info.get("channels") not in (3, 4):
-            raise ValueError("仅支持已解码的 RGB 主片。请先确认单色或拜耳原片的解码方式。")
+    # The first FITS step checks both the linear profile and native RGB
+    # requirement against a single worker inspection of that same input.
+    require_rgb = any(step.native for step in active)
     with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".photonstack-replay-") as folder:
         current = source
         for i, step in enumerate(active, 1):
@@ -249,7 +251,7 @@ def render(worker, recipe, source, destination, *, progress=lambda i, n, name: N
             ext = jobs.extensions(step.operation, current, worker)[0]
             path = Path(folder) / f"step-{i}{ext}"
             jobs.submit(worker, current, path, step.operation, step.values,
-                        expected_version=version if i == 1 else None)
+                        expected_version=version if i == 1 else None, require_rgb=i == 1 and require_rgb)
             if i > 1:
                 current.unlink()
             current = path

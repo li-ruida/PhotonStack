@@ -1,5 +1,6 @@
 """UI-independent client of the installed PhotonStack worker. No image math here."""
 from collections import OrderedDict
+from concurrent.futures import Future
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import sys
 import tempfile
 import threading
 
-from project_files import source_version, stamp
+from project_files import HASH_SOURCE_VERSIONS, source_version, stamp
 
 
 def bundled_worker():
@@ -98,6 +99,7 @@ class Worker:
         self.process = None
         self.controlled = False
         self.thumbnails = OrderedDict()
+        self.pending_thumbnails = {}
         self.capabilities = self.query("capabilities", "--json")
         self.schema = self.query("deep-sky", "schema")
         if (self.capabilities.get("version"), self.capabilities.get("taskVersion"),
@@ -134,16 +136,48 @@ class Worker:
         # Edited images, exports and scientific data never use this cache.
         source = Path(source).absolute()
         info = source.stat()
-        # Don't force a full-file hash for a large Windows browsing preview.
+        # Avoid a full hash for large browsing previews on Windows and Linux.
         # Editing needs a verified version regardless of size.
-        cacheable = with_version or os.name != "nt" or info.st_size <= 4 << 20
+        cacheable = with_version or not HASH_SOURCE_VERSIONS or info.st_size <= 4 << 20
         version = source_version(source, info) if cacheable else stamp(info)
+        if not cacheable:
+            return self._read_thumbnail(source, width, height, version, cacheable=False)
+        data = self._cached_thumbnail(source, width, height, version)
+        return (data, version) if with_version else data
+
+    def _cached_thumbnail(self, source, width, height, version):
         key = (str(source), version, width, height)
         with self.lock:
-            if cacheable and key in self.thumbnails:
+            if key in self.thumbnails:
                 self.thumbnails.move_to_end(key)
-                data = self.thumbnails[key]
-                return (data, version) if with_version else data
+                return self.thumbnails[key]
+            pending = self.pending_thumbnails.get(key)
+            if pending is None:
+                future = self.pending_thumbnails[key] = Future()
+        # Never hold the process-control lock across a wait, file read or CLI call.
+        if pending is not None:
+            data = pending.result()
+            if source_version(source) != version:
+                raise ValueError("预览期间图像已更改，请重新打开。")
+            return data
+        try:
+            data = self._read_thumbnail(source, width, height, version, cacheable=True)
+            if len(data) <= 2 << 20:
+                with self.lock:
+                    self.thumbnails[key] = data
+                    if len(self.thumbnails) > 8:
+                        self.thumbnails.popitem(last=False)
+        except BaseException as error:
+            future.set_exception(error)
+            raise
+        else:
+            future.set_result(data)
+            return data
+        finally:
+            with self.lock:
+                del self.pending_thumbnails[key]
+
+    def _read_thumbnail(self, source, width, height, version, *, cacheable):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "preview.png"
             if self.capabilities.get("previewFitHeight"):
@@ -156,12 +190,7 @@ class Worker:
             data = path.read_bytes()
         if (source_version(source) if cacheable else stamp(source.stat())) != version:
             raise ValueError("预览期间图像已更改，请重新打开。")
-        if cacheable and len(data) <= 2 << 20:
-            with self.lock:
-                self.thumbnails[key] = data
-                if len(self.thumbnails) > 8:
-                    self.thumbnails.popitem(last=False)
-        return (data, version) if with_version else data
+        return data
 
     def inspect(self, path):
         return self.query("deep-sky", "--inspect-recipe", path)

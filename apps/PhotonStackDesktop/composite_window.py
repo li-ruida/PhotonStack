@@ -1,7 +1,6 @@
 """Edit a local layer stack and save a new rendition, leaving native layers intact."""
 from dataclasses import dataclass, replace
 from pathlib import Path
-from queue import SimpleQueue
 import tempfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -10,7 +9,7 @@ import composite_jobs as jobs
 import layer_sources as sources
 from mask_recipe import Plan
 from mask_window import BASES, MaskWindow, pin
-from tool_window import ToolWindow
+from tool_window import LatestProgress, ToolWindow
 
 MODES = {"正常": "normal", "滤色": "screen", "变亮": "lighten", "正片叠底": "multiply", "叠加": "overlay"}
 TITLES = {v: k for k, v in MODES.items()}
@@ -307,7 +306,7 @@ class CompositeWindow(ToolWindow):
             output = Path(name)
             self.project.check_edit_target(output)
         self.invalidate()
-        events = SimpleQueue()
+        events = LatestProgress()
         width, height = max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
 
         def job():
@@ -319,8 +318,8 @@ class CompositeWindow(ToolWindow):
                 return report, params, self.worker.thumbnail(temp, width, height)
 
         def poll(_):
-            while not events.empty():
-                event = events.get()
+            event = events.take()
+            if event is not None:
                 self.progress["value"] = event["progress"]
                 if event.get("step"):
                     self.status.set(f'正在合成第 {event["step"]} 层，共 {len(layers)} 层')

@@ -184,8 +184,11 @@ void checkCacheAdmission(const fs::path& path) {
     require(load(6) == stable, "one-off render must not evict retained grid");
     cache.clear();
     require(load(7) != stable, "explicit invalidation must drop the preview");
-    fixture(path, 91, 7, "", 32768, 1, 0);
+    // With simulated age, force distinct versions even on a filesystem
+    // where two writes land on the same tick. FITS pads in 2880-byte blocks.
+    fixture(path, 91, 17, "", 32768, 1, 0);
     const Key changed{regularFileVersion(path).value()};
+    require(changed.version.size != key.version.size, "fixture must cross a FITS block boundary");
     const auto updated = cache.load(changed, path, options, 7, changed.version.changedSeconds + 3);
     require(updated->decodedWidth == 91, "version replacement must decode again");
 }

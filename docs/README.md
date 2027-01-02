@@ -4,6 +4,8 @@ This folder contains the public documentation for PhotonStack.
 
 ## Start Here
 
+- [跨平台架构、开源技术调研与验收](architecture/README.zh-CN.md)
+
 - [中文指南 · 检查成片、选择导出版本与恢复项目](workspace-review.zh-CN.md)
 - [`build.md`](build.md): environment setup, build, packaging, and local development
 - [`features.md`](features.md): current capabilities overview

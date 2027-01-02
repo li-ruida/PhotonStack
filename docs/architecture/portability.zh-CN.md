@@ -15,7 +15,7 @@
 ## 调研与取舍
 
 * [libjxl v0.11.1 的构建矩阵](https://github.com/libjxl/libjxl/blob/v0.11.1/.github/workflows/build_test.yml)把编译器、系统依赖及测试入口分开处理。这里保留两个构建层，避免只有基础库通过就放行带图像编解码器的工作进程。跨平台核对统一调用同一脚本，消除 PowerShell 连续运行多条原生命令时早期失败被后续退出码覆盖的路径。
-* [MSYS2 的 CI 指南](https://www.msys2.org/docs/ci/)和 [setup-msys2 的环境参数](https://github.com/msys2/setup-msys2/blob/44f5200f40cc9c28b5d3fdc83540783f92d61f5e/action.yml)明确区分 UCRT64、MINGW64 和 MSYS。沿用托管 Windows 镜像的 MSYS2，显式指定 UCRT64 和测试解释器。按[上游更新流程](https://www.msys2.org/docs/updating/)在临时 runner 里更新后重启 shell，再安装、记录依赖版本。Python/Tk 冻结用 runner 自带的 64 位 CPython 3.12。避免把编译器目录加到交付包的运行 PATH。
+* [MSYS2 的 CI 指南](https://www.msys2.org/docs/ci/)和 [setup-msys2 的环境参数](https://github.com/msys2/setup-msys2/blob/44f5200f40cc9c28b5d3fdc83540783f92d61f5e/action.yml)明确区分 UCRT64、MINGW64 和 MSYS。沿用托管 Windows 镜像的 MSYS2，显式指定 UCRT64 和测试解释器。按[上游更新流程](https://www.msys2.org/docs/updating/)在临时 runner 里更新后重启 shell，再安装、记录依赖版本。项目测试和 Python/Tk 冻结共用 runner 自带的 64 位 CPython 3.12。[实机记录](https://github.com/li-ruida/PhotonStack/actions/runs/53292831658)暴露了 MSYS2 Python 3.14 的路径表示与交付环境不一致。独立 XISF 测试仍加载 UCRT64 的编解码库。避免把编译器目录加到交付包的运行 PATH。
 * [checkout v6 的参数](https://github.com/actions/checkout/blob/d23441a48e516b6c34aea4fa41551a30e30af803/action.yml)允许关闭凭据持久化。[首次整合运行](https://github.com/li-ruida/PhotonStack/actions/runs/53292726331)显示仓库允许列表按完整引用匹配，固定提交与版本标签即使解析到同一份代码也无法互换。CI 沿用允许的 `actions/checkout@v6`，只读仓库，无需发布权限。构建日志中保留依赖包版本。滚动镜像和 MSYS2 仓库仍会变化。
 * [PyInstaller 6.22.3 可复现构建说明](https://github.com/pyinstaller/pyinstaller/blob/v6.22.3/doc/advanced-topics.rst#creating-a-reproducible-build)及 [SOURCE_DATE_EPOCH 规范](https://reproducible-builds.org/docs/source-date-epoch/)覆盖启动器时间戳和 Python 哈希随机化。设置此变量时仅对冻结进程固定哈希种子，ZIP 使用排序后的路径及 UTC 时间，最早为 1980 年。CMake 的 `string(TIMESTAMP)` 也读取此变量。重做完整二进制仍需同一源码、工具链、依赖、环境与编译选项，签名和公证另行核验。
 
@@ -44,7 +44,7 @@ cmake --build --preset worker --parallel 4
 ctest --preset worker
 ```
 
-Windows 在 UCRT64 shell 中另给配置命令传入 `-DPython3_EXECUTABLE="$(cygpath -m /ucrt64/bin/python.exe)"`。在带 Tk 的 Windows x64 Python 环境中安装与 CI 相同版本的 PyInstaller，运行 `python tools/scripts/package-windows.py --ucrt64 C:/msys64/ucrt64`。将生成的 ZIP 解压到带空格和中文的路径，再运行 `python tests/portable/parity.py "<解压目录>/PhotonStack/photonstack.exe"`。macOS 用 debug 预设全量构建、运行 CTest，并指定 `PHOTONSTACK_TEST_CLI` 运行 Swift 集成测试。将 macOS 的 parity 输出与 Windows 解压包输出完整比较，任一键缺失均失败。
+Windows 在 UCRT64 shell 中先执行 `export PHOTONSTACK_TEST_CODEC_DIR="$(cygpath -m /ucrt64/bin)"`，并在配置命令中传入 `-DPython3_EXECUTABLE="C:/实际路径/Python312/python.exe"`。在带 Tk 的 Windows x64 Python 环境中安装与 CI 相同版本的 PyInstaller，运行 `python tools/scripts/package-windows.py --ucrt64 C:/msys64/ucrt64`。将生成的 ZIP 解压到带空格和中文的路径，再运行 `python tests/portable/parity.py "<解压目录>/PhotonStack/photonstack.exe"`。macOS 用 debug 预设全量构建、运行 CTest，并指定 `PHOTONSTACK_TEST_CLI` 运行 Swift 集成测试。将 macOS 的 parity 输出与 Windows 解压包输出完整比较，任一键缺失均失败。
 
 ### macOS 上的 Windows 交叉回归
 

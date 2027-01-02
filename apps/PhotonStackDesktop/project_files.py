@@ -111,13 +111,17 @@ def hash_file(path, destination=None):
     return digest.hexdigest(), stamp(before)[1]
 
 
+def _needs_digest(info):
+    return HASH_SOURCE_VERSIONS or info.st_ctime_ns % 1_000_000 == 0
+
+
 def source_version(path, info=None):
     """In-memory comparison only. Preserve the journal's portable stamp format."""
-    if not HASH_SOURCE_VERSIONS:
-        info = info or path.stat()
-        if info.st_ctime_ns % 1_000_000:
-            return stamp(info)
-    return hash_file(path.resolve(strict=True))
+    if info is None and not HASH_SOURCE_VERSIONS:
+        info = path.stat()
+    if _needs_digest(info):
+        return hash_file(path.resolve(strict=True))
+    return stamp(info)
 
 
 def content_digest(path, version):
@@ -169,10 +173,21 @@ class Product:
     generation: str
     entry: dict | None = None
 
-    def checked(self):
-        if stamp(check_leaf(self.path))[1] != self.generation:
+    def _checked_info(self):
+        info = check_leaf(self.path)
+        if stamp(info)[1] != self.generation:
             raise ValueError(f"处理产物已更改，请重新打开工程   {self.path.name}")
+        return info
+
+    def checked(self):
+        self._checked_info()
         return self.path
+
+    def verified_entry(self):
+        # Reuse skips the copy that normally verifies bytes against the catalog.
+        if _needs_digest(self._checked_info()) and hash_file(self.path) != (self.entry["digest"], self.generation):
+            raise ValueError(f"归档副本已更改，未保存工程版本   {self.path.name}")
+        return self.entry
 
 
 def restore(snapshot):
@@ -194,11 +209,11 @@ def archive(root, products, reuse):
     groups = defaultdict(list)
     catalog, verified = {}, {}
     for source, product in products.items():
-        product.checked()
         if reuse and product.entry:
-            catalog[source] = product.entry
+            catalog[source] = product.verified_entry()
             verified[source] = product
         else:
+            product.checked()
             groups[product.path.parent].append((source, product))
     for members in groups.values():
         folder = new_id()

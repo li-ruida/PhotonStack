@@ -272,15 +272,11 @@ class Workspace:
         self.show_preview(self.inputs[int(selected[0])])
 
     def show_preview(self, source):
-        selected = self.frames.selection()
         path = native(source)
         self.preview = self.preview_source = None
         self.draw()
 
         def display(data):
-            if self.frames.selection() != selected:
-                self.status.set("已切换亮场，双击文件名查看预览。")
-                return
             self.preview = tk.PhotoImage(data=data)
             self.preview_source = source
             self.draw()
@@ -339,6 +335,7 @@ class Workspace:
     def submit(self, job, complete, controllable, *, on_poll=None, preview=False):
         if self.busy:
             return
+        selected = self.frames.selection() if preview else None
         self.busy = True
         for control in self.buttons + self.lockable:
             control.state(["disabled"])
@@ -363,6 +360,10 @@ class Workspace:
 
         def finish(progress_error):
             unlock()
+            # A superseded preview owns neither the image nor the error dialog.
+            if preview and self.frames.selection() != selected:
+                self.status.set("已切换亮场，双击文件名查看预览。")
+                return
             complete(future.result())
             self.progress["value"] = 1
             if progress_error is not None:

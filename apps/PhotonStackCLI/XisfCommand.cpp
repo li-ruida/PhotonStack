@@ -4,6 +4,7 @@
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include <zlib.h>
+#include <algorithm>
 #include <charconv>
 #include <cstring>
 #include <iostream>

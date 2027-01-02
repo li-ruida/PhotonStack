@@ -1,10 +1,12 @@
 #include "photonstack/ParallelRanges.hpp"
 #include "photonstack/StageProfile.hpp"
+#include <algorithm>
 #include <atomic>
 #include <barrier>
 #include <chrono>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <source_location>
 #include <stdexcept>
 #include <thread>
@@ -23,6 +25,20 @@ void rangesAndBudgets() {
     parallelRanges(0, 1, [&](std::size_t first, std::size_t last) { require(first == 0 && last == 0); ++calls; });
     require(calls == 1);
     const auto initial = rangeWorkerLimit;
+    require(initial == hardwareWorkerLimit());
+    {
+        ScopedRangeWorkerLimit outer(0);
+        const auto* caller = &rangeWorkerLimit;
+        require(*caller == 1);
+        bool independent = false;
+        std::thread other([&] {
+            independent = &rangeWorkerLimit != caller && rangeWorkerLimit == initial;
+        });
+        other.join();
+        require(independent && rangeWorkerLimit == 1);
+        runWorkers(4, [](std::size_t) { require(rangeWorkerLimit == 1); });
+    }
+    require(rangeWorkerLimit == initial);
     {
         ScopedRangeWorkerLimit limit(4);
         std::vector<std::atomic<unsigned>> visits(10003);
@@ -100,7 +116,7 @@ void exceptionsAndLifetimes() {
             std::lock_guard lock(profile.mutex);
             require(profile.stages[unsigned(Stage::Quality)].active == 1);
         }
-        require(currentStage.profile == nullptr);
+        require(currentStage.profile == nullptr && rangeWorkerLimit == hardwareWorkerLimit());
         // If runWorkers escaped before joining, a callback could still use the
         // stack state. All three nonthrowing callbacks must already have exited.
         require(finished == 3 && profile.stages[unsigned(Stage::Quality)].active == 0);

@@ -10,6 +10,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 DESKTOP = ROOT / "apps/PhotonStackDesktop/PhotonStack.pyw"
@@ -85,6 +87,36 @@ def desktop_notices(app):
             shutil.copy2(file.locate(), notices / f"PyInstaller-{file.name}")
 
 
+def archive_app(app, archive):
+    # Windows ZIP metadata records a local clock with two-second precision.
+    # Normalize only opt-in builds, without changing files staged for testing.
+    epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    stamp = time.gmtime(max(315532800, int(epoch)))[:6] if epoch is not None else None
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+        for path in sorted(app.rglob("*")):
+            if not path.is_file():
+                continue
+            entry = zipfile.ZipInfo.from_file(path, path.relative_to(app.parent).as_posix())
+            if stamp:
+                entry.date_time = stamp
+                entry.create_system = 0
+                entry.external_attr = 0x20  # Windows archive bit
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            with path.open("rb") as source, bundle.open(entry, "w") as dest:
+                shutil.copyfileobj(source, dest)
+
+
+def verify_worker(app, worker):
+    inventory = json.loads((app / "runtime.json").read_bytes())
+    if not inventory or set(inventory) != {p.name for p in app.glob("*.dll")}:
+        raise RuntimeError("Packaged DLLs do not match runtime.json")
+    for name, record in inventory.items():
+        if hashlib.sha256((app / name).read_bytes()).hexdigest() != record["sha256"]:
+            raise RuntimeError(f"Packaged DLL does not match the UCRT installation: {name}")
+    if (app / "photonstack.exe").read_bytes() != worker.read_bytes():
+        raise RuntimeError("Packaged worker does not match the selected build")
+
+
 def smoke(app, frozen):
     # An unrelated working directory and a system-only PATH exercise relocation.
     with tempfile.TemporaryDirectory() as cwd:
@@ -133,8 +165,11 @@ def main():
         temp = Path(work)
         app = temp / "PhotonStack"
         if frozen:
+            env = os.environ.copy()
+            if "SOURCE_DATE_EPOCH" in env:
+                env["PYTHONHASHSEED"] = "1"
             subprocess.run([sys.executable, "-m", "PyInstaller", "--onedir", "--windowed", "--noupx",
-                            "--name", "PhotonStackDesktop", "--distpath", temp, DESKTOP], cwd=temp, check=True)
+                            "--name", "PhotonStackDesktop", "--distpath", temp, DESKTOP], env=env, cwd=temp, check=True)
             (temp / "PhotonStackDesktop").rename(app)
         else:
             app.mkdir()
@@ -144,9 +179,11 @@ def main():
         stage_worker(args.worker, args.ucrt64.resolve(), app)
         if frozen:
             desktop_notices(app)
-        archive = shutil.make_archive(str(temp / "bundle"), "zip", temp, app.name)
+        archive = temp / "bundle.zip"
+        archive_app(app, archive)
         moved = temp / "星空 Test"
         shutil.unpack_archive(archive, moved)
+        verify_worker(moved / app.name, args.worker)
         if os.name == "nt":
             smoke(moved / app.name, frozen)
         else:

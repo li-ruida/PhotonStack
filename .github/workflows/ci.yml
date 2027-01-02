@@ -8,22 +8,21 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   macos-build-test:
     name: macOS build and test
     runs-on: macos-latest
     outputs:
-      fits: ${{ steps.parity.outputs.fits }}
-      workflow: ${{ steps.parity.outputs.workflow }}
-      edits: ${{ steps.parity.outputs.edits }}
-      mosaics: ${{ steps.parity.outputs.mosaics }}
-      composites: ${{ steps.parity.outputs.composites }}
-      brushes: ${{ steps.parity.outputs.brushes }}
-      star_masks: ${{ steps.parity.outputs.star_masks }}
+      results: ${{ steps.parity.outputs.results }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
 
       - name: Install dependencies
         run: brew bundle
@@ -32,21 +31,14 @@ jobs:
         run: cmake --preset debug
 
       - name: Build
-        run: cmake --build --preset debug
+        run: cmake --build --preset debug --parallel 4
 
       - name: Test
-        run: ctest --preset debug
+        run: ctest --preset debug --no-tests=error
 
       - name: Record macOS stacking and edit results
         id: parity
-        run: |
-          python3 tests/portable/test_worker_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
-          python3 tests/portable/test_workflow_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
-          python3 tests/portable/test_edit_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
-          python3 tests/portable/test_mosaic_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
-          python3 tests/portable/test_composite_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
-          python3 tests/portable/test_mask_brush.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
-          python3 tests/portable/test_star_mask_parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
+        run: python3 tests/portable/parity.py build/debug/apps/PhotonStackCLI/photonstack >> "$GITHUB_OUTPUT"
 
       - name: Swift workspace, storage and CLI integration
         shell: bash
@@ -56,7 +48,7 @@ jobs:
           swift --version
           export PHOTONSTACK_TEST_CLI="$PWD/build/debug/apps/PhotonStackCLI/photonstack"
           test -x "$PHOTONSTACK_TEST_CLI"
-          tools/scripts/test-swift.sh 2>&1 | tee "$RUNNER_TEMP/swift-test.log"
+          tools/scripts/test-swift.sh --jobs 4 2>&1 | tee "$RUNNER_TEMP/swift-test.log"
 
       - name: Report skipped Swift tests and suite totals
         if: always()
@@ -76,7 +68,9 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
       - name: Install Linux digest provider
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
@@ -87,47 +81,55 @@ jobs:
       - name: Run native FITS pixel parity, storage and runtime tests
         run: ctest --test-dir build/portable -C Release --output-on-failure --no-tests=error
 
-  cpu-worker:
-    name: Full CPU worker (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    outputs:
-      windows_fits: ${{ steps.windows_parity.outputs.fits }}
-      windows_workflow: ${{ steps.windows_parity.outputs.workflow }}
-      windows_edits: ${{ steps.windows_parity.outputs.edits }}
-      windows_mosaics: ${{ steps.windows_parity.outputs.mosaics }}
-      windows_composites: ${{ steps.windows_parity.outputs.composites }}
-      windows_brushes: ${{ steps.windows_parity.outputs.brushes }}
-      windows_star_masks: ${{ steps.windows_parity.outputs.star_masks }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
+  linux-worker:
+    name: Full CPU worker (ubuntu-latest)
+    runs-on: ubuntu-latest
     env:
       PYTHONUTF8: '1'
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
       - name: Install Linux image libraries
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build libssl-dev libxml2-dev zlib1g-dev libpng-dev libjpeg-dev libtiff-dev liblcms2-dev libraw-dev liblz4-dev libzstd-dev
       - name: Build and exercise the Linux worker
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           cmake --preset worker
           cmake --build --preset worker --parallel 4
           ctest --preset worker
+
+  windows-worker:
+    name: Full CPU worker (windows-latest)
+    runs-on: windows-latest
+    outputs:
+      results: ${{ steps.windows_parity.outputs.results }}
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
       - name: Build and exercise the Windows worker with the runner's MSYS2
-        if: runner.os == 'Windows'
         shell: pwsh
         env:
           MSYSTEM: UCRT64
           CHERE_INVOKING: '1'
         run: |
+          $epoch = git log -1 --format=%ct
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "SOURCE_DATE_EPOCH=$epoch" >> $env:GITHUB_ENV
+          $env:SOURCE_DATE_EPOCH = $epoch
+          # A core MSYS2 upgrade may require a fresh shell before updating UCRT64.
+          & C:\msys64\usr\bin\bash.exe -lc 'pacman -Syu --noconfirm'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $script = @'
           set -eu
-          pacman -Sy --needed --noconfirm mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,python,openssl,libxml2,zlib,libpng,libjpeg-turbo,libtiff,lcms2,libraw,lz4,zstd}
+          packages=(mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,python,openssl,libxml2,zlib,libpng,libjpeg-turbo,libtiff,lcms2,libraw,lz4,zstd})
+          pacman -Su --needed --noconfirm "${packages[@]}"
+          pacman -Q "${packages[@]}"
           cmake --preset worker -DPython3_EXECUTABLE="$(cygpath -m /ucrt64/bin/python.exe)"
           cygpath -m /ucrt64 > build/worker/ucrt64.txt
           cmake --build --preset worker --parallel 4
@@ -136,7 +138,6 @@ jobs:
           & C:\msys64\usr\bin\bash.exe -lc ($script.Replace([string][char]13, ''))
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Use Windows Python with Tk from the runner tool cache
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $python = Get-ChildItem "$env:RUNNER_TOOL_CACHE\Python\3.12.*\x64\python.exe" |
@@ -146,82 +147,30 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $python.DirectoryName >> $env:GITHUB_PATH
       - name: Package and smoke-test the extracted Windows desktop and worker
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          python -m pip install 'pyinstaller>=6.12,<7'
+          python -m pip install 'pyinstaller==6.22.3'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tools/scripts/package-windows.py --ucrt64 (Get-Content build/worker/ucrt64.txt)
       - name: Record stacking and edits from the relocated Windows package
-        if: runner.os == 'Windows'
         id: windows_parity
         shell: pwsh
         run: |
           $dest = Join-Path $env:RUNNER_TEMP "PhotonStack FITS"
           Expand-Archive build/worker/PhotonStack-windows-x64.zip -DestinationPath $dest
-          python tests/portable/test_worker_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
-          python tests/portable/test_workflow_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python tests/portable/test_edit_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python tests/portable/test_mosaic_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python tests/portable/test_composite_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python tests/portable/test_mask_brush.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python tests/portable/test_star_mask_parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
+          python tests/portable/parity.py "$dest/PhotonStack/photonstack.exe" >> $env:GITHUB_OUTPUT
 
   fits-parity:
     name: Compare macOS and Windows FITS and TIFF results
-    needs: [macos-build-test, cpu-worker]
+    needs: [macos-build-test, linux-worker, windows-worker]
     runs-on: ubuntu-latest
     steps:
-      - name: Require identical inputs and complete outputs for six stack methods
+      - name: Require all seven output digests to match
         env:
-          MACOS: ${{ needs.macos-build-test.outputs.fits }}
-          WINDOWS: ${{ needs.cpu-worker.outputs.windows_fits }}
+          MACOS: ${{ needs.macos-build-test.outputs.results }}
+          WINDOWS: ${{ needs.windows-worker.outputs.results }}
         run: |
           echo "macOS $MACOS"
           echo "Windows $WINDOWS"
-          test -n "$MACOS" && test "$MACOS" = "$WINDOWS"
-      - name: Require identical affine, multiband and double-precision cylindrical FITS
-        env:
-          MACOS: ${{ needs.macos-build-test.outputs.mosaics }}
-          WINDOWS: ${{ needs.cpu-worker.outputs.windows_mosaics }}
-        run: |
-          echo "macOS $MACOS"
-          echo "Windows $WINDOWS"
-          test -n "$MACOS" && test "$MACOS" = "$WINDOWS"
-      - name: Require identical rasterized mask strokes
-        env:
-          MACOS: ${{ needs.macos-build-test.outputs.brushes }}
-          WINDOWS: ${{ needs.cpu-worker.outputs.windows_brushes }}
-        run: |
-          test -n "$MACOS" && test "$MACOS" = "$WINDOWS"
-      - name: Require identical full-resolution star masks
-        env:
-          MACOS: ${{ needs.macos-build-test.outputs.star_masks }}
-          WINDOWS: ${{ needs.cpu-worker.outputs.windows_star_masks }}
-        run: |
-          test -n "$MACOS" && test "$MACOS" = "$WINDOWS"
-      - name: Require identical display composites, alpha and mask weights
-        env:
-          MACOS: ${{ needs.macos-build-test.outputs.composites }}
-          WINDOWS: ${{ needs.cpu-worker.outputs.windows_composites }}
-        run: |
-          test -n "$MACOS" && test "$MACOS" = "$WINDOWS"
-      - name: Require identical edited FITS files and full-depth TIFF samples
-        env:
-          MACOS: ${{ needs.macos-build-test.outputs.edits }}
-          WINDOWS: ${{ needs.cpu-worker.outputs.windows_edits }}
-        run: |
-          echo "macOS $MACOS"
-          echo "Windows $WINDOWS"
-          test -n "$MACOS" && test "$MACOS" = "$WINDOWS"
-      - name: Require identical registered masters, rejection maps and developed pixels
-        env:
-          MACOS: ${{ needs.macos-build-test.outputs.workflow }}
-          WINDOWS: ${{ needs.cpu-worker.outputs.windows_workflow }}
-        run: |
-          test -n "$MACOS" && test "$MACOS" = "$WINDOWS"
+          test -n "$MACOS"
+          test "$MACOS" = "$WINDOWS"

@@ -10,6 +10,9 @@
 #include <vector>
 
 namespace photonstack::detail {
+// Give MinGW a single definition of the dynamic TLS initializer across all callers.
+thread_local std::size_t rangeWorkerLimit = hardwareWorkerLimit();
+
 namespace {
 // One stack-owned completion group replaces each worker's packaged_task,
 // shared_ptr and future. It outlives every callback, including on failure.

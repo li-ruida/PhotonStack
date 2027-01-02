@@ -64,7 +64,7 @@ if(NOT PHOTONSTACK_PORTABLE_ONLY)
     add_test(NAME photonstack_mask_brush COMMAND "${Python3_EXECUTABLE}"
       "${PROJECT_SOURCE_DIR}/tests/portable/test_mask_brush.py" "$<TARGET_FILE:photonstack>")
     set_tests_properties(photonstack_mask_brush PROPERTIES LABELS cpu-worker TIMEOUT 90)
-    foreach(suite IN ITEMS worker workflow mosaic composite star_mask)
+    foreach(suite IN ITEMS worker workflow edit mosaic composite star_mask)
       add_test(NAME photonstack_${suite}_parity COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/portable/test_${suite}_parity.py" "$<TARGET_FILE:photonstack>")
       set_tests_properties(photonstack_${suite}_parity PROPERTIES LABELS cpu-worker TIMEOUT 90)

@@ -67,7 +67,9 @@ if ["basic", "advanced", "tool", "curves"].contains(scene),
 // Review interaction tests intentionally persist the minimum sheet size.
 // Normalize only this isolated screenshot scenario to the specified default,
 // so before/after matrices compare the same native surface dimensions.
-if scene == "review" {
+// Background snapshots report the actual attached sheet size without
+// raising the app. The QA host independently checks review.search.
+if scene == "review" && !CommandLine.arguments.contains("--background-capture") {
     var sheet: AXUIElement?
     for _ in 0..<200 {
         if find(application, identifier: "review.search", depth: 0) != nil {

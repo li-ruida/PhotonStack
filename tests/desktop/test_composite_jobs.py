@@ -130,6 +130,22 @@ class CompositeJobs(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "摘要"):
             jobs.run(self.worker, [saved[0], replace(saved[1], mask=changed)], self.root / "错误.fits")
 
+    def test_replay_root_digest_flows_to_composite_without_a_second_full_read(self):
+        import project_files
+
+        source = replace(self.back, recipe=Recipe(self.back.logical_path, None, (Step("crop", {}),)))
+        # Select the fine timestamp branch deterministically, even on Windows.
+        def version(path):
+            return project_files.stamp(path.stat())
+
+        with patch.object(jobs, "source_version", version), patch("edit_jobs.source_version", version), \
+                patch("edit_replay.source_version", version), patch.object(project_files, "source_version", version), \
+                patch.object(project_files, "hash_file", wraps=project_files.hash_file) as hashes:
+            _, params = jobs.run(self.worker, [Layer(source)], self.output)
+        row = jobs.composite_rows(params)[0]["source"]
+        self.assertEqual(row["sha256"], self.before[0].hex())
+        self.assertEqual(sum(c.args[0] == source.path for c in hashes.call_args_list), 1)
+
     def test_moved_package_resolves_product_and_protects_external_mask(self):
         master = self.root / "旧位置.fits"
         master.write_bytes(self.front.path.read_bytes())

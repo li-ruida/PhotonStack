@@ -139,7 +139,9 @@ def exports(worker, root):
         rejected(worker, source, root / "无编码器.heic", "export", {})
     with patch.dict(worker.capabilities, imageWrite=["heif"]):
         assert jobs.extensions("export", source, worker) == (".heic", ".heif", ".hif")
-    copy = jobs.submit(worker, source, root / "完整副本.fts", "fits-original", {})
+    with patch.object(jobs, "hash_file", wraps=jobs.hash_file) as hashed:
+        copy = jobs.submit(worker, source, root / "完整副本.fts", "fits-original", {}, record=True)
+        assert hashed.call_count == 1 and copy.input_digest == copy.output_digest == digest(source).hex()
     assert copy.path.read_bytes() == original and copy.report["sourceSHA"] == digest(source).hex()
     primary = jobs.submit(worker, source, root / "主图像.fits", "export", {})
     header, planes = read(primary.path)

@@ -200,10 +200,12 @@ def _export_options(options, fits_input, suffix):
     return options
 
 
-def _check_linear(worker, source):
+def _check_linear(worker, source, require_rgb):
     # The ordinary edit writer emits linear Float32 FITS. In particular, it would
     # transform a display-encoded source even for an identity crop.
     info = worker.query("inspect", source, timeout=None)
+    if require_rgb and (not isinstance(info, dict) or info.get("channels") not in (3, 4)):
+        raise ValueError("仅支持已解码的 RGB 主片。请先确认单色或拜耳原片的解码方式。")
     metadata = info.get("metadata") if isinstance(info, dict) else None
     profile = metadata.get("colorProfile") if isinstance(metadata, dict) else None
     if profile not in ("Linear", "Linear (assumed)", "LINEAR-SRGB"):
@@ -231,7 +233,7 @@ def _summary(operation, suffix, options, report):
 
 
 def submit(worker, source, output, operation, values, approved_sha=None, *, expected_version=None,
-           record=False):
+           record=False, require_rgb=False):
     """Render privately, then publish to a new name without replacing existing files."""
     options = options_for(operation, values)
     if not source or not Path(source).is_file():
@@ -267,10 +269,10 @@ def submit(worker, source, output, operation, values, approved_sha=None, *, expe
         raise ValueError("当前文件已变化，请重新选择。")
     input_digest = output_digest = ""
     if record:
-        # Windows and coarse timestamps already carry a full content digest.
+        # A version obtained by hashing already carries a full content digest.
         input_digest = content_digest(source, before)
     if fits_input and operation not in ("fits-original", "export"):
-        _check_linear(worker, source)
+        _check_linear(worker, source, require_rgb)
     # A newer worker measures the very pixels it writes. Older workers still
     # need a separate read-only preflight before either export or approval.
     checked = scientific and worker.capabilities.get("fitsCheckedExport") is True
@@ -292,15 +294,18 @@ def submit(worker, source, output, operation, values, approved_sha=None, *, expe
             _check_range(report, approved_sha, preflight=paused)
         if report.get("output") != str(staged) or not check_leaf(staged).st_size:
             raise ValueError("引擎未写入预期文件。")
-        if original and (report.get("fitsTransfer") != "original" or hash_file(staged)[0] != report.get("sourceSHA")):
-            raise ValueError("FITS 原样导出校验失败。")
+        if original:
+            copied = hash_file(staged)[0]
+            if (report.get("fitsTransfer") != "original" or copied != report.get("sourceSHA")
+                    or record and copied != input_digest):
+                raise ValueError("FITS 原样导出校验失败。")
         if preflight and (report["sourceSHA"] != preflight["sourceSHA"] or report["range"] != preflight["range"]):
             raise ValueError("导出结果与预检不一致。")
         if source_version(source) != before:
             raise ValueError("处理期间原片发生变化，请重新打开。")
         summary = _summary(operation, suffix, options, report)
         if record:
-            output_digest = hash_file(staged)[0]
+            output_digest = copied if original else hash_file(staged)[0]
         publish(staged, output)
     report["output"] = str(output)
     return Result(output, OPERATIONS[operation], summary, report, options, input_digest, output_digest)

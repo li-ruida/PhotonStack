@@ -17,6 +17,11 @@ JPEG = (".jpg", ".jpeg")
 HEIF = (".heic", ".heif", ".hif")
 DEVELOPED_IMAGES = FITS + TIFF + JPEG + HEIF + (".png",)
 
+# Windows exposes creation time as st_ctime. Linux may advance ctime in
+# 4 ms steps with a non-zero offset, even on a nanosecond-capable volume.
+# In both cases a same-size rewrite with restored mtime can preserve the stamp.
+HASH_SOURCE_VERSIONS = os.name == "nt" or sys.platform.startswith("linux")
+
 
 def reference(value):
     """Interpret a foreign volume without asking the host to resolve it."""
@@ -108,18 +113,20 @@ def hash_file(path, destination=None):
 
 def source_version(path, info=None):
     """In-memory comparison only. Preserve the journal's portable stamp format."""
-    info = info or path.stat()
-    # Python on Windows exposes creation time as st_ctime. An in-place
-    # rewrite with restored mtime can therefore preserve the entire stamp.
-    if os.name == "nt" or info.st_ctime_ns % 1_000_000_000 == 0:
-        return hash_file(path.resolve(strict=True))
-    return stamp(info)
+    if not HASH_SOURCE_VERSIONS:
+        info = info or path.stat()
+        if info.st_ctime_ns % 1_000_000:
+            return stamp(info)
+    return hash_file(path.resolve(strict=True))
 
 
 def content_digest(path, version):
     if re.fullmatch("[a-f0-9]{64}", version[0]):
         return version[0]
-    return hash_file(path.resolve(strict=True))[0]
+    digest, generation = hash_file(path.resolve(strict=True))
+    if generation != version[1]:
+        raise ValueError(f"读取摘要前原图发生变化   {path.name}")
+    return digest
 
 
 def publish(staged, output):

@@ -1,7 +1,48 @@
 """Shared Tk task lifecycle for tools with one background job and a preview."""
 from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 import tkinter as tk
 from tkinter import messagebox, ttk
+
+
+class LatestProgress:
+    """One replaceable display update per task. Never use for results or per-frame records."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._event = None
+
+    def put(self, event):
+        with self._lock:
+            self._event = event
+
+    def take(self):
+        with self._lock:
+            event, self._event = self._event, None
+            return event
+
+
+def watch_task(widget, future, finish, on_poll=None, *, preview=False):
+    """Observe one job on Tk's thread. A failing display cannot unlock a running job."""
+    progress_error = None
+    delay = 4 if preview else 50
+
+    def poll():
+        nonlocal progress_error, delay
+        # Sample completion before taking progress so the final event isn't missed.
+        finished = future.done()
+        if on_poll is not None and progress_error is None:
+            try:
+                on_poll(finished)
+            except Exception as error:
+                progress_error = error
+        if finished:
+            finish(progress_error)
+        else:
+            delay = min(50, delay * 2)
+            widget.after(delay, poll)
+
+    widget.after(delay, poll)
 
 
 def row(parent):
@@ -14,7 +55,11 @@ def chooser(parent, label, value, choose):
     line = row(parent)
     ttk.Label(line, text=label, width=9).pack(side="left")
     ttk.Button(line, text="选择", width=6, command=choose).pack(side="right")
-    entry = ttk.Entry(line, textvariable=value, state="readonly")
+    path_field(line, value)
+
+
+def path_field(parent, value):
+    entry = ttk.Entry(parent, textvariable=value, state="readonly")
     entry.pack(fill="x", expand=True, padx=6)
     value.trace_add("write", lambda *_: entry.after_idle(entry.xview_moveto, 1))
 
@@ -98,22 +143,7 @@ class ToolWindow(tk.Toplevel):
             fail(error)
             return
 
-        progress_error = None
-
-        def poll():
-            nonlocal progress_error
-            # Sample completion before draining events so the final update
-            # cannot race with completion and spill into the next task.
-            finished = future.done()
-            if on_poll is not None and progress_error is None:
-                try:
-                    on_poll(finished)
-                except Exception as error:
-                    # A failed display must not unlock a still-running job.
-                    progress_error = error
-            if not finished:
-                self.after(60, poll)
-                return
+        def finish(progress_error):
             unlock()
             try:
                 done(future.result())
@@ -122,7 +152,7 @@ class ToolWindow(tk.Toplevel):
             except Exception as error:
                 fail(error)
 
-        self.after(60, poll)
+        watch_task(self, future, finish, on_poll, preview=preview)
 
     def close(self):
         if self.busy:

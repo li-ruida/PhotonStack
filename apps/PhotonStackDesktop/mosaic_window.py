@@ -1,14 +1,13 @@
 """Review ordered panels and run the worker's scientific FITS mosaic command."""
 from dataclasses import dataclass, replace
 from pathlib import Path
-from queue import SimpleQueue
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import mosaic_jobs
 import relink
 from project_files import native, reference
-from tool_window import ToolWindow
+from tool_window import LatestProgress, ToolWindow
 
 
 @dataclass(frozen=True)
@@ -231,12 +230,12 @@ class MosaicWindow(ToolWindow):
         self.project.check_edit_target(output)
         paths = [p.path for p in self.panels]
         expected = [p.digest for p in self.panels]
-        events = SimpleQueue()
+        events = LatestProgress()
         self.refresh()
 
         def update(_):
-            while not events.empty():
-                event = events.get()
+            event = events.take()
+            if event is not None:
                 self.progress["value"] = event["progress"]
                 self.status.set(f'正在拼接    ·    {STAGES.get(event["stage"], event["stage"])}')
 

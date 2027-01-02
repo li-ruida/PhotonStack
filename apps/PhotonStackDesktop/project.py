@@ -255,7 +255,8 @@ class Project:
         # Projects attach decisions to identities. Only recipes use a positional
         # vector, which can become stale after reordering or clearing decisions.
         overrides, _ = _saved_decisions(saved)
-        decisions = [overrides.get(asset_identity(p), "auto") for p in self.inputs]
+        # With no marks there is no identity to match, even for offline lights.
+        decisions = [overrides.get(asset_identity(p), "auto") for p in self.inputs] if overrides else []
         values["selection.overrides"] = ",".join(decisions) if any(v != "auto" for v in decisions) else ""
         self._sequence_settings(values)
         return {key: values.get(key, default) for key, default in defaults.items()}
@@ -425,12 +426,16 @@ class Project:
             saved["lastReport"] = report
         if selected is not None:
             state.setdefault("workspaceState", {})["selectedAssetID"] = self.lights[selected]["id"]
-        known = {asset_identity(a["originalURL"]) for a in state["assets"]}
+        known = None
         for key, role in CALIBRATION.items():
             for source in paths_in_list(values[key]):
-                identity = asset_identity(source)
                 local = local_path(source)
-                if local is not None and identity not in known:
+                if local is None:
+                    continue
+                if known is None:
+                    known = {asset_identity(a["originalURL"]) for a in state["assets"]}
+                identity = asset_identity(source)
+                if identity not in known:
                     state["assets"].append(asset(local, role))
                     known.add(identity)
         state["updatedAt"] = now()

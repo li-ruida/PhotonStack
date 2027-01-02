@@ -12,7 +12,7 @@ from unittest.mock import patch
 from test_worker import Worker, digest, light
 import journal
 from project import Project, paths_in_list
-from project_files import native, reference
+from project_files import asset_identity, content_digest, native, reference, stamp
 from worker import quoted
 
 CLI = Path(sys.argv.pop(1)).resolve()
@@ -98,6 +98,27 @@ class Projects(unittest.TestCase):
                          "auto,auto,auto,auto,reject,keep")
         saved["overrides"].clear()
         self.assertEqual(project.settings(self.worker.defaults)["selection.overrides"], "")
+
+    def test_unmarked_settings_skip_identity_walk_but_save_still_validates_assets(self):
+        defaults = self.worker.defaults
+        with patch("project.asset_identity", wraps=asset_identity) as resolve:
+            self.assertEqual(self.project.settings(defaults), defaults)
+            resolve.assert_not_called()
+            self.project.save(self.package, defaults)
+            self.assertEqual(resolve.call_count, len(self.sources))
+        self.assertEqual(Project.open(self.package).settings(defaults), defaults)
+        self.project.data["assets"][1]["originalURL"] = self.sources[0].as_uri()
+        with self.assertRaisesRegex(ValueError, "重复"):
+            self.project.save(self.package, defaults)
+
+    def test_digest_must_match_the_observed_generation(self):
+        path = self.root / "已替换.fits"
+        light(path, 1)
+        version = stamp(path.stat())
+        self.assertEqual(content_digest(path, version), digest(path).hex())
+        path.write_bytes(b"replacement")
+        with self.assertRaisesRegex(ValueError, "发生变化"):
+            content_digest(path, version)
 
     def test_tampered_database_rejected(self):
         self.project.save(self.package, self.settings)

@@ -79,7 +79,8 @@ class ProjectPanel:
     def start(self, project, values, revisions):
         for key, value in values.items():
             self.app.values[key].set(value)
-        self.app.reset_frames(project.inputs)
+        report = (project.data.get("deepSkySettings") or {}).get("lastReport")
+        self.app.reset_frames(project.inputs, report)
         self.project, self.saved = project, values
         self.refresh(revisions)
         state = project.data.get("workspaceState", {})
@@ -88,10 +89,6 @@ class ProjectPanel:
                 self.app.frames.selection_set(str(i))
                 self.app.frames.see(str(i))
                 break
-        report = (project.data.get("deepSkySettings") or {}).get("lastReport")
-        if matches_inputs(report, self.app.inputs):
-            self.app.report = report
-            self.app.refresh(keep=True)
         edits = len(project.data.get("editGraph", {}).get("operations", []))
         panels = len(project.mosaic_panels)
         note = f"    ·    {panels} 块面板，见处理工具 → 面板拼接" if panels else ""

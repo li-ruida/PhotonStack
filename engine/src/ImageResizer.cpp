@@ -9,6 +9,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "StraightAlphaSampling.hpp"
 
@@ -23,7 +24,20 @@ ResizeResult resizeError(std::string code, std::string message) {
     return result;
 }
 
+ResizeResult allocationError() {
+    return resizeError("MemoryAllocationFailed", "Unable to allocate the resized image");
+}
+
 } // namespace
+
+std::optional<ResizeResult> detail::resizeStorageError(const ImageBuffer& output) {
+    const auto pixels = output.pixelCount();
+    if (!output.channels || pixels > std::numeric_limits<std::size_t>::max() / output.channels) {
+        return resizeError("ImageDimensionsInvalid", "Resized image sample count exceeds the supported limit");
+    }
+    if (pixels * output.channels > output.pixels.max_size()) return allocationError();
+    return std::nullopt;
+}
 
 ResizeResult ImageResizer::resizeToWidth(const ImageBuffer& input, std::uint32_t targetWidth) const {
     if (input.empty() || input.channels != 4 || input.pixels.size() != input.sampleCount() ||
@@ -41,10 +55,6 @@ ResizeResult ImageResizer::resizeToWidth(const ImageBuffer& input, std::uint32_t
         return resizeError("ImageDimensionsInvalid", "Resized image dimensions exceed the supported limit");
     }
     const auto targetHeight = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(targetHeightValue));
-    const auto pixelCount = static_cast<std::size_t>(targetWidth) * targetHeight;
-    if (pixelCount > std::numeric_limits<std::size_t>::max() / input.channels) {
-        return resizeError("ImageDimensionsInvalid", "Resized image sample count exceeds the supported limit");
-    }
 
     ImageBuffer output;
     output.width = targetWidth;
@@ -53,14 +63,15 @@ ResizeResult ImageResizer::resizeToWidth(const ImageBuffer& input, std::uint32_t
     output.format = input.format;
     output.colorEncoding = input.colorEncoding;
     output.sourceBitsPerChannel = input.sourceBitsPerChannel;
+    if (auto error = detail::resizeStorageError(output)) return std::move(*error);
     std::vector<float> columns;
     try {
+        output.pixels.assign(output.sampleCount(), 0.0F);
         columns = detail::sourceColumns(input.width, targetWidth);
-        output.pixels.assign(pixelCount * input.channels, 0.0F);
     } catch (const std::bad_alloc&) {
-        return resizeError("MemoryAllocationFailed", "Unable to allocate the resized image");
+        return allocationError();
     } catch (const std::length_error&) {
-        return resizeError("MemoryAllocationFailed", "Unable to allocate the resized image");
+        return allocationError();
     }
 
     const float scaleY = static_cast<float>(input.height) / static_cast<float>(targetHeight);

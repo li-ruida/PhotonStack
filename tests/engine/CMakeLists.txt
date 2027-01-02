@@ -243,7 +243,7 @@ add_test(NAME photonstack_meteor_background_tests COMMAND photonstack_meteor_bac
 add_executable(photonstack_worker_pool_tests WorkerPoolTests.cpp)
 target_link_libraries(photonstack_worker_pool_tests PRIVATE photonstack_engine)
 add_test(NAME photonstack_worker_pool_tests COMMAND photonstack_worker_pool_tests)
-set_tests_properties(photonstack_worker_pool_tests PROPERTIES TIMEOUT 30)
+set_tests_properties(photonstack_worker_pool_tests PROPERTIES TIMEOUT 30 LABELS cpu-worker)
 
 add_executable(photonstack_cpu_parallel_tests CPUParallelTests.cpp)
 target_link_libraries(photonstack_cpu_parallel_tests PRIVATE photonstack_engine)

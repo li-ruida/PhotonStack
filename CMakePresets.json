@@ -52,7 +52,7 @@
       "configurePreset": "worker",
       "targets": [
         "photonstack", "photonstack_imaging_tests", "photonstack_raster_tests",
-        "photonstack_execution_plan_tests", "photonstack_preview_tests"
+        "photonstack_execution_plan_tests", "photonstack_preview_tests", "photonstack_worker_pool_tests"
       ]
     }
   ],

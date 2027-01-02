@@ -15,7 +15,7 @@ inline std::size_t hardwareWorkerLimit() {
     static const auto limit = std::clamp(workerTopology().logical, 1U, 32U);
     return limit;
 }
-inline thread_local std::size_t rangeWorkerLimit = hardwareWorkerLimit();
+extern thread_local std::size_t rangeWorkerLimit;
 struct ScopedRangeWorkerLimit {
     const std::size_t previous = rangeWorkerLimit;
     explicit ScopedRangeWorkerLimit(std::size_t limit) { rangeWorkerLimit = std::max<std::size_t>(1, std::min(previous, limit)); }

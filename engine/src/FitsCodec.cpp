@@ -1216,7 +1216,7 @@ static ImageReadResult thumbnail16(std::istream& file, const FitsHeader& header,
         tile.width = tile.height = 2;
         tile.pixels.assign(16, 1.F);
         for (auto y = first; y < last; ++y) {
-            const float sy = detail::sourcePosition(y, scaleY);
+            const float sy = detail::sourcePosition(static_cast<std::uint32_t>(y), scaleY);
             const int top = int(sy);
             for (unsigned x = 0; x < width; ++x) {
                 const float sx = columns[x];

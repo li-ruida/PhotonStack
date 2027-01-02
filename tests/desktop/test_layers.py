@@ -123,6 +123,29 @@ def channels(worker, root):
         replay = jobs.compose(worker, root / (preset + "-重放"), sources, expressions, True, verified)
         assert digest(replay.path) == digest(result.path)
         assert {result.path, *result.companions} == set(result.path.parent.iterdir())
+    # Keep the verified source and digest, but give the recipe a different
+    # spelling of its parent, as can happen with Windows short directory names.
+    recipe = root / "HOO/recipe.txt"
+    previous = jobs.open_channels(worker, recipe)
+    original = next(s["path"] for s in previous["sources"] if s["name"] == "Ha")
+    other_name = str(root / "HOO" / ".." / "Ha.fits")
+    def quote(name):
+        return json.dumps(name, ensure_ascii=False)
+
+    saved = recipe.read_text(encoding="utf-8")
+    assert quote(original) in saved
+    recipe.write_text(saved.replace(quote(original), quote(other_name)), encoding="utf-8")
+    sources = {k: str(root / (k + ".fits")) for k in ("Ha", "OIII")}
+    expressions = jobs.PRESETS["HOO"][1]
+    # A changed recipe still requires reopening, even if the image is unchanged.
+    fails(jobs.compose, worker, root / "stale", sources, expressions, True, previous)
+    verified = jobs.open_channels(worker, recipe)
+    assert verified["sources"] != previous["sources"]
+    replay = jobs.compose(worker, root / "alias", sources, expressions, True, verified)
+    assert digest(replay.path) == digest(recipe.parent / "RGB.fits")
+    copy = root / "copy.fits"
+    copy.write_bytes(Path(sources["Ha"]).read_bytes())
+    fails(jobs.compose, worker, root / "copy", dict(sources, Ha=str(copy)), expressions, True, verified)
     write(root / "SII.fits", [0] * 48)
     fails(jobs.open_channels, worker, root / "SHO/recipe.txt")
 

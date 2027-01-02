@@ -21,13 +21,19 @@ actor GaiaResponseCache {
         url.scheme == "https" && url.host == "gea.esac.esa.int" && url.user == nil && url.password == nil && url.port == nil &&
         ["/tap-server/tap/sync", "/data-server/data"].contains(url.path)
     }
-    static func network(_ url: URL, observe: Observe) async throws -> Data {
+    static func configuration(for url: URL) throws -> URLSessionConfiguration {
         guard allowed(url) else { throw GaiaDataError.invalid("Unsupported Gaia endpoint") }
         let config = URLSessionConfiguration.ephemeral
-        // A measured 40-source response took 108 s while still transferring.
-        // Retain an idle timeout and cancellation, but allow a slow full batch.
-        config.timeoutIntervalForRequest = 60; config.timeoutIntervalForResource = 300; config.httpShouldSetCookies = false
-        let session = URLSession(configuration: config)
+        // XP can spend over two minutes preparing its first byte, then stream
+        // for several minutes. Keep the shorter limits for catalog queries.
+        let spectra = url.path == "/data-server/data"
+        config.timeoutIntervalForRequest = spectra ? 180 : 60
+        config.timeoutIntervalForResource = spectra ? 900 : 300
+        config.httpShouldSetCookies = false
+        return config
+    }
+    static func network(_ url: URL, observe: Observe) async throws -> Data {
+        let session = URLSession(configuration: try configuration(for: url))
         defer { session.invalidateAndCancel() }
         var request = URLRequest(url: url); request.setValue("PhotonStack/GaiaDR3", forHTTPHeaderField: "User-Agent")
         let (bytes, response) = try await session.bytes(for: request)

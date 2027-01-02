@@ -58,6 +58,13 @@ for _ in 0..<100 {
     Thread.sleep(forTimeInterval: 0.1)
 }
 guard ready else { fputs("QA accessibility tree did not become ready\n", stderr); exit(1) }
+if CommandLine.arguments.contains("--background-capture") {
+    // The inactive window's external tree can omit the inspector. The host
+    // performs its own accessibility actions and verifies the resulting UI.
+    guard NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "dev.photonstack.qualityqa" else { exit(1) }
+    try "ready\n".write(toFile: CommandLine.arguments[3], atomically: true, encoding: .utf8)
+    exit(0)
+}
 // Select the real Finish entry after scene restoration. Repeated QA launches
 // may restore a hidden inspector before the scenario notification is delivered.
 if ["basic", "advanced", "tool", "curves"].contains(scene),
@@ -168,11 +175,9 @@ if let primary = find(application, identifier: "journey.next", depth: 0) {
 // activation request alone. The external driver raises only its verified QA pid.
 guard let running = NSRunningApplication(processIdentifier: pid),
       running.bundleIdentifier == "dev.photonstack.qualityqa" else { exit(1) }
-if !CommandLine.arguments.contains("--background-capture") {
-    _ = running.activate(options: [])
-    if let windows = attribute(application, kAXWindowsAttribute) as? [AXUIElement], let window = windows.first {
-        _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-    }
+_ = running.activate(options: [])
+if let windows = attribute(application, kAXWindowsAttribute) as? [AXUIElement], let window = windows.first {
+    _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
 }
 // Matrix cases use the specified ideal width, independent of a prior isolated
 // resize test's scene restoration. Older baselines have no adjustable divider.

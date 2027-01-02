@@ -57,6 +57,13 @@ final class QAAutomation {
                 try await waitForIdentifier("review.search")
             case "basic", "advanced", "tool", "curves":
                 NotificationCenter.default.post(name: .photonStackOpenFinishing, object: nil)
+                if backgroundCapture && scene != "basic" {
+                    try await pressInspectorControl(scene == "curves" ? "finish.tab.curves" : "finish.tab.advanced")
+                    if scene == "tool" {
+                        try await pressInspectorControl("ghs.open")
+                        try await waitForIdentifier("ghs.save", enabled: true)
+                    }
+                }
                 if scene == "basic" { try await waitForIdentifier("finish.tab.basic") }
                 if scene == "advanced" {
                     try await waitForIdentifier("ghs.open")
@@ -186,9 +193,21 @@ final class QAAutomation {
         return result
     }
 
-    private func waitForIdentifier(_ identifier: String) async throws {
+    private func pressInspectorControl(_ identifier: String) async throws {
+        try await waitForIdentifier(identifier)
+        guard let node = elements().first(where: { self.identifier($0) == identifier }) else {
+            throw failure("Missing QA control: \(identifier)")
+        }
+        if (node as AnyObject).accessibilityPerformPress?() == true { return }
+        let action = NSSelectorFromString("accessibilityPerformAction:")
+        guard node.responds(to: action) else { throw failure("Cannot press QA control: \(identifier)") }
+        _ = node.perform(action, with: "AXPress")
+    }
+
+    private func waitForIdentifier(_ identifier: String, enabled: Bool = false) async throws {
         for _ in 0..<150 {
-            if elements().contains(where: { self.identifier($0) == identifier }) { return }
+            if let node = elements().first(where: { self.identifier($0) == identifier }),
+               !enabled || (node as AnyObject).isAccessibilityEnabled?() == true { return }
             try await Task.sleep(for: .milliseconds(100))
         }
         throw failure("Missing accessibility identifier: \(identifier)")

@@ -36,6 +36,7 @@ function(photonstack_analysis_identity target)
     Histogram ImageExport IntegerExportRange LinearMatch LocalContrast MasterRegistration
     MeasuredDeconvolution MeteorBackground MeteorLayerComposer MosaicBackgroundMatch MosaicBuilder
     MosaicDiagnostics MosaicSampling MultiscaleDenoiser MultiscaleSupport NoiseReducer NonlocalDenoiser PhotonStackBridge
+    Preview/DisplayRange Preview/PlanarThumbnail
     Preview/PreviewApertures Preview/PreviewNoise Preview/PreviewSky Preview/PreviewStars
     Preview/PreviewStructure Preview/PreviewTone PsfHomogenizer PsfMeasurement ReconstructionProtection
     ReviewRenderer ScientificDisplayBridge ScientificFitsExport SensorPatternBuilder SerSequence

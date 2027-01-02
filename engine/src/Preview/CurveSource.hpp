@@ -4,6 +4,7 @@
 #include "photonstack/FileDigest.hpp"
 #include "photonstack/FitsCodec.hpp"
 #include "photonstack/ImageResizer.hpp"
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -52,6 +53,19 @@ struct CurveSource {
     }
 };
 
+inline std::int64_t currentSeconds() {
+    using namespace std::chrono;
+    return duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
+}
+
+// Several writes can share one change-time tick (e.g. 4 ms on Linux).
+// Don't admit the current timestamp bucket into the cache, even when a
+// refreshed frame has exactly the same length and inode. Avoid a source
+// rehash on every slider event. This rule affects display reuse only.
+inline bool settledVersion(const FileVersion& version, std::int64_t nowSeconds) {
+    return version.changedSeconds > 0 && version.changedSeconds < nowSeconds - 2;
+}
+
 template<class Key>
 class CurveCache {
     std::mutex mutex;
@@ -67,9 +81,10 @@ public:
     }
 
     std::shared_ptr<const CurveSource> load(const Key& request, const std::filesystem::path& path,
-                                             const ImageReadOptions& options, std::uint32_t width) {
+                                             const ImageReadOptions& options, std::uint32_t width,
+                                             std::int64_t now = currentSeconds()) {
         // A one-off file export never evicts the active in-memory preview.
-        const bool retain = options.maximumDecodePixelSize != 0;
+        const bool retain = options.maximumDecodePixelSize != 0 && settledVersion(request.version, now);
         std::unique_lock lock(mutex);
         if (retain && key == request) return current;
         const auto ticket = retain ? ++generation : generation;

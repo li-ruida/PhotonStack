@@ -119,6 +119,27 @@ void checkSource(const fs::path& path) {
     }
 }
 
+void checkEqualFluxOrder() {
+    constexpr unsigned width = 96;
+    std::array<float, width * width> field{};
+    for (unsigned y = 7; y <= 79; y += 12)
+        for (unsigned x = 7; x <= 79; x += 12)
+            field[y * width + x] = 1;
+    // A faint neighbour raises the last star's double flux, but the
+    // rounded public flux of all 49 stars is still exactly one.
+    field[79 * width + 80] = 0x1p-27F;
+    const auto result = StarDetector{}.detectLuminance(width, width, field,
+        {.maxStars = 39, .robustStatistics = true, .countAllDetections = true});
+    require(result.ok && result.detectedCount == 49 && result.stars.size() == 39, "equal-flux catalog limit");
+    const auto& first = result.stars.front();
+    require(first.flux == 1 && first.x == 79 && first.y == 79, "double flux must take precedence");
+    for (unsigned i = 0; i < 38; ++i) {
+        const auto& star = result.stars[i + 1];
+        require(star.flux == 1 && star.x == 7 + (i % 7) * 12 && star.y == 7 + (i / 7) * 12,
+                "equal-flux stars must retain a deterministic row and column order at the cutoff");
+    }
+}
+
 // The native RGB weighted sums for (1, 1, 27) and twice that signal
 // change by one ULP if the red or blue multiply-add is rounded separately.
 void checkLuminance() {
@@ -146,6 +167,7 @@ void checkLuminance() {
 
 int main() {
     checkLuminance();
+    checkEqualFluxOrder();
     checkSimilaritySampling();
     std::error_code error;
     const auto root = platform::createCacheDirectory(fs::temp_directory_path(), platform::CacheKind::Stack, error);

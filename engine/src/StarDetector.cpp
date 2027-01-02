@@ -141,8 +141,6 @@ StarDetectionResult detectLuminanceBuffer(
         Star star;
         double flux = 0.0;
     };
-    // Each row keeps its raster order; merge rows before the legacy flux sort
-    // so equal-flux plateaus and separation decisions remain deterministic.
     std::vector<std::vector<RankedStar>> rowStars(height);
     detail::parallelRanges(
         height - 2 * options.border, std::max<std::size_t>(1, 65536 / width), [&](std::size_t first, std::size_t last) {
@@ -286,7 +284,12 @@ StarDetectionResult detectLuminanceBuffer(
     }
 
     std::sort(stars.begin(), stars.end(), [](const RankedStar& left, const RankedStar& right) {
-        return left.flux > right.flux;
+        // Descriptor matching can cut a catalog inside a group of equally
+        // bright stars. Break exact ties before filtering or taking a prefix,
+        // using the original double flux before rounding to float.
+        if (left.flux != right.flux) return left.flux > right.flux;
+        if (left.star.y != right.star.y) return left.star.y < right.star.y;
+        return left.star.x < right.star.x;
     });
     std::vector<Star> filteredStars;
     filteredStars.reserve(std::min(stars.size(), options.maxStars));

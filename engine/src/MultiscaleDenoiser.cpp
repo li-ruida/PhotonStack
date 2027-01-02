@@ -1,98 +1,14 @@
 #include "Luminance.hpp"
-#include "photonstack/ParallelRanges.hpp"
+#include "Denoise.hpp"
+#include "MultiscaleSupport.hpp"
 #include "photonstack/MultiscaleDenoiser.hpp"
 #include <algorithm>
 #include <cmath>
 #include <vector>
 
 namespace photonstack {
-namespace {
-int reflect(int x, int size) {
-    if (size == 1) return 0;
-    const int period = 2 * (size - 1);
-    x %= period; if (x < 0) x += period;
-    return x < size ? x : period - x;
-}
-double median(std::vector<float>& values) {
-    auto middle = values.begin() + values.size() / 2;
-    std::nth_element(values.begin(), middle, values.end()); return *middle;
-}
-// At most 6 levels with radius 2..64. Each horizontal window contains
-// at most 129 hits, and each 2-D window at most 16,641. Count in integers
-// so the order of the two passes cannot change the support weights.
-std::vector<float> structureSupport(const std::vector<float>& current, const std::vector<float>& next,
-                                    unsigned w, unsigned h, double threshold, unsigned radius) {
-    std::vector<std::uint8_t> rows(current.size());
-    detail::parallelRanges(h, std::max(1u, 32768 / w), [&](std::size_t first, std::size_t last) {
-        std::vector<unsigned> prefix(std::size_t(w) + 1);
-        for (auto y = first; y < last; ++y) {
-            const auto offset = y * w;
-            for (unsigned x = 0; x < w; ++x) {
-                const float value = current[offset + x] - next[offset + x];
-                prefix[x + 1] = prefix[x] + (std::abs(value) > threshold);
-            }
-            for (unsigned x = 0; x < w; ++x) {
-                const auto left = x > radius ? x - radius : 0;
-                const auto right = std::min(w, x + radius + 1);
-                rows[offset + x] = std::uint8_t(prefix[right] - prefix[left]);
-            }
-        }
-    });
-    std::vector<float> support(current.size());
-    // Adjacent columns share cache lines. Each worker owns its column range
-    // throughout the vertical sliding sum, including the two clipped edges.
-    detail::parallelRanges(w, std::max(32u, 32768 / h), [&](std::size_t first, std::size_t last) {
-        std::vector<unsigned> counts(last - first);
-        unsigned bottom = 0;
-        for (unsigned y = 0; y < h; ++y) {
-            const auto top = y > radius ? y - radius : 0;
-            if (top > 0)
-                for (auto x = first; x < last; ++x)
-                    counts[x - first] -= rows[std::size_t(top - 1) * w + x];
-            while (bottom < std::min(h, y + radius + 1)) {
-                for (auto x = first; x < last; ++x)
-                    counts[x - first] += rows[std::size_t(bottom) * w + x];
-                ++bottom;
-            }
-            for (auto x = first; x < last; ++x) {
-                const auto left = x > radius ? x - radius : 0;
-                const auto right = std::min<std::size_t>(w, x + radius + 1);
-                const auto area = (right - left) * (bottom - top);
-                support[std::size_t(y) * w + x] = float(std::min(1., 8. * counts[x - first] / area));
-            }
-        }
-    });
-    return support;
-}
+using detail::denoise::structureSupport;
 
-void smooth(const std::vector<float>& input, unsigned w, unsigned h, int step,
-            std::vector<float>& temporary, std::vector<float>& output) {
-    constexpr float k[5] = {1.f/16, 4.f/16, 6.f/16, 4.f/16, 1.f/16};
-    detail::parallelRows(w, h, [&](int y) noexcept {
-        const auto base = std::size_t(y) * w;
-        for (unsigned x = 0; x < w; ++x) {
-            double sum = 0;
-            if (x >= unsigned(2 * step) && x + 2 * step < w) {
-                for (int i = -2; i <= 2; ++i) sum += k[i+2] * input[base + x + i*step];
-            } else {
-                for (int i = -2; i <= 2; ++i) sum += k[i+2] * input[base + reflect(int(x) + i*step, w)];
-            }
-            temporary[base + x] = float(sum);
-        }
-    });
-    detail::parallelRows(w, h, [&](int y) noexcept {
-        const float* row[5];
-        for (int i = -2; i <= 2; ++i)
-            row[i + 2] = temporary.data() + std::size_t(reflect(y + i*step, h)) * w;
-        for (unsigned x = 0; x < w; ++x) {
-            double sum = 0;
-            for (int i = 0; i < 5; ++i) sum += k[i] * row[i][x];
-            output[std::size_t(y) * w + x] = float(sum);
-        }
-    });
-}
-
-}
 NonlocalDenoiseResult MultiscaleDenoiser::apply(const ImageBuffer& image, const ImageBuffer& blend,
                                                const MultiscaleDenoiseOptions& options,
                                                const ImageBuffer* noiseReference) const {
@@ -101,7 +17,7 @@ NonlocalDenoiseResult MultiscaleDenoiser::apply(const ImageBuffer& image, const 
         blend.width!=image.width || blend.height!=image.height || blend.channels!=1 || blend.pixels.size()!=image.pixelCount())
         return fail("Multiscale denoising requires RGB and a matching grayscale blend map");
     if (!std::isfinite(options.luminance) || !std::isfinite(options.chroma) || options.luminance<0 || options.luminance>1 ||
-        options.chroma<0 || options.chroma>1 || options.scales<1 || options.scales>6 ||
+        options.chroma<0 || options.chroma>1 || options.scales<1 || options.scales>detail::denoise::maxScales ||
         (options.noiseReferenceScope != MultiscaleNoiseReferenceScope::AllComponents &&
          options.noiseReferenceScope != MultiscaleNoiseReferenceScope::LuminanceOnly))
         return fail("Invalid multiscale strength or scale count");
@@ -125,12 +41,24 @@ NonlocalDenoiseResult MultiscaleDenoiser::apply(const ImageBuffer& image, const 
     if(options.luminance==0 && options.chroma==0) return result;
     const auto count=image.pixelCount();
     // Process planes separately to bound peak memory at full sensor resolution.
-    std::vector<std::vector<float>> luminanceSupport(options.scales);
-    std::vector<float> scratch(count), next(count), noiseNext;
+    std::vector<std::vector<std::uint16_t>> luminanceSupport(options.scales);
+    std::vector<std::uint8_t> rows;
+    std::vector<float> samples;
+    std::vector<float> scratch(count), next(count), current(count), removed(count);
+    std::vector<float> noiseNext, noiseCurrent;
     const auto pixels = [&](auto body) {
         detail::parallelRanges(count, 32768, [&](std::size_t first, std::size_t last) {
             for (auto p = first; p < last; ++p) body(p);
         });
+    };
+    const auto noise = [&](const auto& fine, const auto& coarse) {
+        samples.clear();
+        const auto stride = std::max<std::size_t>(1, count / 200000);
+        for (std::size_t p = 0; p < count; p += stride)
+            if (blend.pixels[p] > .5F) samples.push_back(fine[p] - coarse[p]);
+        if (samples.size() < 32) return 0.;
+        const double center = detail::denoise::median(samples);
+        return 1.4826 * detail::denoise::medianDeviation(samples, center);
     };
     for(unsigned component=0;component<3;++component) {
         const double amount=component==0?options.luminance:options.chroma;
@@ -139,7 +67,7 @@ NonlocalDenoiseResult MultiscaleDenoiser::apply(const ImageBuffer& image, const 
             options.noiseReferenceScope==MultiscaleNoiseReferenceScope::AllComponents);
         const bool preserveSceneSupport = component==0 && noiseReference && options.chroma>0 &&
             options.noiseReferenceScope==MultiscaleNoiseReferenceScope::LuminanceOnly;
-        std::vector<float> current(count), removed(count,0), noiseCurrent;
+        if (component != 0) std::fill(removed.begin(), removed.end(), 0.F);
         if (useReference) {
             noiseCurrent.resize(count);
             noiseNext.resize(count);
@@ -155,42 +83,39 @@ NonlocalDenoiseResult MultiscaleDenoiser::apply(const ImageBuffer& image, const 
                 noiseCurrent[p] = componentAt(noiseReference->pixels.data() + p * noiseReference->channels);
         });
         for(unsigned scale=0;scale<options.scales;++scale) {
-            smooth(current, image.width, image.height, 1 << scale, scratch, next);
-            if (useReference) smooth(noiseCurrent, image.width, image.height, 1 << scale, scratch, noiseNext);
-            std::vector<float> samples; const auto stride=std::max<std::size_t>(1,count/200000);
-            for(std::size_t p=0;p<count;p+=stride) if(blend.pixels[p]>.5F)
-                samples.push_back(useReference ? noiseCurrent[p]-noiseNext[p] : current[p]-next[p]);
-            if(samples.size()<32) break;
-            const double center=median(samples);
-            for(auto& value:samples) value=float(std::abs(value-center));
-            const double sigma=1.4826*median(samples);
+            detail::denoise::smooth<float>(current, image.width, image.height, 1 << scale, scratch, next);
+            if (useReference) detail::denoise::smooth<float>(noiseCurrent, image.width, image.height, 1 << scale, scratch, noiseNext);
+            const unsigned radius = 2U << scale;
+            auto& luma = luminanceSupport[scale];
+            const double sigma = useReference ? noise(noiseCurrent, noiseNext) : noise(current, next);
+            if (samples.size() < 32) break;
             if(preserveSceneSupport) {
                 // Color protection must not change just because the luminance
                 // threshold uses an independent noise estimate. This also runs
                 // for a zero-noise reference, where luminance is a bypass.
-                samples.clear();
-                for(std::size_t p=0;p<count;p+=stride) if(blend.pixels[p]>.5F)
-                    samples.push_back(current[p] - next[p]);
-                const double sceneCenter=median(samples);
-                for(auto& value:samples) value=float(std::abs(value-sceneCenter));
-                const double sceneSigma=1.4826*median(samples);
-                if(sceneSigma>1.e-10)
-                    luminanceSupport[scale]=structureSupport(current, next, image.width, image.height, 4*sceneSigma,2U<<scale);
+                const double sceneSigma = noise(current, next);
+                if (sceneSigma > 1.e-10) {
+                    luma.resize(count);
+                    structureSupport(current, next, image.width, image.height, 4 * sceneSigma, radius, rows,
+                        [&](std::size_t p, std::uint16_t hits, std::size_t) { luma[p] = hits; });
+                }
             }
-            if(sigma>1.e-10) {
-                const double threshold=(component==0?2.0:2.8)*sigma;
-                auto support=structureSupport(current, next, image.width, image.height, 2*threshold,2U<<scale);
-                const auto& luma = luminanceSupport[scale];
-                pixels([&](std::size_t p) {
-                    const float protectedWeight = component && !luma.empty() ? std::max(support[p], luma[p]) : support[p];
-                    const double detail=double(current[p])-next[p];
-                    // Firm threshold: strong detail is unchanged, weak detail is
-                    // suppressed continuously; coarse structure is never removed.
-                    const double keep = std::clamp((std::abs(detail)-threshold)/threshold,0.0,1.0);
-                    removed[p] += float(detail * (1 - keep) * (1 - protectedWeight));
-                });
-                if (component == 0 && !preserveSceneSupport && options.chroma > 0)
-                    luminanceSupport[scale] = std::move(support);
+            if (sigma > 1.e-10) {
+                const double threshold = (component == 0 ? 2.0 : 2.8) * sigma;
+                const bool saveLuma = component == 0 && !preserveSceneSupport && options.chroma > 0;
+                if (saveLuma) luma.resize(count);
+                const bool useLuma = component != 0 && !luma.empty();
+                structureSupport(current, next, image.width, image.height, 2 * threshold, radius, rows,
+                    [&](std::size_t p, std::uint16_t hits, std::size_t area) {
+                        // Both windows have the same area. The weight increases
+                        // monotonically with hits, so their maximum needs one division.
+                        if (saveLuma) luma[p] = hits;
+                        if (useLuma) hits = std::max(hits, luma[p]);
+                        const float protectedWeight = float(std::min(1., 8. * hits / area));
+                        const double detail = double(current[p]) - next[p];
+                        const double keep = std::clamp((std::abs(detail)-threshold)/threshold, 0.0, 1.0);
+                        removed[p] += float(detail * (1 - keep) * (1 - protectedWeight));
+                    });
             }
             current.swap(next);
             if (useReference) noiseCurrent.swap(noiseNext);

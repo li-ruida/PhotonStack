@@ -175,8 +175,10 @@ def compose(worker, folder, sources, expressions, aligned, previous=None):
     if previous:
         recipe = Path(previous["directory"]) / "recipe.txt"
         verified = open_channels(worker, recipe)
-        selected = {name: Path(path).resolve() for name, path in sources.items()}
-        recorded = {s["name"]: Path(s["path"]) for s in verified["sources"]}
+        # The worker verifies the saved digests. Resolve both spellings here:
+        # Windows may expand a short directory name only on the Python side.
+        selected = {name: Path(path).resolve(strict=True) for name, path in sources.items()}
+        recorded = {s["name"]: Path(s["path"]).resolve(strict=True) for s in verified["sources"]}
         if verified["sources"] != previous["sources"] or selected != recorded:
             raise ValueError("已打开配方的来源发生变化，请重新打开或新建配方。")
         args = ["channel-replay", "--recipe", recipe]

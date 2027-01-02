@@ -7,6 +7,7 @@ final class QAAutomation {
     let configuration: QAConfiguration
     let model: PhotonStackWorkspaceModel
     let root: URL
+    let backgroundCapture = CommandLine.arguments.contains("--qa-background-capture")
     private var started = false
     var accessibilityEnvironment: [String: Bool] = [:]
 
@@ -203,6 +204,12 @@ final class QAAutomation {
 
     func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
     func activateForCapture(_ window: NSWindow) async throws {
+        if backgroundCapture {
+            // This separate layout probe never asserts active control colors or keyboard focus.
+            guard window.isVisible else { throw failure("QA surface is not visible") }
+            try await Task.sleep(for: .milliseconds(100))
+            return
+        }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         for _ in 0..<20 {
@@ -249,6 +256,7 @@ final class QAAutomation {
                 "actualWindowPt": rectangle(window.frame), "contentLayoutPt": rectangle(window.contentLayoutRect),
                 "windowMinimumPt": ["width": window.minSize.width, "height": window.minSize.height],
                 "activeWindowPt": rectangle(active.frame), "backingScale": window.backingScaleFactor,
+                "backgroundCapture": backgroundCapture,
                 "applicationActive": NSApp.isActive, "activeWindowIsKey": active.isKeyWindow,
                 "canvasViewports": canvases, "screenshotSurface": active == window ? "main-window" : "attached-sheet",
                 "pid": ProcessInfo.processInfo.processIdentifier]

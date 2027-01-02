@@ -43,6 +43,10 @@ def read(file):
  return {k:list(data[j::len(keys)]) for j,k in enumerate(keys)}
 s=read('sources.xyls');n=len(s['X']);mode=Path(sys.argv[0]).stem
 if mode=='unsolved':sys.exit(0)
+if mode=='verbose':
+    sys.stdout.buffer.write(b'solver stdout\n')
+    sys.stdout.flush()
+    sys.stderr.buffer.write(b'solver stderr\n')
 # Independent inverse gnomonic transform, chosen pointing across RA=0.
 a=math.radians(359.9);d=math.radians(30)
 def world(x,y):
@@ -73,7 +77,7 @@ def setUpModule():
     subprocess.run([sys.executable, '-m', 'PyInstaller', '--onedir', '--noupx', '--log-level', 'WARN',
                     'solver.py'], cwd=base, check=True)
     windows_tools = base/'dist'/'solver'
-    for name in ['wrong','unsolved','noheld']:
+    for name in ['wrong','unsolved','noheld','verbose']:
         shutil.copy2(windows_tools/'solver.exe', windows_tools/(name+'.exe'))
 
 def setup(p):
@@ -87,7 +91,7 @@ def setup(p):
     index=p/'index.fits';index.write_bytes(b'fixture index, not a real sky catalog')
     if os.name == 'nt':
         return source,index
-    for name in ['solver','wrong','unsolved','noheld']:
+    for name in ['solver','wrong','unsolved','noheld','verbose']:
         f=p/name;f.write_text('#!'+sys.executable+'\n'+FIXTURE);f.chmod(0o755)
     sleeper = p/'sleep'
     sleeper.write_text('#!/bin/sh\n/bin/sleep 60 &\necho "$!" > child.tmp\n/bin/mv child.tmp child.pid\nwait\n')
@@ -110,6 +114,8 @@ class PlateSolve(unittest.TestCase):
             replay=subprocess.run([CLI,'plate-solve-replay','--recipe',p/'out/recipe.txt','--output-dir',p/'replay'],capture_output=True,text=True)
             self.assertEqual(replay.returncode,0,replay.stdout+replay.stderr)
             self.assertEqual((p/'out/solved.fits').read_bytes(),(p/'replay/solved.fits').read_bytes())
+            for directory in (p/'out', p/'replay'):
+                self.assertFalse((directory/'solver.log').exists())
             exported=subprocess.run([CLI,'plate-solve-export','--recipe',p/'out/recipe.txt','--output-dir',p/'exported'],capture_output=True,text=True)
             self.assertEqual(exported.returncode,0,exported.stdout+exported.stderr)
             self.assertEqual((p/'out/solved.fits').read_bytes(),(p/'exported/solved.fits').read_bytes())
@@ -119,6 +125,14 @@ class PlateSolve(unittest.TestCase):
             (p/'out/solution.corr').write_bytes(b'corrupt')
             self.assertNotEqual(subprocess.run([CLI,'plate-solve-inspect','--recipe',p/'out/recipe.txt'],capture_output=True).returncode,0)
 
+    def test_success_keeps_solver_diagnostics_verbatim(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            setup(p)
+            result = subprocess.run(command(p, solver='verbose'), capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((p/'out/solver.log').read_bytes(), b'solver stdout\nsolver stderr\n')
+
     def test_false_solutions_and_dependencies(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d);source,index=setup(p)
@@ -126,6 +140,7 @@ class PlateSolve(unittest.TestCase):
                 result=subprocess.run(command(p,name+'-out',name),capture_output=True,text=True)
                 self.assertNotEqual(result.returncode,0,name);self.assertFalse((p/(name+'-out')/'solved.fits').exists())
                 self.assertTrue((p/(name+'-out')/'failure.txt').exists())
+            self.assertEqual((p/'unsolved-out/solver.log').read_bytes(), b'')
             for extra in [['--timeout','0'],['--scale-low','2'],['--scale-low','3','--scale-high','2'],['--index-frame','FK5']]:
                 self.assertNotEqual(subprocess.run(command(p,extra=extra),capture_output=True).returncode,0)
             result=subprocess.run(command(p),capture_output=True,text=True);self.assertEqual(result.returncode,0,result.stdout)

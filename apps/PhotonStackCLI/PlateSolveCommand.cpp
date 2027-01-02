@@ -155,7 +155,16 @@ int runPlateSolve(const std::vector<std::string>& args){
         report<<"],\"residuals\":[";bool comma=false;for(const auto* residuals:{&fit,&held})for(const auto& v:*residuals){if(comma)report<<',';comma=true;report<<"{\"source\":"<<v.source<<",\"predictedX\":"<<v.predictedX<<",\"predictedY\":"<<v.predictedY<<",\"distance\":"<<v.distance<<'}';}report<<"]}\n";
         {std::ofstream out(output/"report.json");out<<report.str();out.flush();if(!out)throw std::runtime_error("Cannot save plate solve report");}
         r.products.clear();for(const auto& name:products)r.products[name]=fileSHA256(output/name);writeRecipe(output/"recipe.txt",r);
-        fs::remove_all(output/"indices");std::cout<<report.str();
+        fs::remove_all(output/"indices");
+        // A quiet solver leaves an empty capture. The app rejects empty files in
+        // published bundles. Keep real diagnostics intact, including on failure.
+        const auto log = output / "solver.log";
+        std::error_code ec;
+        if (fs::is_regular_file(fs::symlink_status(log, ec)) && fs::file_size(log, ec) == 0) {
+            fs::remove(log, ec);
+            if (ec) throw std::runtime_error("Cannot remove empty solver log");
+        }
+        std::cout<<report.str();
     }catch(const std::exception& failure){
         std::ifstream log(output/"solver.log",std::ios::binary);if(log){log.seekg(0,std::ios::end);auto length=log.tellg();log.seekg(std::max<std::streamoff>(0,static_cast<std::streamoff>(length)-4096));if(length>0){const std::string tail{std::istreambuf_iterator<char>(log), {}};std::cerr<<tail<<'\n';}}
         std::error_code ec;fs::remove(output/"solved.fits",ec);fs::remove(output/"recipe.txt",ec);fs::remove_all(output/"indices",ec);

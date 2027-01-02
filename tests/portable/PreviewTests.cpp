@@ -1,3 +1,4 @@
+#include "ImageResizer.hpp"
 #include "Platform/Paths.hpp"
 #include "Preview/CurveSource.hpp"
 #include "Preview/DisplayRange.hpp"
@@ -146,6 +147,21 @@ void checkPlanarThumbnails(const fs::path& path) {
     require(preview::readFitsThumbnail(path, t).errorCode == "InputReadFailed", "truncated fourth plane");
 }
 
+void checkResizeLimits() {
+    // Metadata only. A square of side 2^30 on a 64-bit host has a representable
+    // RGBA sample count, but even its column table alone would consume 4 GiB.
+    ImageBuffer output;
+    output.width = output.height = 1u << (std::numeric_limits<std::size_t>::digits / 2 - 2);
+    const auto oversized = detail::resizeStorageError(output);
+    require(oversized && oversized->errorCode == "MemoryAllocationFailed", "resize storage capacity");
+    output.width = output.height = std::numeric_limits<std::uint32_t>::max();
+    const auto overflow = detail::resizeStorageError(output);
+    require(overflow && overflow->errorCode == "ImageDimensionsInvalid", "resize sample count overflow");
+    output.width = 8256;
+    output.height = 5504;
+    require(!detail::resizeStorageError(output), "normal full-resolution resize");
+}
+
 void checkHalfCodeBoundary(const fs::path& path) {
     // At column 3, fma(3.5f, 32.f / 7, -.5f) rounds to 15.50000095.
     // Separate multiply/add would quantize alpha to 128 rather than 127.
@@ -290,6 +306,7 @@ int main() {
     require(!preview::settledVersion(version, 99) && !preview::settledVersion(version, 100) &&
             !preview::settledVersion(version, 102) && preview::settledVersion(version, 103),
             "coarse file change ticks must settle before preview reuse");
+    checkResizeLimits();
     checkHalfCodeBoundary(path);
     checkCacheAdmission(path);
     checkDisplayRanges();

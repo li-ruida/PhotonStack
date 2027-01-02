@@ -1,10 +1,16 @@
 #pragma once
 
+#include "photonstack/ImageResizer.hpp"
+
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace photonstack::detail {
+
+// Validate output geometry before allocating either pixels or coordinates.
+std::optional<ResizeResult> resizeStorageError(const ImageBuffer& output);
 
 // Match the original Apple Silicon pixel center with one rounding, even
 // where the compiler would otherwise split the product and subtraction.

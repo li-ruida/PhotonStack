@@ -109,17 +109,25 @@ helpers. Detection, mask geometry and repair have separate implementations.
 
 ### Preview accuracy
 
+[Cross-platform decisions and verification, in Chinese](architecture/README.zh-CN.md)
+
 Curve previews retain one immutable working grid, keyed by file version,
 dimensions, decode options and scientific-source requirements. A changed
 source invalidates reuse. A late decode cannot repopulate a cleared cache.
-One-off file exports leave the preview cache alone.
+One-off file exports leave the preview cache alone. Curve and tone previews
+skip cache admission for the current and two preceding change-time seconds.
+A file rewritten within a coarse timestamp tick can keep its inode and size.
 
 For small display previews of eligible single-plane 16-bit FITS, the decoder
 scans the entire plane for its exact normalization range. It reconstructs only
 the source pixels needed by the bilinear resizer. The original channel order,
-Bayer offsets and interpolation arithmetic apply. Scientific reads, unusual
-scaling, masked pixels and unsupported dimensions use the full path. The
-portable preview tests compare Float32 storage and rendered RGBA bytes.
+Bayer offsets and interpolation arithmetic apply. For display-normalized
+non-CFA planar FITS, the decoder streams the full physical range per color
+group, retains just the required neighbors and reuses straight-alpha sampling.
+Column and row centers have one explicit fused rounding across compilers.
+Scientific reads, non-finite masks, special color domains and unsupported
+layouts retain the full path. The portable preview tests compare Float32
+storage, decoded metadata, rendered RGBA and a fixed half-code alpha case.
 
 ## Workflow and project compatibility
 

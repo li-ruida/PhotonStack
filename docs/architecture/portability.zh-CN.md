@@ -16,7 +16,7 @@
 
 * [libjxl v0.11.1 的构建矩阵](https://github.com/libjxl/libjxl/blob/v0.11.1/.github/workflows/build_test.yml)把编译器、系统依赖及测试入口分开处理。这里保留两个构建层，避免只有基础库通过就放行带图像编解码器的工作进程。跨平台核对统一调用同一脚本，消除 PowerShell 连续运行多条原生命令时早期失败被后续退出码覆盖的路径。
 * [MSYS2 的 CI 指南](https://www.msys2.org/docs/ci/)和 [setup-msys2 的环境参数](https://github.com/msys2/setup-msys2/blob/44f5200f40cc9c28b5d3fdc83540783f92d61f5e/action.yml)明确区分 UCRT64、MINGW64 和 MSYS。沿用托管 Windows 镜像的 MSYS2，显式指定 UCRT64 和测试解释器。按[上游更新流程](https://www.msys2.org/docs/updating/)在临时 runner 里更新后重启 shell，再安装、记录依赖版本。Python/Tk 冻结用 runner 自带的 64 位 CPython 3.12。避免把编译器目录加到交付包的运行 PATH。
-* [checkout v6 的参数](https://github.com/actions/checkout/blob/d23441a48e516b6c34aea4fa41551a30e30af803/action.yml)允许关闭凭据持久化。CI 固定经上次运行确认的提交，只读仓库，无需发布权限。构建日志中保留依赖包版本。滚动镜像和 MSYS2 仓库仍会变化。
+* [checkout v6 的参数](https://github.com/actions/checkout/blob/d23441a48e516b6c34aea4fa41551a30e30af803/action.yml)允许关闭凭据持久化。[首次整合运行](https://github.com/li-ruida/PhotonStack/actions/runs/53292726331)显示仓库允许列表按完整引用匹配，固定提交与版本标签即使解析到同一份代码也无法互换。CI 沿用允许的 `actions/checkout@v6`，只读仓库，无需发布权限。构建日志中保留依赖包版本。滚动镜像和 MSYS2 仓库仍会变化。
 * [PyInstaller 6.22.3 可复现构建说明](https://github.com/pyinstaller/pyinstaller/blob/v6.22.3/doc/advanced-topics.rst#creating-a-reproducible-build)及 [SOURCE_DATE_EPOCH 规范](https://reproducible-builds.org/docs/source-date-epoch/)覆盖启动器时间戳和 Python 哈希随机化。设置此变量时仅对冻结进程固定哈希种子，ZIP 使用排序后的路径及 UTC 时间，最早为 1980 年。CMake 的 `string(TIMESTAMP)` 也读取此变量。重做完整二进制仍需同一源码、工具链、依赖、环境与编译选项，签名和公证另行核验。
 
 ## 失败基线及修复依据
@@ -66,7 +66,7 @@ python3 tools/scripts/package-windows.py --source-desktop \
 
 ## 本地结果与边界
 
-2027-01-02 在上述基线的独立工作树验证，未向远程推送或触发 Actions。
+2027-01-02 在平台分支独立工作树验证。以下数字来自各项修复的分支验证，整合后的验收另行记录。
 
 * macOS ARM64 的 Debug 完整清单通过 138/138，重新配置后单跑新增编辑核对、线程池、SwiftPM 与 CMake 边界、XISF 四项均通过。独立 Release 可移植子集通过 6/6。旧工作进程实测上限 1 GiB、2 GiB 减 1 字节时，均有 16 个分带帧、0 个区域缓存帧。2 GiB 时实测 16 个区域缓存帧，重放读取 17 帧，释放 85,823,346 字节。额外以 1 GiB 限制整个 RAW 脚本也通过。旧 Actions 日志未保留当时的预算，无法回推具体值。
 * 在 Wine 11 隔离前缀中使用 MSYS2 GCC 16.2.0-8 编译同一组线程池源文件。旧定义重现 TLS 重复链接错误，单一定义编译、链接和运行均成功。该工具链与 runner 相差一个打包修订版。

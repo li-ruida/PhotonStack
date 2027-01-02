@@ -168,9 +168,11 @@ if let primary = find(application, identifier: "journey.next", depth: 0) {
 // activation request alone. The external driver raises only its verified QA pid.
 guard let running = NSRunningApplication(processIdentifier: pid),
       running.bundleIdentifier == "dev.photonstack.qualityqa" else { exit(1) }
-_ = running.activate(options: [])
-if let windows = attribute(application, kAXWindowsAttribute) as? [AXUIElement], let window = windows.first {
-    _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+if !CommandLine.arguments.contains("--background-capture") {
+    _ = running.activate(options: [])
+    if let windows = attribute(application, kAXWindowsAttribute) as? [AXUIElement], let window = windows.first {
+        _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+    }
 }
 // Matrix cases use the specified ideal width, independent of a prior isolated
 // resize test's scene restoration. Older baselines have no adjustable divider.

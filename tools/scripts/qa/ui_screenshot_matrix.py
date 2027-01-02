@@ -22,7 +22,7 @@ def executable_digest(binary):
     return digest.hexdigest()
 
 
-def record_build_provenance(binary, output, *, resume):
+def record_build_provenance(binary, output, *, resume, background=False):
     binary_sha256 = executable_digest(binary)
     cli_sha256 = executable_digest(binary.with_name("photonstack"))
     provenance_path = output / "build-provenance.json"
@@ -30,8 +30,9 @@ def record_build_provenance(binary, output, *, resume):
     if provenance_path.exists():
         previous = json.loads(provenance_path.read_text())
         if (resume or has_captures) and (previous.get("binarySHA256") != binary_sha256 or
-                                        previous.get("cliSHA256") != cli_sha256):
-            raise ValueError("QA binary or CLI differs from this output's build provenance; use a fresh output directory")
+                                        previous.get("cliSHA256") != cli_sha256 or
+                                        previous.get("backgroundCapture", False) != background):
+            raise ValueError("QA binary, CLI or capture mode differs from this output's build provenance; use a fresh output directory")
     elif has_captures:
         raise ValueError("Existing PNGs have no build provenance; use a fresh output directory")
     linked_build = subprocess.run(
@@ -39,6 +40,7 @@ def record_build_provenance(binary, output, *, resume):
         check=True, capture_output=True, text=True,
     ).stdout
     provenance = {
+        "backgroundCapture": background,
         "binaryPath": str(binary),
         "binarySHA256": binary_sha256,
         "cliSHA256": cli_sha256,
@@ -57,6 +59,8 @@ def main():
     parser.add_argument("--language", choices=["zh", "en"])
     parser.add_argument("--appearance", choices=["dark", "light"])
     parser.add_argument("--size", choices=["1120x720", "1440x900"])
+    parser.add_argument("--background-capture", action="store_true",
+                        help="Capture the QA view without requiring active-window status. Layout evidence only.")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--workflow", choices=["deep-sky", "mosaic"], default="deep-sky")
     parser.add_argument("--updated-chrome", action="store_true", help="Match Phase 1 production unifiedCompact toolbar")
@@ -65,6 +69,8 @@ def main():
     parser.add_argument("--native-diagnostics", action="store_true", help="Record QA native control layout and title color for rendering triage")
     parser.add_argument("--verify-fits-curve", action="store_true", help="Verify native FITS curve display and reset in the curves scene")
     args = parser.parse_args()
+    if args.background_capture and (args.verify_dismissal or args.scene == "sidebar-selection"):
+        parser.error("Keyboard assertions require a foreground capture")
     if args.verify_dismissal and args.scene not in ["tool", "review"]:
         parser.error("--verify-dismissal requires --scene tool or --scene review")
     if args.verify_fits_curve and args.scene != "curves":
@@ -79,7 +85,7 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     try:
-        record_build_provenance(binary, output, resume=args.resume)
+        record_build_provenance(binary, output, resume=args.resume, background=args.background_capture)
     except ValueError as error:
         parser.error(str(error))
     environment = dict(os.environ)
@@ -116,13 +122,16 @@ def main():
                 process = subprocess.Popen([str(binary), "--qa-scene", scene, "--qa-language", language,
                                 "--qa-appearance", appearance, "--qa-width", width, "--qa-height", height,
                                 "--qa-output", str(output)] + (["--qa-compact-toolbar"] if args.updated_chrome else [])
+                                + (["--qa-background-capture"] if args.background_capture else [])
                                 + (["--qa-accessibility", args.accessibility] if args.accessibility else [])
                                 + (["--qa-verify-dismissal"] if args.verify_dismissal else [])
                                 + (["--qa-native-diagnostics"] if args.native_diagnostics else [])
                                 + (["--qa-verify-fits-curve"] if args.verify_fits_curve else [])
                                 + (["--qa-workflow", "mosaic"] if args.workflow == "mosaic" else []), env=environment, stdout=log, stderr=log)
                 try:
-                    subprocess.run([str(helper), str(process.pid), scene, str(ready)] + (["--verify-dismissal"] if args.verify_dismissal else []), check=True, timeout=75, stdout=log, stderr=log)
+                    subprocess.run([str(helper), str(process.pid), scene, str(ready)]
+                                   + (["--background-capture"] if args.background_capture else [])
+                                   + (["--verify-dismissal"] if args.verify_dismissal else []), check=True, timeout=75, stdout=log, stderr=log)
                     if process.wait(timeout=90) != 0:
                         raise RuntimeError(f"QA process failed: {name}")
                 finally:
@@ -131,6 +140,8 @@ def main():
                         process.wait(timeout=10)
         if not report.exists() or not screenshot.exists():
             raise RuntimeError(f"Capture failed: {name}; inspect its .failure.json/.log/.ax.txt")
+        if json.loads(report.read_text()).get("backgroundCapture", False) != args.background_capture:
+            raise RuntimeError(f"Capture mode mismatch: {name}")
         (output / f"{name}.failure.json").unlink(missing_ok=True)
         print(name, flush=True)
     # Subset refreshes must preserve the complete directory inventory. A case is

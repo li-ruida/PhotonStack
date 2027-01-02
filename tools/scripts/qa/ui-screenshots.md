@@ -133,3 +133,12 @@ Failures produce `.failure.json`, `.log`, and `.ax.txt` evidence. Successful
 automated cases exit their own QA process after evidence and pending settings
 work finish, including when a sheet is open. Running the staged app without QA
 arguments leaves it open as a manual integration workspace.
+
+### Background layout evidence
+
+Pass `--background-capture` to the screenshot matrix with a separate output directory
+when the QA window cannot become key. The host still waits for the actual scene,
+image and layout, and captures only its own AppKit view. The report records the
+actual focus state. This mode cannot establish active-control colors, keyboard
+focus, Escape dismissal or Metal drawable contents. Do not combine its evidence
+with the foreground audit. The default mode still requires a key window.

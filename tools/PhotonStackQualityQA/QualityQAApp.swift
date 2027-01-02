@@ -71,7 +71,12 @@ struct QualityQAApp: App {
                 .modifier(QABaselineAppearance(configuration: configuration))
                 .background(QAWindowLayoutProbe(compact: configuration.compactToolbar, minimumContentHeight: $minimumContentHeight))
                 .background(QAAccessibilityEnvironmentProbe(automation: automation))
-                .onAppear { NSApp.setActivationPolicy(.regular); NSApp.activate(ignoringOtherApps: true) }
+                .onAppear {
+                    if !automation.backgroundCapture {
+                        NSApp.setActivationPolicy(.regular)
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                }
                 .task { await automation.run() }
         }
         .commands {

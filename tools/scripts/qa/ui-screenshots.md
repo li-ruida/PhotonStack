@@ -142,3 +142,10 @@ image and layout, and captures only its own AppKit view. The report records the
 actual focus state. This mode cannot establish active-control colors, keyboard
 focus, Escape dismissal or Metal drawable contents. Do not combine its evidence
 with the foreground audit. The default mode still requires a key window.
+
+Compare two complete, separately staged seven-scene background runs with
+`python3 tools/scripts/qa/ui_background_audit.py OLD NEW`. It checks active
+surface dimensions, canvas geometry in physical pixels and the named control
+inventory. Its output lists every nonidentical PNG for visual review, including
+temporary file paths in the missing-file scenario. Background capture does not
+satisfy the active-window requirements of `ui_screenshot_audit.py`.

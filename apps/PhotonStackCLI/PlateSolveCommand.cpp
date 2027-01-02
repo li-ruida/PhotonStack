@@ -167,7 +167,12 @@ int runPlateSolve(const std::vector<std::string>& args){
         std::cout<<report.str();
     }catch(const std::exception& failure){
         std::ifstream log(output/"solver.log",std::ios::binary);if(log){log.seekg(0,std::ios::end);auto length=log.tellg();log.seekg(std::max<std::streamoff>(0,static_cast<std::streamoff>(length)-4096));if(length>0){const std::string tail{std::istreambuf_iterator<char>(log), {}};std::cerr<<tail<<'\n';}}
-        std::error_code ec;fs::remove(output/"solved.fits",ec);fs::remove(output/"recipe.txt",ec);fs::remove_all(output/"indices",ec);
+        // A late recipe or cleanup failure must not advertise a completed solve.
+        std::error_code ec;
+        fs::remove(output/"report.json",ec);
+        fs::remove(output/"solved.fits",ec);
+        fs::remove(output/"recipe.txt",ec);
+        fs::remove_all(output/"indices",ec);
         std::ofstream failed(output/"failure.txt");failed<<failure.what()<<'\n';throw;
     }
     return 0;

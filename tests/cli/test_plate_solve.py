@@ -43,6 +43,7 @@ def read(file):
  return {k:list(data[j::len(keys)]) for j,k in enumerate(keys)}
 s=read('sources.xyls');n=len(s['X']);mode=Path(sys.argv[0]).stem
 if mode=='unsolved':sys.exit(0)
+if mode=='blocked':Path('recipe.txt').mkdir()
 if mode=='verbose':
     sys.stdout.buffer.write(b'solver stdout\n')
     sys.stdout.flush()
@@ -77,7 +78,7 @@ def setUpModule():
     subprocess.run([sys.executable, '-m', 'PyInstaller', '--onedir', '--noupx', '--log-level', 'WARN',
                     'solver.py'], cwd=base, check=True)
     windows_tools = base/'dist'/'solver'
-    for name in ['wrong','unsolved','noheld','verbose']:
+    for name in ['wrong','unsolved','noheld','verbose','blocked']:
         shutil.copy2(windows_tools/'solver.exe', windows_tools/(name+'.exe'))
 
 def setup(p):
@@ -91,7 +92,7 @@ def setup(p):
     index=p/'index.fits';index.write_bytes(b'fixture index, not a real sky catalog')
     if os.name == 'nt':
         return source,index
-    for name in ['solver','wrong','unsolved','noheld','verbose']:
+    for name in ['solver','wrong','unsolved','noheld','verbose','blocked']:
         f=p/name;f.write_text('#!'+sys.executable+'\n'+FIXTURE);f.chmod(0o755)
     sleeper = p/'sleep'
     sleeper.write_text('#!/bin/sh\n/bin/sleep 60 &\necho "$!" > child.tmp\n/bin/mv child.tmp child.pid\nwait\n')
@@ -132,6 +133,17 @@ class PlateSolve(unittest.TestCase):
             result = subprocess.run(command(p, solver='verbose'), capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((p/'out/solver.log').read_bytes(), b'solver stdout\nsolver stderr\n')
+
+    def test_recipe_failure_does_not_leave_a_success_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            setup(p)
+            result = subprocess.run(command(p, solver='blocked'), capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Cannot save plate solve recipe', (p/'out/failure.txt').read_text())
+            for path in ('report.json', 'solved.fits', 'recipe.txt'):
+                self.assertFalse((p/'out'/path).exists(), path)
+            self.assertTrue((p/'out/solver.log').exists())
 
     def test_false_solutions_and_dependencies(self):
         with tempfile.TemporaryDirectory() as d:
